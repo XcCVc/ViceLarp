@@ -495,10 +495,14 @@ impl Module {
             // Values merged in one round can make two joins the same in
             // the next (a loop's registers that only go round), and a
             // branch that goes one way leaves blocks with one way in.
+            // `merge`, `narrow_guarded_selects`, `retype_float_phis`, and
+            // `drop_dead_insts` change no branch target, so the dominator
+            // tree holds until `prune` or `simplify_cfg` changes the CFG.
+            let mut tree = None;
             for _ in 0..4 {
-                let mut changed = self.merge(passes, effects);
+                let mut changed = self.merge(passes, effects, &mut tree);
                 if passes & SELECTS != 0 {
-                    changed |= self.narrow_guarded_selects();
+                    changed |= self.narrow_guarded_selects(&mut tree);
                 }
                 let mut reached = None;
                 if passes & FOLD != 0 {
@@ -517,6 +521,9 @@ impl Module {
                     let simplified = self.simplify_cfg(reached);
                     if simplified {
                         dead_clean = false;
+                    }
+                    if pruned || simplified {
+                        tree = None;
                     }
                     changed |= simplified;
                 } else if changed {
@@ -558,7 +565,7 @@ impl Module {
     /// instructions with one reader inside a select's arms on its own
     /// condition; here, as BedLarp (sanzaru-js, 0e1fa703c) has it, through
     /// every reader, on every condition that holds.
-    fn narrow_guarded_selects(&mut self) -> bool {
+    fn narrow_guarded_selects(&mut self, tree: &mut Option<Tree>) -> bool {
         /// Facts kept per value, at most.
         const MOST: usize = 16;
         type Facts = Vec<(V, bool)>;
@@ -566,7 +573,7 @@ impl Module {
             return false;
         }
         let reached = self.reached();
-        let tree = self.dominator_tree();
+        let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
         // Per instruction: None while nothing read it yet, else the facts
         // every reader so far shares (empty: none).
         let mut facts: Vec<Option<Facts>> = vec![None; self.insts.len()];
@@ -1270,8 +1277,9 @@ impl Module {
     }
 
     /// [`FOLD`], [`REUSE`], [`FACTS`], [`LOADS`] and [`FIXED`]: one walk over the
-    /// dominator tree. Returns whether anything changed.
-    fn merge(&mut self, passes: u32, effects: &[Effect]) -> bool {
+    /// dominator tree (`tree`, made here when the caller has none). Returns whether anything
+    /// changed.
+    fn merge(&mut self, passes: u32, effects: &[Effect], tree: &mut Option<Tree>) -> bool {
         if self.blocks.is_empty() {
             return false;
         }
@@ -1292,7 +1300,7 @@ impl Module {
         let mut alt_known_undo: Vec<(u32, u8)> = Vec::new();
         let mut alt_read: FxHashMap<(u32, u8), u32> = FxHashMap::default();
         let mut alt_joins: FxHashMap<(u32, u8), u32> = FxHashMap::default();
-        let tree = self.dominator_tree();
+        let tree = &*tree.get_or_insert_with(|| self.dominator_tree());
         let fixed = (passes & FIXED != 0).then(|| (!self.stores_to_buffers(), self.fixed_funcs()));
         let mut repl: Vec<Option<V>> = vec![None; self.insts.len()];
         let mut changed = false;
@@ -1340,6 +1348,9 @@ impl Module {
         let mut read = InstSet::default();
         let mut facts = Facts::new(self.insts.len());
         let mut joins: FxHashMap<Vec<(usize, V)>, V> = FxHashMap::default();
+        // (the keys of `joins` taken back for the next block's: it is only looked up in)
+        let mut key: Vec<(usize, V)> = Vec::new();
+        let mut spare_keys: Vec<Vec<(usize, V)>> = Vec::new();
         let (yes, no) = (self.bool(true), self.bool(false));
         enum Step {
             Enter(usize),
@@ -1391,7 +1402,7 @@ impl Module {
             alt_read.clear();
             // Two joins of the same values from the same blocks are one.
             if passes & REUSE != 0 && self.blocks[b].phis.len() > 1 {
-                joins.clear();
+                spare_keys.extend(joins.drain().map(|(k, _)| k));
                 alt_joins.clear();
                 for &p in &self.blocks[b].phis {
                     if repl[p as usize].is_some() {
@@ -1401,7 +1412,7 @@ impl Module {
                     let Op::Phi(incoming) = &self.insts[p as usize].op else {
                         continue;
                     };
-                    let mut key: Vec<(usize, V)> = Vec::with_capacity(incoming.len() + 1);
+                    key.clear();
                     for &(v, from) in incoming {
                         key.push((from, resolve(&repl, v)));
                     }
@@ -1432,7 +1443,8 @@ impl Module {
                             }
                         }
                         None => {
-                            joins.insert(key, V::Inst(p));
+                            let next = spare_keys.pop().unwrap_or_default();
+                            joins.insert(std::mem::replace(&mut key, next), V::Inst(p));
                         }
                     }
                 }
@@ -2798,6 +2810,149 @@ mod tests {
             assert!(!m1.funcs.iter().any(|f| f.name == "dx.op.unusedHelper"));
             assert!(!m1.globals.iter().any(|g| g.name == "dead_tbl"));
         }
+    }
+
+    /// The dominator tree `optimise` keeps across `merge` rounds (until `prune` makes a branch
+    /// go one way) writes the module a tree made anew for every round writes.
+    #[test]
+    fn a_tree_kept_across_rounds_writes_what_a_fresh_tree_writes() {
+        // [`SELECTS`] (on by default on an AMD host) keeps the tree too: it changes no branch.
+        for (seed, passes) in (0..60u64).flat_map(|s| [(s, ALL), (s, ALL | SELECTS)]) {
+            let mut kept = build_random_module(seed);
+            kept.optimise(passes);
+            let mut fresh = build_random_module(seed);
+            let effects = fresh.effects();
+            let mut dead_clean = false;
+            for _ in 0..4 {
+                let mut changed = fresh.merge(passes, &effects, &mut None);
+                if passes & SELECTS != 0 {
+                    changed |= fresh.narrow_guarded_selects(&mut None);
+                }
+                changed |= fresh.retype_float_phis();
+                let pruned = fresh.prune();
+                changed |= pruned;
+                if changed {
+                    dead_clean = false;
+                }
+                let reached = if !dead_clean {
+                    dead_clean = true;
+                    Some(fresh.drop_dead_insts(&effects))
+                } else {
+                    None
+                };
+                let simplified = fresh.simplify_cfg(reached);
+                if simplified {
+                    dead_clean = false;
+                }
+                changed |= simplified;
+                if !changed {
+                    break;
+                }
+            }
+            if !dead_clean {
+                fresh.drop_dead_insts(&effects);
+            }
+            fresh.drop_unused_functions();
+            fresh.drop_unused_tables();
+            kept.single_latches();
+            fresh.single_latches();
+            assert_eq!(kept.write(), fresh.write(), "seed {seed}, passes {passes}");
+        }
+    }
+
+    /// [`REUSE`] of joins: in each of two sibling blocks, `b` is `a` and `d` is `c`. The first
+    /// block walked takes its keys from nothing and finds `b` before making `c`'s; the second
+    /// takes back the first's keys. Both leave a key holding values, so each must start empty.
+    #[test]
+    fn joins_of_sibling_blocks_reuse_keys_and_start_each_one_empty() {
+        let mut k = kit();
+        let i32t = k.m.int(32);
+        let ks: Vec<V> = (0..7).map(|n| k.m.i32(n)).collect();
+        let reads: Vec<V> = (0..4).map(|n| k.m.call(k.b, k.reads, vec![ks[n], ks[n]])).collect();
+        let c0 = k.m.cmp(k.b, pred::IULT, reads[0], reads[1]);
+        let (p, q, j1, j2) = (k.m.new_block(), k.m.new_block(), k.m.new_block(), k.m.new_block());
+        k.m.terminate(k.b, Term::CondBr(c0, p, q));
+        let cp = k.m.cmp(p, pred::IULT, reads[1], reads[2]);
+        k.m.terminate(p, Term::CondBr(cp, j1, j2));
+        let cq = k.m.cmp(q, pred::IULT, reads[2], reads[3]);
+        k.m.terminate(q, Term::CondBr(cq, j1, j2));
+        let mut joins = Vec::new();
+        for (j, (x, y, z, w)) in [
+            (j1, (reads[0], reads[1], reads[2], reads[3])),
+            (j2, (reads[3], reads[2], reads[1], reads[0])),
+        ] {
+            let ab = [k.m.phi(j, i32t), k.m.phi(j, i32t)];
+            let cd = [k.m.phi(j, i32t), k.m.phi(j, i32t)];
+            for &phi in &ab {
+                k.m.set_phi(phi, vec![(x, p), (y, q)]);
+            }
+            for &phi in &cd {
+                k.m.set_phi(phi, vec![(z, p), (w, q)]);
+            }
+            k.m.call(j, k.writes, ab.to_vec());
+            k.m.call(j, k.writes, cd.to_vec());
+            k.m.terminate(j, Term::Ret);
+            joins.push((j, ab, cd));
+        }
+        let effects = k.m.effects();
+        let tree = k.m.dominator_tree();
+        assert_eq!(tree.children[k.b].iter().filter(|c| [j1, j2].contains(c)).count(), 2);
+        // In the order the walk takes them.
+        joins.sort_by_key(|&(j, ..)| tree.order.iter().position(|&o| o == j));
+
+        assert!(k.m.merge(REUSE, &effects, &mut Some(tree)));
+        let id = |v: V| match v {
+            V::Inst(i) => i,
+            _ => panic!("expected a phi"),
+        };
+        let left: Vec<_> = joins.iter().map(|&(j, ..)| k.m.blocks[j].phis.clone()).collect();
+        let want: Vec<_> = joins.iter().map(|&(_, [a, _], [c, _])| vec![id(a), id(c)]).collect();
+        assert_eq!(left, want, "phis left in the blocks walked first and second");
+        for &(j, [a, _], [c, _]) in &joins {
+            assert_eq!(stores(&k.m, j), [[a, a], [c, c]], "block {j}");
+        }
+        k.m.write();
+    }
+
+    /// A branch [`FOLD`] makes go one way leaves the block it went to with one way in, from a
+    /// branch on `c`; the next round's walk must know `c` there ([`FACTS`]), which a dominator
+    /// tree kept from before the branch went one way (two ways in) does not.
+    #[test]
+    fn a_branch_gone_one_way_leaves_facts_to_the_next_rounds_tree() {
+        let mut k = kit();
+        let (k0, k1, k2) = (k.m.i32(0), k.m.i32(1), k.m.i32(2));
+        let x = k.m.call(k.b, k.reads, vec![k0, k0]);
+        let y = k.m.call(k.b, k.reads, vec![k1, k1]);
+        let yes = k.m.bool(true);
+        let (a, dead, b, e, b_then, b_else) = (
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+            k.m.new_block(),
+        );
+        // `entry -> a | dead`, on a constant: `prune` drops `dead -> b`, leaving `a -> b` alone.
+        k.m.terminate(k.b, Term::CondBr(yes, a, dead));
+        k.m.terminate(dead, Term::Br(b));
+        let c = k.m.cmp(a, pred::IULT, x, y);
+        k.m.terminate(a, Term::CondBr(c, b, e));
+        k.m.call(e, k.writes, vec![x, k0]);
+        k.m.terminate(e, Term::Ret);
+        // In `b`, `c` holds: its own branch on `c` goes to `b_then`.
+        k.m.terminate(b, Term::CondBr(c, b_then, b_else));
+        k.m.call(b_then, k.writes, vec![x, k1]);
+        k.m.terminate(b_then, Term::Ret);
+        k.m.call(b_else, k.writes, vec![y, k2]);
+        k.m.terminate(b_else, Term::Ret);
+        assert_eq!(k.m.dominator_tree().preds[b].len(), 2);
+
+        k.m.optimise(FOLD | FACTS);
+        let reached = k.m.reached();
+        assert!(!reached[dead]);
+        assert!(!reached[b_else], "c holds in b once b has one way in");
+        assert!(reached[e]);
+        k.m.write();
     }
 
     #[test]
@@ -4279,11 +4434,11 @@ mod select_tests {
         let s2 = m.select(b, c, a, f);
         m.call(b, keep, vec![s2]);
         m.terminate(b, Term::Ret);
-        assert!(m.narrow_guarded_selects());
+        assert!(m.narrow_guarded_selects(&mut None));
         assert!(matches!(op(&m, t), Op::Bin(Bin::Add, v, kk) if v == x && kk == k));
         assert!(matches!(op(&m, s2), Op::Select(cc, tt, ff) if cc == c && tt == x && ff == x));
         // Nothing left to do.
-        assert!(!m.narrow_guarded_selects());
+        assert!(!m.narrow_guarded_selects(&mut None));
     }
 
     #[test]
@@ -4308,7 +4463,7 @@ mod select_tests {
         let s3 = m.select(b, c, y, q);
         m.call(b, keep, vec![s3]);
         m.terminate(b, Term::Ret);
-        assert!(!m.narrow_guarded_selects());
+        assert!(!m.narrow_guarded_selects(&mut None));
         assert!(matches!(op(&m, t), Op::Bin(Bin::Add, v, _) if v == inner));
         assert!(matches!(op(&m, u), Op::Bin(Bin::Add, v, _) if v == other));
         assert!(matches!(op(&m, q), Op::Bin(Bin::UDiv, _, v) if v == div));
@@ -4329,7 +4484,7 @@ mod select_tests {
         let s = m.select(b, c, x, wide);
         m.call(b, keep, vec![s]);
         m.terminate(b, Term::Ret);
-        assert!(m.narrow_guarded_selects());
+        assert!(m.narrow_guarded_selects(&mut None));
         assert!(matches!(op(&m, shifted), Op::Bin(Bin::Shl, v, _) if v == y));
         // With the clean-up after it, the inner select is gone.
         m.optimise(DEAD);
@@ -4369,7 +4524,7 @@ mod select_tests {
         let s3 = m.select(b, not_c, w, x);
         m.call(b, keep, vec![s3]);
         m.terminate(b, Term::Ret);
-        assert!(m.narrow_guarded_selects());
+        assert!(m.narrow_guarded_selects(&mut None));
         assert!(matches!(op(&m, p), Op::Bin(Bin::Add, v, _) if v == x));
         assert!(matches!(op(&m, q), Op::Bin(Bin::Mul, v, w) if v == x && w == x));
         assert!(matches!(op(&m, r), Op::Bin(Bin::Add, v, _) if v == x));
@@ -4390,7 +4545,7 @@ mod select_tests {
         let e = m.bin(b, Bin::Mul, g, k);
         m.call(b, keep, vec![e]);
         m.terminate(b, Term::Ret);
-        assert!(m.narrow_guarded_selects());
+        assert!(m.narrow_guarded_selects(&mut None));
         assert!(matches!(op(&m, p), Op::Bin(Bin::Add, v, _) if v == x));
         assert!(matches!(op(&m, q), Op::Bin(Bin::Sub, v, _) if v == y));
         assert!(matches!(op(&m, e), Op::Bin(Bin::Mul, v, _) if v == g));
@@ -4420,7 +4575,7 @@ mod select_tests {
         let s2 = m.select(b, c, d, y);
         m.call(b, keep, vec![s2]);
         m.terminate(b, Term::Ret);
-        m.narrow_guarded_selects();
+        m.narrow_guarded_selects(&mut None);
         assert!(matches!(op(&m, at), Op::Bin(Bin::Add, v, _) if v == g));
         assert!(matches!(op(&m, d), Op::Call(_, a) if a[1] == h));
     }
@@ -4454,7 +4609,7 @@ mod select_tests {
         m.set_phi(p, vec![(u, b), (y, then)]);
         m.call(join, keep, vec![p]);
         m.terminate(join, Term::Ret);
-        assert!(m.narrow_guarded_selects());
+        assert!(m.narrow_guarded_selects(&mut None));
         assert!(matches!(op(&m, t), Op::Bin(Bin::Add, v, _) if v == g));
         assert!(matches!(op(&m, u), Op::Bin(Bin::Add, v, _) if v == h));
         assert!(matches!(op(&m, w), Op::Bin(Bin::Add, v, _) if v == x));
