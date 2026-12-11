@@ -129,3 +129,103 @@ fn water_volumetrics_keep_non_finite_values_out() {
         assert_eq!(stored(lo, top), in_volume(lo, top), "lo {lo}, top {top}");
     }
 }
+
+/// The ray-tracing replacements' candidate loops (larp-amd PR 873): each ends its query after
+/// 4095 candidates, before that candidate's body and ahead of the console's own stop, as a
+/// finished walk (Abort() and leave, no cap flag). A console pass is a node visit and a host pass
+/// a candidate, so the console's stop (0xffff, or the title's constant) let one ray run on long
+/// enough to hang the GPU (3592426e3e9142d8 in flight in device removals on RDNA4).
+#[test]
+fn ray_tracing_candidate_loops_stop_after_4095_candidates() {
+    const STOPPED: [&str; 20] = [
+        "08e50a381bf0a55d",
+        "0f9382de73901605",
+        "0fa0a1fcb90a8d21",
+        "306e8053bb5c7b83",
+        "3592426e3e9142d8",
+        "36f04a4ed0ad1d9b",
+        "381ef16494cc782d",
+        "3adb6fc86da11a5b",
+        "3d121c93c7f9a057",
+        "41d9434155880e8a",
+        "6d7fe7745ab9c6d8",
+        "8e5d070d8d4793ea",
+        "9ac4b1d124bf5473",
+        "a74a0746279f960d",
+        "aeb93e0888250bd3",
+        "b58eb3ca6ee46427",
+        "ca91c1392fd098a4",
+        "d5f6125b52723fc9",
+        "f22a76fcb967ee59",
+        "f76abe011ea678b3",
+    ];
+    for hash in STOPPED {
+        let name = format!("{hash}.compute.hlsl");
+        let s = source(&name);
+        // The code without its comments (they name Proceed() too).
+        let code = s
+            .lines()
+            .map(|l| l.split("//").next().unwrap_or(""))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let loops: Vec<usize> = code.match_indices(".Proceed()").map(|(i, _)| i).collect();
+        assert!(!loops.is_empty(), "{name}: no candidate loop");
+        assert_eq!(
+            code.matches(">= 4095u)").count(),
+            loops.len(),
+            "{name}: one host stop per candidate loop"
+        );
+        for (n, &at) in loops.iter().enumerate() {
+            let query = code[..at]
+                .rsplit(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+                .next()
+                .unwrap_or("");
+            assert!(!query.is_empty(), "{name}: loop {n}: its query");
+            let body = &code[at..loops.get(n + 1).copied().unwrap_or(code.len())];
+            let stop = body
+                .find(">= 4095u)")
+                .unwrap_or_else(|| panic!("{name}: loop {n} ({query}) has no host stop"));
+            assert!(
+                !body[..stop].contains("Candidate"),
+                "{name}: loop {n}: a candidate is read before the host stop"
+            );
+            assert!(
+                !body[..stop].contains(".Abort()"),
+                "{name}: loop {n}: another stop comes first"
+            );
+            let block = &body[stop..];
+            let block: String = block[..block.find('}').expect("the stop's block")]
+                .split_whitespace()
+                .collect();
+            let exit = block
+                .strip_prefix(&format!(">=4095u){{{query}.Abort();"))
+                .and_then(|b| b.strip_suffix("break;"))
+                .unwrap_or_else(|| {
+                    panic!("{name}: loop {n}: the host stop ends its own query and leaves: {block}")
+                });
+            assert!(
+                !exit.contains("cap"),
+                "{name}: loop {n}: the host stop sets a cap flag: {exit}"
+            );
+            // Anything else it sets, it sets as the loop's exit where Proceed() is done.
+            if !exit.is_empty() {
+                let before: String = body[..stop].split_whitespace().collect();
+                assert!(
+                    before.contains(&format!("{{{exit}break;}}")),
+                    "{name}: loop {n}: the host stop leaves another way than a finished walk: {exit}"
+                );
+            }
+        }
+    }
+
+    // The stop as the loops make it, the count raised before the test (siteN_count) or after
+    // the body (rqN_n): no ray runs the body of more than 4095 candidates, and a ray with fewer
+    // candidates runs them all.
+    let raised_first = |candidates: u32| (1..=candidates).take_while(|&count| count < 4095).count();
+    let raised_after = |candidates: u32| (0..candidates).take_while(|&count| count < 4095).count();
+    for walk in [raised_first, raised_after] {
+        assert_eq!(walk(10), 10);
+        assert_eq!(walk(4094), 4094);
+        assert!(walk(u32::MAX) <= 4095);
+    }
+}
