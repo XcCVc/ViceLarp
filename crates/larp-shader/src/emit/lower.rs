@@ -4534,6 +4534,30 @@ pub fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+static HOST_IS_RDNA3: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Tells the translator whether the host GPU is an AMD RDNA 3 card (RX 7000, by its PCI device
+/// id: `larp-gpu`'s `amdgen`), whose D3D12 compiler takes a branch made again behind a join of
+/// constants the wrong way (`bitcode::opt` `Module::thread`). An RDNA 4 card's does not.
+pub fn set_host_rdna3(on: bool) {
+    HOST_IS_RDNA3.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: [`host_is_rdna3`] as given, whatever [`set_host_rdna3`] said.
+    pub(super) static TEST_HOST_RDNA3: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
+/// Whether [`set_host_rdna3`] said the host GPU is an AMD RDNA 3 card.
+pub fn host_is_rdna3() -> bool {
+    #[cfg(test)]
+    if let Some(rdna3) = TEST_HOST_RDNA3.get() {
+        return rdna3;
+    }
+    HOST_IS_RDNA3.load(std::sync::atomic::Ordering::Relaxed)
+}
+
 /// `LARP_COHERENT_VIEWS` (#1119): `1` on, `0` off; unset, on for an AMD
 /// host only (a WGP's two CUs have separate vector caches; NVIDIA's SM does
 /// not, and pays for globally coherent UAVs for nothing). The variable is

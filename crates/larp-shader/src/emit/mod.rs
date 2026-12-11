@@ -125,7 +125,7 @@ use crate::{ShaderError, io, ir, resource, structure};
 pub use sampler::StaticSampler;
 pub use lower::{
     bvh_fences_enabled, coherent_views_enabled, heap_first_lane_enabled, host_float_bits, host_is_amd, host_nvidia,
-    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia,
+    host_uses_wave32, set_host_amd, set_host_max_wave, set_host_nvidia, set_host_rdna3,
 };
 pub use rect::rect_list_gs;
 pub use shader::{
@@ -276,6 +276,17 @@ pub fn shader_opt() -> u32 {
 /// (`set_host_amd`, when the host device is made), not kept.
 fn amd_windows_host() -> bool {
     lower::host_is_amd() && !on_wine()
+}
+
+/// Whether the clean-up passes fold a test made again behind a join of "not found" constants
+/// (`bitcode::opt` `Module::thread`, part of its `FACTS`): on an AMD RDNA 3 card under Windows
+/// only ([`set_host_rdna3`]), whose D3D12 compiler (`amdxc64`) takes the second branch the
+/// wrong way. RDNA 4 (gfx1200, gfx1201) compiles it correctly, and NVIDIA, Intel, older AMD
+/// cards and Wine (vkd3d-proton and RADV/ACO) keep their translations and cache keys. The host
+/// is read at each call (`set_host_rdna3`, when the host device is made), not kept. Part of
+/// the translation: the shader cache keys on it (`larp-gpu`'s does).
+pub fn repeated_tests_folded() -> bool {
+    lower::host_is_rdna3() && amd_windows_host()
 }
 
 /// [`shader_opt`]'s bit for the narrowing of guarded selects

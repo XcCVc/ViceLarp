@@ -21,6 +21,9 @@
 //!   condition was made of (both terms of an `and` that held, the opposite
 //!   comparison). The lowering branches on a lane's condition and then
 //!   guards each instruction behind the branch with the same condition.
+//!   On an AMD RDNA 3 host under Windows, a test made again behind a join
+//!   of "not found" constants ([`Module::thread`]) is that side's constant
+//!   too.
 //! - [`LOADS`]: within a block, a read of the same place as an earlier read
 //!   gives that one's result while no store, atomic, barrier or other call
 //!   with an effect stands between them (another thread's unsynchronised
@@ -360,6 +363,9 @@ enum UsageCall {
 /// it, and each block's children in the dominator tree.
 struct Tree {
     order: Vec<usize>,
+    /// Per block: its immediate dominator (the entry its own; `usize::MAX`
+    /// for a block not reached).
+    idom: Vec<usize>,
     children: Vec<Vec<usize>>,
     /// Per block: the reached blocks that branch to it, once per edge.
     preds: Vec<Vec<usize>>,
@@ -511,8 +517,8 @@ impl Module {
             // `narrow_guarded_selects`, `retype_float_phis`, and
             // `drop_dead_insts` change no branch target (`merge` may swap a
             // branch's two targets, which keeps its successors), so the
-            // dominator tree holds until `prune` or `simplify_cfg` changes
-            // the CFG.
+            // dominator tree holds until `thread`, `prune` or `simplify_cfg`
+            // changes the CFG (`thread` drops it itself).
             let mut tree = None;
             for _ in 0..8 {
                 let mut changed = false;
@@ -520,6 +526,10 @@ impl Module {
                     changed |= self.factor_select_i1();
                 }
                 changed |= self.merge(passes, effects, &mut tree);
+                // (An AMD RDNA 3 host under Windows only: `emit::repeated_tests_folded`.)
+                if passes & FACTS != 0 && crate::emit::repeated_tests_folded() {
+                    changed |= self.thread(&mut tree);
+                }
                 if passes & LOADS != 0 {
                     changed |= self.coalesce_raw_loads(effects);
                 }
@@ -821,6 +831,7 @@ impl Module {
         }
         Tree {
             order,
+            idom,
             children,
             preds,
         }
@@ -2773,6 +2784,264 @@ impl Module {
                     }
                 }
             }
+        }
+        changed
+    }
+
+    /// [`FACTS`]: a test made again behind a join. The lowering joins a
+    /// register's "not found" constant (`v_mov_b32 v, -1` ahead of a
+    /// search the console code skips when a uniform test says so) with what
+    /// the search found, asks whether the join is that constant, and the
+    /// console code then makes the same test again on the "found" side
+    /// (dd24ff46af3ae6ee, CSComputeSkinningPedVelocity: `count == 0` before
+    /// each of two record searches). Every path to that second test has the
+    /// first one's other outcome, but no branch dominates it, so [`FACTS`]
+    /// cannot say so. AMD's D3D12 compiler on RDNA 3 (RX 7900 XTX,
+    /// 32.0.32029.2010; gfx1100-1103 and gfx1150-1153 by Radeon GPU
+    /// Analyzer, gfx1200 and gfx1201 correct) takes such a second branch the
+    /// wrong way: the program stores nothing, and the ray-traced reflections
+    /// and shadows of people and animals show bogus shapes. Run on that host
+    /// only (`emit::repeated_tests_folded`): once the test is folded,
+    /// [`REUSE`] may give the code after a divergent loop a handle made in
+    /// the loop's header, which WARP loses for the lanes that left early.
+    /// From iceboerg00/larp-amd (LeagueRaINi, its PR 1026).
+    ///
+    /// A block of joins and at most a compare of one of them with an
+    /// integer constant, its branch's condition, is passed by on each way
+    /// in whose joined constant decides the branch: that way goes straight
+    /// to the side taken. Only where it lets [`FACTS`] fold a test made
+    /// again: the ways moved hold the opposite of what the ways left all
+    /// hold (the nearest block above them, by single-way branches), and a
+    /// branch on that same condition lies below the side not taken. Exact:
+    /// the side taken has no joins, and the block's values are read
+    /// nowhere but below its other side, which only the block leads to.
+    /// Drops the dominator tree where a way changed. Returns whether one
+    /// did.
+    fn thread(&mut self, cached: &mut Option<Tree>) -> bool {
+        if self.blocks.len() < 2 {
+            return false;
+        }
+        let tree = &*cached.get_or_insert_with(|| self.dominator_tree());
+        let mut number = vec![usize::MAX; self.blocks.len()];
+        for (k, &b) in tree.order.iter().enumerate() {
+            number[b] = k;
+        }
+        let dominates = |a: usize, mut x: usize| loop {
+            if x == a {
+                return true;
+            }
+            if x == 0 || number[x] == usize::MAX {
+                return false;
+            }
+            x = tree.idom[x];
+        };
+        // The branches as the tree was made (a way moved below changes them).
+        let terms: Vec<Option<Term>> = self.blocks.iter().map(|blk| blk.term).collect();
+        // What the single-way branches above `x` say there (as [`FACTS`]
+        // learns them, without what they were made of); none where a way
+        // changed in this call (the tree is out of date there).
+        let said = |x: usize, touched: &[bool]| {
+            let mut held = Vec::new();
+            let mut y = x;
+            while number[y] != usize::MAX {
+                if touched[y] {
+                    return None;
+                }
+                if let [p] = tree.preds[y][..]
+                    && let Some(Term::CondBr(c, t, f)) = terms[p]
+                    && t != f
+                {
+                    if touched[p] {
+                        return None;
+                    }
+                    held.push((c, y == t));
+                }
+                if y == 0 {
+                    break;
+                }
+                y = tree.idom[y];
+            }
+            Some(held)
+        };
+        // The branching blocks by their condition, and the blocks that read
+        // each instruction (a join reads at the end of the block its value
+        // comes from).
+        let mut branches: FxHashMap<V, Vec<usize>> = FxHashMap::default();
+        let mut readers: FxHashMap<u32, Vec<usize>> = FxHashMap::default();
+        for &b in &tree.order {
+            let blk = &self.blocks[b];
+            for &i in &blk.phis {
+                if let Op::Phi(incoming) = &self.insts[i as usize].op {
+                    for &(v, from) in incoming {
+                        if let V::Inst(x) = v {
+                            readers.entry(x).or_default().push(from);
+                        }
+                    }
+                }
+            }
+            for &i in &blk.body {
+                for_each_operand(&self.insts[i as usize].op, |v| {
+                    if let V::Inst(x) = v {
+                        readers.entry(x).or_default().push(b);
+                    }
+                });
+            }
+            if let Some(Term::CondBr(c, t, f)) = blk.term
+                && t != f
+            {
+                branches.entry(c).or_default().push(b);
+                if let V::Inst(x) = c {
+                    readers.entry(x).or_default().push(b);
+                }
+            }
+        }
+        // Blocks whose ways changed in this call: the tree is out of date
+        // there until the next.
+        let mut touched = vec![false; self.blocks.len()];
+        let mut changed = false;
+        for &b in &tree.order {
+            let Some(Term::CondBr(V::Inst(ci), t, f)) = self.blocks[b].term else {
+                continue;
+            };
+            if t == f || t == b || f == b || touched[b] || touched[t] || touched[f] {
+                continue;
+            }
+            // The join the branch is decided by, and the compare that decides it.
+            let phis = &self.blocks[b].phis;
+            let (join, cmp) = match (&self.blocks[b].body[..], &self.insts[ci as usize].op) {
+                ([], _) if phis.contains(&ci) => (ci, None),
+                ([only], &Op::Cmp(p, x, y))
+                    if *only == ci && (pred::EQ..=pred::SLE).contains(&p) =>
+                {
+                    match (x, y) {
+                        (V::Inst(j), k) if phis.contains(&j) && self.int_k(k).is_some() => {
+                            (j, Some((p, k, false)))
+                        }
+                        (k, V::Inst(j)) if phis.contains(&j) && self.int_k(k).is_some() => {
+                            (j, Some((p, k, true)))
+                        }
+                        _ => continue,
+                    }
+                }
+                _ => continue,
+            };
+            let Op::Phi(incoming) = &self.insts[join as usize].op else {
+                continue;
+            };
+            // The ways in whose constant decides the branch, all to one side.
+            let mut moved: Vec<usize> = Vec::new();
+            let mut sides = None;
+            for &(v, from) in incoming {
+                let Some((bits, x)) = self.int_k(v) else {
+                    continue;
+                };
+                let holds = match cmp {
+                    None => x != 0,
+                    Some((p, k, swapped)) => {
+                        let (_, y) = self.int_k(k).expect("a constant");
+                        let (l, r) = if swapped { (y, x) } else { (x, y) };
+                        let (sl, sr) = (signed(bits, l), signed(bits, r));
+                        match p {
+                            pred::EQ => l == r,
+                            pred::NE => l != r,
+                            pred::IUGT => l > r,
+                            pred::IUGE => l >= r,
+                            pred::IULT => l < r,
+                            pred::IULE => l <= r,
+                            pred::SGT => sl > sr,
+                            pred::SGE => sl >= sr,
+                            pred::SLT => sl < sr,
+                            _ => sl <= sr,
+                        }
+                    }
+                };
+                let these = if holds { (t, f) } else { (f, t) };
+                if from == b || touched[from] || *sides.get_or_insert(these) != these {
+                    moved.clear();
+                    break;
+                }
+                if !moved.contains(&from) {
+                    moved.push(from);
+                }
+            }
+            let Some((side, other)) = sides else { continue };
+            let left: Vec<usize> = tree.preds[b]
+                .iter()
+                .copied()
+                .filter(|p| !moved.contains(p))
+                .collect();
+            if moved.is_empty()
+                || left.is_empty()
+                || !self.blocks[side].phis.is_empty()
+                || tree.preds[other][..] != [b]
+            {
+                continue;
+            }
+            // Exact: the block's values are read only here and below the side not taken.
+            let own = phis.iter().copied().chain(std::iter::once(ci));
+            if !own.into_iter().all(|i| {
+                readers
+                    .get(&i)
+                    .is_none_or(|rs| rs.iter().all(|&r| r == b || dominates(other, r)))
+            }) {
+                continue;
+            }
+            // Worth it: a test the ways left all hold one way and the ways moved
+            // the other, made again below the side not taken.
+            let mut above = left[0];
+            for &p in &left[1..] {
+                let (mut x, mut y) = (above, p);
+                while x != y {
+                    while number[x] > number[y] {
+                        x = tree.idom[x];
+                    }
+                    while number[y] > number[x] {
+                        y = tree.idom[y];
+                    }
+                }
+                above = x;
+            }
+            let Some(moved_said) = moved
+                .iter()
+                .map(|&from| said(from, &touched))
+                .collect::<Option<Vec<_>>>()
+            else {
+                continue;
+            };
+            let again = said(above, &touched).is_some_and(|held| {
+                held.into_iter().any(|(c, holds)| {
+                    moved_said.iter().all(|s| s.contains(&(c, !holds)))
+                        && branches
+                            .get(&c)
+                            .is_some_and(|bs| bs.iter().any(|&x| dominates(other, x)))
+                })
+            });
+            if !again {
+                continue;
+            }
+            for &from in &moved {
+                let to = |s: usize| if s == b { side } else { s };
+                self.blocks[from].term = match self.blocks[from].term {
+                    Some(Term::Br(s)) => Some(Term::Br(to(s))),
+                    Some(Term::CondBr(_, s1, s2)) if to(s1) == to(s2) => Some(Term::Br(to(s1))),
+                    Some(Term::CondBr(c, s1, s2)) => Some(Term::CondBr(c, to(s1), to(s2))),
+                    term => term,
+                };
+                touched[from] = true;
+            }
+            for k in 0..self.blocks[b].phis.len() {
+                let p = self.blocks[b].phis[k];
+                if let Op::Phi(incoming) = &mut self.insts[p as usize].op {
+                    incoming.retain(|&(_, from)| !moved.contains(&from));
+                }
+            }
+            touched[b] = true;
+            touched[side] = true;
+            touched[other] = true;
+            changed = true;
+        }
+        if changed {
+            *cached = None;
         }
         changed
     }
@@ -7371,5 +7640,135 @@ mod select_tests {
         let (mut alone, t, x, _) = build();
         alone.optimise(SELECTS);
         assert!(matches!(op(&alone, t), Op::Bin(Bin::Add, v, _) if v == x));
+    }
+}
+
+#[cfg(test)]
+mod thread_tests {
+    use super::*;
+
+    /// The shape of dd24ff46af3ae6ee's two record searches, cut down (iceboerg00/larp-amd
+    /// PR 1026): `count == 0` skips the first search with "not found" (-1), the join of that
+    /// with what it found is asked whether it is -1, and the "found" side tests `count == 0`
+    /// again (or, without `second_on_same_test`, another value), storing one way or the other.
+    /// Returns the module and the value each side of the second test stores.
+    fn searches(second_on_same_test: bool) -> (Module, [V; 2]) {
+        let mut m = Module::default();
+        let i32t = m.int(32);
+        let void = m.void();
+        let fty = m.func_ty(i32t, vec![i32t, i32t]);
+        m.ptr(fty);
+        let tid = m.function("dx.op.threadId.i32", fty, Some(Attr::ReadNone), false);
+        let writes = m.function("dx.op.bufferStore.i32", fty, Some(Attr::NoUnwind), false);
+        let main_ty = m.func_ty(void, vec![]);
+        m.ptr(main_ty);
+        m.function("main", main_ty, None, true);
+        let [entry, skip, search, join, body, skip2, work, exit] = [(); 8].map(|_| m.new_block());
+        let (op_tid, zero, one, seven, none) = (m.i32(93), m.i32(0), m.i32(1), m.i32(7), m.i32(u32::MAX));
+        let count = m.call(entry, tid, vec![op_tid, zero]);
+        let empty = m.cmp(entry, pred::EQ, count, zero);
+        m.terminate(entry, Term::CondBr(empty, skip, search));
+        m.terminate(skip, Term::Br(join));
+        let found = m.bin(search, Bin::Add, count, one);
+        m.terminate(search, Term::Br(join));
+        let record = m.phi(join, i32t);
+        m.set_phi(record, vec![(none, skip), (found, search)]);
+        let some = m.cmp(join, pred::NE, none, record);
+        m.terminate(join, Term::CondBr(some, body, exit));
+        let again = if second_on_same_test {
+            empty
+        } else {
+            m.cmp(body, pred::EQ, count, seven)
+        };
+        let next = m.bin(body, Bin::Add, record, one);
+        m.terminate(body, Term::CondBr(again, skip2, work));
+        m.call(skip2, writes, vec![next, zero]);
+        m.terminate(skip2, Term::Br(exit));
+        m.call(work, writes, vec![next, one]);
+        m.terminate(work, Term::Br(exit));
+        m.terminate(exit, Term::Ret);
+        (m, [zero, one])
+    }
+
+    /// The values stored by the reached blocks.
+    fn stored(m: &Module) -> Vec<V> {
+        let reached = m.reached();
+        let mut values = Vec::new();
+        for (b, blk) in m.blocks.iter().enumerate() {
+            if !reached[b] {
+                continue;
+            }
+            for &i in &blk.body {
+                if let Op::Call(g, args) = &m.insts[i as usize].op
+                    && m.funcs[*g as usize].name.contains("Store")
+                {
+                    values.push(args[1]);
+                }
+            }
+        }
+        values
+    }
+
+    /// `searches(second_on_same_test)` optimised with `passes` on a host that is AMD's (`amd`)
+    /// or not and RDNA 3 (`rdna3`) or not.
+    fn optimised(second_on_same_test: bool, amd: bool, rdna3: bool, passes: u32) -> (Module, [V; 2]) {
+        let (mut m, values) = searches(second_on_same_test);
+        let was = (
+            crate::emit::lower::TEST_HOST_AMD.replace(Some(amd)),
+            crate::emit::lower::TEST_HOST_RDNA3.replace(Some(rdna3)),
+        );
+        m.optimise(passes);
+        crate::emit::lower::TEST_HOST_AMD.set(was.0);
+        crate::emit::lower::TEST_HOST_RDNA3.set(was.1);
+        (m, values)
+    }
+
+    #[test]
+    fn a_test_made_again_behind_a_not_found_join_is_folded_on_rdna3() {
+        for passes in [FOLD | FACTS, ALL, ALL | SELECTS] {
+            let (m, [taken_if_empty, taken_if_not]) = optimised(true, true, true, passes);
+            assert_eq!(
+                stored(&m),
+                [taken_if_not],
+                "passes {passes}: the second test is the first one's other outcome"
+            );
+            assert!(!stored(&m).contains(&taken_if_empty));
+        }
+    }
+
+    #[test]
+    fn other_hosts_keep_the_test_made_again() {
+        // RDNA 4 and older AMD cards, NVIDIA and Intel, and a stray RDNA 3 mark without AMD's vendor.
+        for (amd, rdna3) in [(true, false), (false, false), (false, true)] {
+            for passes in [FOLD | FACTS, ALL, ALL | SELECTS] {
+                let (m, values) = optimised(true, amd, rdna3, passes);
+                assert_eq!(stored(&m), values, "amd {amd}, rdna3 {rdna3}, passes {passes}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_not_found_join_without_a_test_made_again_is_left_alone() {
+        let terms = |m: &Module| m.blocks.iter().map(|blk| format!("{:?}", blk.term)).collect::<Vec<_>>();
+        for passes in [FOLD | FACTS, ALL, ALL | SELECTS] {
+            let (m, values) = optimised(false, true, true, passes);
+            let (elsewhere, ..) = optimised(false, true, false, passes);
+            assert_eq!(terms(&m), terms(&elsewhere), "passes {passes}: as on another host");
+            assert_eq!(stored(&m), values);
+        }
+    }
+
+    #[test]
+    fn the_fold_is_on_an_rdna3_card_under_windows_only() {
+        for (amd, rdna3, folded) in [(true, true, true), (true, false, false), (false, true, false), (false, false, false)] {
+            let was = (
+                crate::emit::lower::TEST_HOST_AMD.replace(Some(amd)),
+                crate::emit::lower::TEST_HOST_RDNA3.replace(Some(rdna3)),
+            );
+            // Off Windows, `on_wine` is false: what a Windows host takes.
+            assert_eq!(crate::emit::repeated_tests_folded(), folded, "amd {amd}, rdna3 {rdna3}");
+            crate::emit::lower::TEST_HOST_AMD.set(was.0);
+            crate::emit::lower::TEST_HOST_RDNA3.set(was.1);
+        }
     }
 }

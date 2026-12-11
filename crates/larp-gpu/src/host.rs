@@ -4158,6 +4158,11 @@ fn create() -> windows::core::Result<Host> {
             .map(|d| d.DeviceId);
         let is_amd = amd_device.is_some();
         larp_shader::emit::set_host_amd(is_amd);
+        // RDNA 3's D3D12 compiler takes a branch made again behind a join of constants the
+        // wrong way (`larp_shader::emit::repeated_tests_folded`); RDNA 4's does not.
+        larp_shader::emit::set_host_rdna3(
+            amd_device.and_then(crate::amdgen::generation) == Some(crate::amdgen::AmdGen::Rdna3),
+        );
         if let Some(device_id) = amd_device {
             let generation = crate::amdgen::generation(device_id);
             tracing::info!(

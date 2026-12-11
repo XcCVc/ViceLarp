@@ -127,6 +127,13 @@ fn build() -> &'static [u8; 32] {
         if larp_shader::emit::shader_opt() & larp_shader::emit::SHADER_OPT_SELECTS != 0 {
             tracing::info!("shaders: LARP_SHADER_OPT narrowing of guarded selects (128) on");
         }
+        // And whether a test made again behind a join of constants is folded (an RDNA 3
+        // card under Windows only, `larp_shader::emit::repeated_tests_folded`): nothing on
+        // any other host, so the keys there stay as they were.
+        if larp_shader::emit::repeated_tests_folded() {
+            hash.update(b"amd_repeated_tests\0");
+            tracing::info!("shaders: RDNA 3 fold of a test made again behind a join on");
+        }
         *hash.finalize().as_bytes()
     })
 }
