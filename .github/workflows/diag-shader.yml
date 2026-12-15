@@ -2,7 +2,8 @@
 # with the fork's Windows switches as they are and then turned off.
 name: Diag shader tests
 on:
-  workflow_dispatch:
+  push:
+    branches: [diag-shader-dec15]
 permissions:
   contents: read
 jobs:
