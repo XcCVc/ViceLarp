@@ -384,10 +384,10 @@ pub fn pipelines(plan: Plan, cancel: &AtomicBool, report: &mut dyn FnMut(Stage, 
             let _ = p.listed_at.compare_exchange(u32::MAX, order.len() as u32, Ordering::Relaxed, Ordering::Relaxed);
             order.push(p.clone());
         }
-        queue(p);
+        queue(p, false);
     }
     for v in &plan.variants {
-        queue(v);
+        queue(v, false);
     }
     *LISTED_ORDER.lock().unwrap_or_else(|e| e.into_inner()) = order;
     let queued = at(&WAITING).saturating_sub(waiting_before) + at(&FINISHED).saturating_sub(before[0]);
