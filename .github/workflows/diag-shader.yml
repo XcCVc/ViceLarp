@@ -1,0 +1,56 @@
+# One-off diagnosis: which larp-shader lib test crashes on Windows (0xc0000005),
+# with the fork's Windows switches as they are and then turned off.
+name: Diag shader tests
+on:
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  diag:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_TERM_COLOR: never
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: false
+      - name: Build the shader lib tests
+        shell: bash
+        run: |
+          cargo test --locked -p larp-shader --lib --no-run --message-format=json \
+            | grep -o '"executable":"[^"]*larp_shader[^"]*"' | head -1 | cut -d'"' -f4 > exe.txt
+          cat exe.txt
+      - name: Each test on its own, switches as shipped
+        shell: bash
+        continue-on-error: true
+        run: |
+          EXE=$(cat exe.txt | sed 's#\\\\#/#g')
+          "$EXE" --list --format terse 2>/dev/null | sed -n 's/: test$//p' > tests.txt
+          wc -l tests.txt
+          : > crashed.txt
+          while read -r t; do
+            "$EXE" --exact "$t" --test-threads=1 -q > out.txt 2>&1
+            rc=$?
+            if [ $rc -ne 0 ]; then echo "FAIL rc=$rc $t"; tail -5 out.txt; echo "$t" >> crashed.txt; fi
+          done < tests.txt
+          echo "failed: $(wc -l < crashed.txt)"
+      - name: The failed ones with the fork's Windows switches off
+        shell: bash
+        continue-on-error: true
+        run: |
+          EXE=$(cat exe.txt | sed 's#\\\\#/#g')
+          for v in LARP_JOIN_EDGES LARP_LOOP_EXIT LARP_HEAP_FIRST_LANE LARP_NO_LIVE_QUADS ALL; do
+            while read -r t; do
+              if [ $v = ALL ]; then
+                LARP_JOIN_EDGES=0 LARP_LOOP_EXIT=0 LARP_HEAP_FIRST_LANE=0 LARP_NO_LIVE_QUADS=0 "$EXE" --exact "$t" --test-threads=1 -q > out.txt 2>&1
+              else
+                env $v=0 "$EXE" --exact "$t" --test-threads=1 -q > out.txt 2>&1
+              fi
+              echo "$v=0 rc=$? $t"
+            done < crashed.txt
+          done
