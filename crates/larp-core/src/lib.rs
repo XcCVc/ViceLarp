@@ -19,6 +19,7 @@
 //! * [`modqueue`]: mod changes asked for in the game, for the launcher to make.
 //! * [`upscale`]: the render size while an upscaler answers, on the title's grid.
 //! * [`wine`]: whether the process runs under Wine.
+//! * [`sha256`]: SHA-256, for the program's own file.
 
 pub mod bench;
 pub mod config;
@@ -39,6 +40,7 @@ mod placeholders;
 pub mod policy;
 pub mod prep;
 pub mod runinfo;
+pub mod sha256;
 pub mod switch;
 pub mod textdraw;
 pub mod uifont;
