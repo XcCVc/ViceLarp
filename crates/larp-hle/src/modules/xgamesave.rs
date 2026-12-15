@@ -77,8 +77,62 @@ const READABLE: usize = 100;
 /// Every save operation, so none sees another's half-made version.
 static SAVES: Mutex<()> = Mutex::new(());
 
+/// For a save operation the title asked for: the updates it submitted
+/// before are written first (in its order), as when a submission wrote
+/// before it returned.
 fn saves_lock() -> std::sync::MutexGuard<'static, ()> {
+    write_submitted(None);
     SAVES.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// An update the title submitted and its result, once written.
+struct Submitted {
+    update: Update,
+    hr: std::sync::OnceLock<HRESULT>,
+}
+
+/// Submitted updates not written yet, in the order the title submitted
+/// them: `submit_async` returns at once and a thread of `xasync` writes
+/// (fsyncs, removes the old version) off the title's thread.
+static SUBMITTED: Mutex<std::collections::VecDeque<std::sync::Arc<Submitted>>> =
+    Mutex::new(std::collections::VecDeque::new());
+/// Held while writing submitted updates, so they are written one at a
+/// time and in order (lock order: `WRITING`, then `SUBMITTED` or `SAVES`).
+static WRITING: Mutex<()> = Mutex::new(());
+
+/// Writes the submitted updates in order, until `until` is written (all of
+/// them for `None`). Whichever thread comes first writes the ones queued
+/// before its own, so a later update never lands before an earlier one.
+fn write_submitted(until: Option<&Submitted>) {
+    let _writing = WRITING.lock().unwrap_or_else(|e| e.into_inner());
+    loop {
+        if until.is_some_and(|u| u.hr.get().is_some()) {
+            return;
+        }
+        let next = SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).pop_front();
+        let Some(next) = next else { return };
+        let _ = next.hr.set(next.update.submit());
+    }
+}
+
+/// Submits `update` for writing in order after the ones before it; the
+/// call completes once it is written.
+fn submit_later(update: Update, block: *mut AsyncBlock) -> HRESULT {
+    let queued = std::sync::Arc::new(Submitted { update, hr: std::sync::OnceLock::new() });
+    SUBMITTED.lock().unwrap_or_else(|e| e.into_inner()).push_back(queued.clone());
+    let work = queued.clone();
+    let hr = xasync::pending_with(block, (&raw const SUBMIT).cast(), move || {
+        write_submitted(Some(&work));
+        match work.hr.get().copied().unwrap_or(NO_ACCESS) {
+            hr if hr < 0 => Err(hr),
+            _ => Ok(Vec::new()),
+        }
+    });
+    if hr < 0 {
+        // A call that did not begin (a bad block): written here, as before.
+        write_submitted(Some(&queued));
+    }
+    hr
 }
 
 /// `name` as a file name: letters, digits, `-` and `_` stay, every other
@@ -496,6 +550,7 @@ struct Container {
     name: String,
     dir: PathBuf,
 }
+#[derive(Clone)]
 struct Update {
     name: String,
     dir: PathBuf,
@@ -590,7 +645,8 @@ impl Update {
     }
 
     fn submit_locked(&self) -> HRESULT {
-        let _saves = saves_lock();
+        // (Not `saves_lock`: this is how a submitted update is written.)
+        let _saves = SAVES.lock().unwrap_or_else(|e| e.into_inner());
         let current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
@@ -1028,6 +1084,9 @@ extern "system" fn initialize_result(
     xasync::result(block, (&raw const INIT).cast(), out)
 }
 extern "system" fn close_provider(_: This, provider: *mut Provider) {
+    // Updates still being written are on disk before the provider goes
+    // (a title that quits after closing it keeps them).
+    write_submitted(None);
     take(provider);
 }
 
@@ -1299,9 +1358,14 @@ extern "system" fn delete_blob(_: This, update: *mut Update, name: *const c_char
     }
 }
 
+/// Writing a save (flushed files, the old version removed) took the
+/// title's calling thread; now a copy of the update is written in order
+/// on a thread of `xasync` and the call completes when it is on disk.
 extern "system" fn submit_async(_: This, update: *const Update, block: *mut AsyncBlock) -> HRESULT {
-    let hr = get(update).map_or(E_INVALIDARG, Update::submit);
-    xasync::finished(block, (&raw const SUBMIT).cast(), hr)
+    match get(update) {
+        Some(update) => submit_later(update.clone(), block),
+        None => xasync::finished(block, (&raw const SUBMIT).cast(), E_INVALIDARG),
+    }
 }
 extern "system" fn submit_result(_: This, block: *mut AsyncBlock) -> HRESULT {
     let none = std::ptr::null_mut();
@@ -1560,4 +1624,162 @@ fn layout_writes_checked_size() {
     let out = layout(&[("a".to_string(), vec![7; 5])], 0).unwrap();
     assert_eq!(&out[8..12], &5u32.to_le_bytes());
     assert_eq!(reportable_size(u64::from(u32::MAX) + 2), None);
+}
+
+#[cfg(test)]
+mod submit_tests {
+    use super::*;
+    use xasync::{XAsyncGetStatus, XTaskQueueCloseHandle, XTaskQueueCreate};
+
+    fn temp_root(tag: &str) -> PathBuf {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-{tag}-{}-{unique}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap(); // as `Provider::open` makes it
+        root
+    }
+
+    fn block(queue: *const xasync::Queue) -> Box<AsyncBlock> {
+        Box::new(AsyncBlock { queue, context: std::ptr::null_mut(), callback: None, internal: [0; 4] })
+    }
+
+    fn slot(root: &Path, data: &[u8]) -> Update {
+        Update {
+            name: "Slot".into(),
+            dir: container_dir(root, "Slot"),
+            display: None,
+            changes: vec![("a".into(), Some(data.to_vec()))],
+        }
+    }
+
+    /// `XGameSaveSubmitUpdateAsync` returns before the save is written (on
+    /// the old code it waited for the write: here, for the lock another
+    /// thread holds, so the test hung), writes the updates in the order
+    /// they were submitted, and does not need the update after the call.
+    #[test]
+    fn a_submitted_update_is_written_after_the_call_and_in_order() {
+        let root = temp_root("submit-order");
+        let dir = container_dir(&root, "Slot");
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let (first, second) = (block(q), block(q));
+        let [first, second] = [first, second].map(Box::into_raw);
+
+        // Another save operation holds the saves until told.
+        let (held_tx, held_rx) = std::sync::mpsc::channel();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _saves = SAVES.lock().unwrap_or_else(|e| e.into_inner());
+            held_tx.send(()).unwrap();
+            let _ = go_rx.recv();
+        });
+        held_rx.recv().unwrap();
+        for (data, block) in [(&b"one"[..], first), (&b"two"[..], second)] {
+            let update = slot(&root, data);
+            assert_eq!(submit_async(std::ptr::null(), &update, block), S_OK);
+            drop(update); // the title closes it at once
+        }
+        assert_eq!(XAsyncGetStatus(first, false), xasync::E_PENDING);
+        assert_eq!(XAsyncGetStatus(second, false), xasync::E_PENDING);
+        assert!(current(&dir).map_or(true, |v| v.is_none()), "nothing is written while the saves are held");
+
+        go_tx.send(()).unwrap();
+        holder.join().unwrap();
+        assert_eq!(XAsyncGetStatus(first, true), S_OK);
+        assert_eq!(XAsyncGetStatus(second, true), S_OK);
+        assert_eq!(submit_result(std::ptr::null(), first), S_OK);
+        assert_eq!(submit_result(std::ptr::null(), second), S_OK);
+        let version = current(&dir).unwrap().unwrap();
+        assert_eq!(version.highest, 2, "two versions were written");
+        let c = Container { name: "Slot".into(), dir: dir.clone() };
+        assert_eq!(read(&c, None).unwrap(), vec![("a".to_string(), b"two".to_vec())]);
+
+        // SAFETY: boxes made above, their calls finished and fetched.
+        unsafe { drop((Box::from_raw(first), Box::from_raw(second))) };
+        XTaskQueueCloseHandle(q);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// A save operation the title asks for after a submission (a read, the
+    /// provider closed) sees it written, as when the submission wrote before
+    /// it returned; a failed write is the call's result.
+    #[test]
+    fn a_later_save_operation_sees_the_submitted_update_and_failures_are_reported() {
+        let root = temp_root("submit-then-read");
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let done = Box::into_raw(block(q));
+        let update = slot(&root, b"saved");
+        assert_eq!(submit_async(std::ptr::null(), &update, done), S_OK);
+        let c = Container { name: "Slot".into(), dir: container_dir(&root, "Slot") };
+        assert_eq!(read(&c, None).unwrap(), vec![("a".to_string(), b"saved".to_vec())]);
+        assert_eq!(XAsyncGetStatus(done, true), S_OK);
+
+        // Too big for the quota: the result says so.
+        let refused = Box::into_raw(block(q));
+        let mut big = slot(&root, b"");
+        big.changes = (0..2).map(|i| (format!("b{i}"), Some(vec![0; 9 << 20]))).collect();
+        assert_eq!(submit_async(std::ptr::null(), &big, refused), S_OK);
+        assert_eq!(XAsyncGetStatus(refused, true), UPDATE_TOO_BIG);
+        assert_eq!(submit_result(std::ptr::null(), refused), UPDATE_TOO_BIG);
+
+        // SAFETY: boxes made above, their calls finished.
+        unsafe { drop((Box::from_raw(done), Box::from_raw(refused))) };
+        XTaskQueueCloseHandle(q);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// The calling thread's time for one save submission: the write itself
+    /// (what the call did before) and the call now. Run by hand:
+    /// `cargo test -p larp-hle --lib submit_calling_thread_time -- --ignored --nocapture`.
+    #[test]
+    #[ignore = "measurement, not a check"]
+    fn submit_calling_thread_time() {
+        const RUNS: usize = 30;
+        let root = temp_root("submit-time");
+        // A few other containers, as a profile's slots would be.
+        for i in 0..4 {
+            let other = Update {
+                name: format!("Other{i}"),
+                dir: container_dir(&root, &format!("Other{i}")),
+                display: None,
+                changes: vec![("data".into(), Some(vec![7; 1 << 20]))],
+            };
+            assert_eq!(other.submit(), S_OK);
+        }
+        let blobs = |seed: u8| -> Vec<(String, Option<Vec<u8>>)> {
+            vec![("a".into(), Some(vec![seed; 1 << 20])), ("b".into(), Some(vec![seed; 64 << 10]))]
+        };
+        let median = |mut v: Vec<f64>| {
+            v.sort_by(f64::total_cmp);
+            (v[v.len() / 2], v[v.len() * 9 / 10], v[v.len() - 1])
+        };
+        let mut written = Vec::new();
+        for i in 0..RUNS {
+            let mut update = slot(&root, b"");
+            update.changes = blobs(i as u8);
+            let began = std::time::Instant::now();
+            assert_eq!(update.submit(), S_OK);
+            written.push(began.elapsed().as_secs_f64() * 1e3);
+        }
+        let mut q = std::ptr::null();
+        assert_eq!(XTaskQueueCreate(0, 0, &mut q), S_OK);
+        let mut called = Vec::new();
+        for i in 0..RUNS {
+            let mut update = slot(&root, b"");
+            update.changes = blobs(i as u8);
+            let call = Box::into_raw(block(q));
+            let began = std::time::Instant::now();
+            assert_eq!(submit_async(std::ptr::null(), &update, call), S_OK);
+            called.push(began.elapsed().as_secs_f64() * 1e3);
+            assert_eq!(XAsyncGetStatus(call, true), S_OK);
+            // SAFETY: a box made above, its call finished.
+            unsafe { drop(Box::from_raw(call)) };
+        }
+        XTaskQueueCloseHandle(q);
+        let (m, p90, most) = median(written);
+        println!("write on the calling thread (before): median {m:.3} ms, p90 {p90:.3} ms, max {most:.3} ms");
+        let (m, p90, most) = median(called);
+        println!("submit_async on the calling thread (after): median {m:.3} ms, p90 {p90:.3} ms, max {most:.3} ms");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }
