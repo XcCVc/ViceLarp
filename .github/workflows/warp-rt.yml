@@ -1,0 +1,49 @@
+name: warp-rt
+on:
+  push:
+    branches: [rt-dec22]
+jobs:
+  warp:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    env:
+      CARGO_TERM_COLOR: never
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+      - name: Compile the test shaders and the thirteen
+        shell: bash
+        run: |
+          DXC=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin"/10.*/x64/dxc.exe | sort -V | tail -1)
+          "$DXC" --version || true
+          mkdir -p warp-dxil/replace/intel
+          c() { "$DXC" -nologo -T cs_6_6 -E main -HV 2021 -enable-16bit-types -O3 -Qstrip_reflect -Qstrip_debug "$@"; }
+          D=crates/larp-gpu/tests/warp_rt
+          c $D/trace.hlsl -Fo warp-dxil/trace-plain.dxil
+          c $D/trace.hlsl -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-guard.dxil
+          c $D/instances.hlsl -Fo warp-dxil/instances.dxil
+          for h in 02737aba304c298a 306e8053bb5c7b83 3592426e3e9142d8 36f04a4ed0ad1d9b 3adb6fc86da11a5b 3d121c93c7f9a057 9ac4b1d124bf5473 a1b20bc47e3c9597 a74a0746279f960d aeb93e0888250bd3 b58eb3ca6ee46427 be59cd593738e557 f22a76fcb967ee59; do
+            c shaders/replace/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -Fo warp-dxil/replace/$h.compute.dxil
+            c shaders/replace/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -DLARP_COMMITTED_GUARD -Fo warp-dxil/replace/intel/$h.compute.dxil
+          done
+          ls -l warp-dxil warp-dxil/replace | head -40
+      - name: Both forms and the pipelines on the software adapter
+        shell: bash
+        run: |
+          export WARP_DXIL="$(cygpath -w "$PWD/warp-dxil")" SHADER_REPLACE="$(cygpath -w "$PWD/warp-dxil/replace")"
+          cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1
+      - name: The layer's tests
+        if: always()
+        shell: bash
+        run: cargo test --locked -p larp-gpu -p larp-core --lib --no-fail-fast
+      - name: The benchmarks
+        if: always()
+        shell: bash
+        run: |
+          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          cargo test --release --locked -p larp-gpu --lib -- --ignored --nocapture --test-threads=1 benchmark_the_live benchmark_a_build_calls benchmark_a_drain
