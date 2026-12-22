@@ -742,6 +742,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
         let offsets: Vec<u32> = group.iter().map(|o| o.heap.as_ref().map_or(0, |h| h.1)).collect();
         let counts: Vec<u32> = group.iter().map(|o| o.tiles).collect();
         let n = group.len() as u32;
+        let began = std::time::Instant::now();
         // SAFETY: our queue, a live reserved buffer and heap; arrays of `n` each; the regions lie
         // in the buffer and the heap ranges in the heap (pieces of it).
         unsafe {
@@ -758,6 +759,7 @@ fn update(queue: &ID3D12CommandQueue, ops: &mut [Op]) {
                 D3D12_TILE_MAPPING_FLAG_NONE,
             );
         }
+        larp_core::hitches::add_since(larp_core::hitches::Counter::TileMaps, larp_core::hitches::Counter::TileMapUs, began);
     }
 }
 
