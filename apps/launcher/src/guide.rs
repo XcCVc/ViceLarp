@@ -352,11 +352,11 @@ pub fn advice(opt: Opt, pc: &Pc) -> Advice {
             Picture::Window,
         ),
         Opt::OldCard => {
-            let what = "Starts the game on a card with no ray tracing, where it stops by itself (exit 78). For: GTX 1650. Not needed: GTX 1660, RTX 20 or RX 6000 and newer. No help: RX 500, RX 5000, Vega and GTX 10, which have no mesh shaders, the way the game draws. Dark places stay too dark, and it may freeze or crash.";
+            let what = "Starts the game on a card with no ray tracing or no mesh shaders, where it stops by itself (exit 78). For: GTX 1650, RX 500, RX 5000, Vega. Not needed: GTX 1660, RTX 20 or RX 6000 and newer. Dark places stay too dark, see-through clothes may flicker, and it may be slow, freeze or crash.";
             if pc.rdna4 {
-                (NotImportant, "Your RX 9000 has ray tracing: this changes nothing on it.".into(), what, Picture::Slices)
+                (NotImportant, "Your RX 9000 has all of it: this changes nothing on it.".into(), what, Picture::Slices)
             } else {
-                (Depends, "On the card: only one that has mesh shaders but no ray tracing needs it.".into(), what, Picture::Slices)
+                (Depends, "On the card: only one with no ray tracing or no mesh shaders needs it.".into(), what, Picture::Slices)
             }
         }
         Opt::Console => {

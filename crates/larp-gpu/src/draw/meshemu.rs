@@ -83,7 +83,7 @@ use super::{
 use crate::barriers::{Wait, legacy, sync_wait, wait};
 use crate::host::{HostList, host};
 use crate::hostmem::Pool;
-use crate::mesh_counts::{self, What, count};
+use crate::mesh_counts::{self, What};
 use crate::pipeline::host::HostPipeline;
 use crate::pipeline::host::meshemu::Emulated;
 
@@ -153,7 +153,7 @@ fn waits(list: &HostList, at: At, made: bool) {
         _ if legacy::on() => {}
         _ => wait(list, Wait::WindowCull),
     }
-    count(What::Waits, 1);
+    list.mesh_counts.count(What::Waits, 1);
     noted!(list, order::Event::Wait { all: at == At::Start });
     if legacy::on() {
         transitions(list, at, made);
@@ -432,15 +432,15 @@ impl Recording {
         self.run.insert(Run::new(list))
     }
 
-    /// A draw of the title's is in the run.
-    fn drew(&mut self) {
+    /// A draw of the title's is in the run, recorded into `list`.
+    fn drew(&mut self, list: &HostList) {
         let Some(run) = &mut self.run else { return };
         run.draws += 1;
         match run.draws {
-            1 => count(What::First, 1),
-            2 => count(What::Second, 1),
-            3 => count(What::Third, 1),
-            10 => count(What::Tenth, 1),
+            1 => list.mesh_counts.count(What::First, 1),
+            2 => list.mesh_counts.count(What::Second, 1),
+            3 => list.mesh_counts.count(What::Third, 1),
+            10 => list.mesh_counts.count(What::Tenth, 1),
             _ => {}
         }
     }
@@ -617,7 +617,7 @@ impl State {
         };
         let at = run.used;
         run.used += bytes;
-        count(What::Bytes, bytes);
+        list.mesh_counts.count(What::Bytes, bytes);
         at
     }
 
@@ -639,16 +639,16 @@ impl State {
         let draws = match work {
             Work::Groups(0) => Some(Draws::Direct { place: Place { records: 0, indices: 0 }, indices: 0 }),
             Work::Groups(groups) => {
-                count(What::Direct, 1);
-                count(What::DirectGroups, u64::from(groups));
+                list.mesh_counts.count(What::Direct, 1);
+                list.mesh_counts.count(What::DirectGroups, u64::from(groups));
                 match ahead {
                     Some(ahead) => self.mesh_groups_ahead(list, ahead.written, e, arena, groups),
                     None => self.mesh_groups(list, p, e, arena, groups),
                 }
             }
             Work::Indirect(asked) => {
-                count(What::Indirect, 1);
-                count(What::Records, u64::from(asked.records));
+                list.mesh_counts.count(What::Indirect, 1);
+                list.mesh_counts.count(What::Records, u64::from(asked.records));
                 self.mesh_indirect(list, ahead, e, arena, &asked)
             }
         };
@@ -657,7 +657,7 @@ impl State {
         }
         let Some(m) = self.mesh.as_mut() else { return false };
         if draws.as_ref().is_some_and(|draws| !matches!(draws, Draws::Direct { indices: 0, .. })) {
-            m.drew();
+            m.drew(list);
         }
         m.draws = draws;
         m.draws.is_some()
@@ -681,7 +681,7 @@ impl State {
         side.mesh_outputs(ahead, e, arena, place);
         // SAFETY: an open list with everything set.
         unsafe { ahead.list.Dispatch(groups, 1, 1) };
-        count(What::Dispatches, 1);
+        ahead.mesh_counts.count(What::Dispatches, 1);
         noted!(ahead, order::Event::write(arena.gpu + place.records, bytes));
         Some(Draws::Direct { place, indices: e.shape.indices_of(groups) as u32 })
     }
@@ -712,7 +712,7 @@ impl State {
                 }
                 list.list.Dispatch(n, 1, 1);
             }
-            count(What::Dispatches, 1);
+            list.mesh_counts.count(What::Dispatches, 1);
             noted!(list, order::Event::write(arena.gpu + place.records, bytes));
             if let Some((param, _)) = base {
                 self.sent.forget(true, param);
@@ -815,7 +815,7 @@ impl State {
             l.SetComputeRootUnorderedAccessView(5, arena.gpu);
             l.Dispatch(1, 1, 1);
         }
-        count(What::Dispatches, 1);
+        makes.mesh_counts.count(What::Dispatches, 1);
         noted!(makes, order::Event::write(made_gpu, MADE_BYTES * u64::from(records)));
         noted!(makes, order::Event::write(arena.gpu + 4 * u64::from(header), 4 * u64::from(HEADER * records)));
         noted!(makes, order::Event::take(arena.gpu + 4 * u64::from(TAKEN), begins));
@@ -855,7 +855,7 @@ impl State {
                 }
                 writes.list.ExecuteIndirect(&signature, 1, &made.0, made.1 + u64::from(i) * MADE_BYTES, None, 0);
             }
-            count(What::Dispatches, 1);
+            writes.mesh_counts.count(What::Dispatches, 1);
             noted!(writes, order::Event::read(made_gpu + u64::from(i) * MADE_BYTES, 12));
             noted!(writes, order::Event::read(arena.gpu + 4 * u64::from(header + HEADER * i), 4 * u64::from(HEADER)));
             noted!(writes, order::Event::write(arena.gpu + from, ROOM - from).shared(shares.1));
@@ -941,7 +941,7 @@ impl State {
                     self.sent.set(list, false, e.read_records, Arg::Srv, arena.gpu + place.records);
                     l.DrawIndexedInstanced(*indices, 1, (place.indices / 4) as u32, 0, 0);
                 }
-                count(What::Draws, 1);
+                list.mesh_counts.count(What::Draws, 1);
                 noted!(list, {
                     let end = place.indices + 4 * u64::from(*indices);
                     order::Event::draw(arena.gpu + place.records, end - place.records)
@@ -954,7 +954,7 @@ impl State {
                     self.sent.set(list, false, e.read_records, Arg::Srv, arena.gpu);
                     l.ExecuteIndirect(&signature, *records, &made.0, made.1 + 12, None, 0);
                 }
-                count(What::Draws, 1);
+                list.mesh_counts.count(What::Draws, 1);
                 #[cfg(test)]
                 if let Draws::Indirect { shares: (from, tag), .. } = draws {
                     // SAFETY: a live buffer.

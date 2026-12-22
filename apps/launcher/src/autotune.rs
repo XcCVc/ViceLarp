@@ -43,6 +43,13 @@ pub fn recommend(m: &Machine) -> Profile {
     }
 }
 
+/// The same where the card's own answer is known: one that runs the game
+/// only with `crate::cardcheck::OPTION` (`old`) draws it in a slower way,
+/// whatever memory it has, so the lightest profile suits it.
+pub fn recommend_on(m: &Machine, old: bool) -> Profile {
+    if old { Profile::Potato } else { recommend(m) }
+}
+
 /// The PC in a few words: `AMD Radeon RX 9070 XT, 16 GB, 165 Hz, Windows`.
 pub fn detected(m: &Machine, card_name: Option<&str>) -> String {
     let mut parts = vec![card_name.filter(|n| !n.trim().is_empty()).map_or("No graphics card found".to_owned(), |n| n.trim().to_owned())];
@@ -181,6 +188,14 @@ mod tests {
 
     fn fsr_version(m: &Machine) -> Option<&'static str> {
         targets(recommend(m), m).iter().find(|(f, _)| *f == Field::FsrVersion).map(|(_, v)| *v)
+    }
+
+    #[test]
+    fn a_card_that_needs_the_old_card_option_gets_the_lightest_and_no_other_does() {
+        let rx580 = pc(gpu::AMD, 0x6fdf, Some(8), Some(60), false);
+        assert_eq!((recommend_on(&rx580, true), recommend_on(&rx580, false)), (Profile::Potato, Profile::Balanced));
+        let rx9070 = pc(gpu::AMD, 0x7550, Some(16), Some(165), false);
+        assert_eq!(recommend_on(&rx9070, false), recommend(&rx9070));
     }
 
     /// The whole table: every maker, each memory tier, each display tier,

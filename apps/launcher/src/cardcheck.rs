@@ -1,7 +1,7 @@
 //! The card check: whether a graphics card of this PC can run the game at
 //! all, said before the first Play. larp.exe stops at its start on a card
-//! without mesh shaders or ray tracing (exit code 78), and nothing said so
-//! before that.
+//! without mesh shaders or ray tracing (exit code 78), unless [`OPTION`] is
+//! on, and nothing said so before that.
 //!
 //! The cards are asked, never guessed from their names. As the FSR
 //! pre-check (`crate::fsrprobe`), it runs in a process of its own:
@@ -33,13 +33,14 @@ const PLAYED: u64 = 10 * 60;
 const MAX_CARDS: usize = 16;
 const NAME_MAX: usize = 128;
 
-/// The option that starts the game on a card without ray tracing alone
+/// The option that starts the game on a card without ray tracing, or
+/// without mesh shaders where the shader model the game's programs need runs
 /// (`Settings::old_card`), as its row on the Graphics page is named.
 pub const OPTION: &str = "Old graphics card";
 
 /// Which cards it is for, by example, under its row.
-pub const EXAMPLES: &str = "Turn it on for: GTX 1650. No need: GTX 1660, RTX 20, RX 6000 and anything newer. Can't help: RX 500, RX 5000, \
-                            Vega and GTX 10, which have no mesh shaders, the way the game draws its world.";
+pub const EXAMPLES: &str = "Turn it on for: GTX 1650, RX 500, RX 5000 and Vega. No need: GTX 1660, RTX 20, RX 6000 and anything newer, \
+                            where it changes nothing.";
 
 /// The cards that can, in a player's words.
 pub const NEEDS: &str = "It needs at least a Radeon RX 6000 or GeForce RTX 20 card.";
@@ -57,6 +58,10 @@ pub struct Asked {
     pub mesh_shaders: Option<bool>,
     /// Ray tracing of any tier: larp runs from tier 1.0.
     pub ray_tracing: Option<bool>,
+    /// Shader model 6.6: without mesh shaders of its own, a card needs it
+    /// for the way [`OPTION`] draws instead (`larp_gpu::host`
+    /// `mesh_emulation`). With them it is part of their answer there.
+    pub model: Option<bool>,
 }
 
 impl Asked {
@@ -78,7 +83,9 @@ impl Asked {
 pub struct Cannot {
     pub name: String,
     lacks: &'static str,
-    /// Only ray tracing is missing: [`OPTION`] starts the game on it.
+    /// Mesh shaders are among what it lacks.
+    no_mesh: bool,
+    /// [`OPTION`] starts the game on it.
     pub option: bool,
 }
 
@@ -90,8 +97,10 @@ impl Cannot {
 
     /// The line under it: which card, what it lacks, what would do.
     pub fn line(&self) -> String {
-        let Self { name, lacks, option } = self;
-        if *option {
+        let Self { name, lacks, no_mesh, option } = self;
+        if *option && *no_mesh {
+            format!("{name} has no {lacks}. {OPTION} on the Graphics page starts the game without them: new and not tested on such a card, it may be slow, freeze or crash.")
+        } else if *option {
             format!("{name} has no {lacks}. {OPTION} on the Graphics page starts the game without it: not tested on such a card, it may freeze or crash.")
         } else {
             format!("{name} has no {lacks}, which the game is drawn with. {NEEDS}")
@@ -115,7 +124,9 @@ impl Cannot {
 
     /// The hover: what the option does, or why nothing here helps.
     pub fn more(&self) -> String {
-        let more = if self.option {
+        let more = if self.option && self.no_mesh {
+            "Dark places stay darker than they should be, since the game lights them with ray tracing, and see-through clothes may flicker."
+        } else if self.option {
             "Dark places stay darker than they should be, since the game lights them with ray tracing."
         } else {
             "This is the card itself: no setting, driver or new download adds it, and nothing is wrong with your files."
@@ -140,8 +151,10 @@ pub fn judge(cards: &[Asked]) -> Option<Cannot> {
             _ => "ray tracing",
         }
     };
-    let option = first.d3d12 == Some(true) && first.mesh_shaders == Some(true);
-    Some(Cannot { name: first.name.clone(), lacks, option })
+    let no_mesh = first.mesh_shaders == Some(false);
+    let draws = first.mesh_shaders == Some(true) || (no_mesh && first.model == Some(true));
+    let option = first.d3d12 == Some(true) && draws;
+    Some(Cannot { name: first.name.clone(), lacks, no_mesh, option })
 }
 
 /// Whether the cards are worth asking.
@@ -178,8 +191,8 @@ fn clean(name: &str) -> String {
 pub fn listing(cards: &[Asked]) -> String {
     let mut out = String::new();
     for c in cards {
-        let (d3d12, mesh, rays) = (word(c.d3d12), word(c.mesh_shaders), word(c.ray_tracing));
-        out.push_str(&format!("card\t{}\t{d3d12}\t{mesh}\t{rays}\n", clean(&c.name)));
+        let [d3d12, mesh, rays, model] = [c.d3d12, c.mesh_shaders, c.ray_tracing, c.model].map(word);
+        out.push_str(&format!("card\t{}\t{d3d12}\t{mesh}\t{rays}\t{model}\n", clean(&c.name)));
     }
     out + "done\n"
 }
@@ -192,11 +205,12 @@ pub fn parse(out: &str) -> Option<Vec<Asked>> {
         let parts: Vec<&str> = line.trim_end_matches('\r').split('\t').collect();
         match parts[..] {
             ["done"] => return Some(cards),
-            ["card", name, d3d12, mesh, rays] if !name.is_empty() && cards.len() < MAX_CARDS => cards.push(Asked {
+            ["card", name, d3d12, mesh, rays, model] if !name.is_empty() && cards.len() < MAX_CARDS => cards.push(Asked {
                 name: clean(name),
                 d3d12: read_word(d3d12)?,
                 mesh_shaders: read_word(mesh)?,
                 ray_tracing: read_word(rays)?,
+                model: read_word(model)?,
             }),
             ["card", ..] => return None,
             // A driver's own output.
@@ -276,16 +290,17 @@ fn ask(shared: &Shared) -> Option<Vec<Asked>> {
     (done.code == Some(0)).then(|| parse(&done.out)).flatten()
 }
 
-/// The preview's stand-in: its `old` card (`crate::gpu::detect`) has none
-/// of it and its `gtx1650` no ray tracing, read through the same lines the
-/// check prints.
+/// The preview's stand-in: its `old` card (`crate::gpu::detect`) has
+/// neither, its `tooold` not the shader model either, and its `gtx1650` no
+/// ray tracing, read through the same lines the check prints.
 #[cfg(not(windows))]
 fn ask(_: &Shared) -> Option<Vec<Asked>> {
     let _ = LIMIT;
     let name = crate::gpu::detect().0?.name;
     let card = std::env::var("LARPCITY_PREVIEW_CARD").unwrap_or_default();
-    let (mesh, rays) = (card != "old", card != "old" && card != "gtx1650");
-    parse(&listing(&[Asked { name, d3d12: Some(true), mesh_shaders: Some(mesh), ray_tracing: Some(rays) }]))
+    let mesh = !matches!(&*card, "old" | "tooold");
+    let (rays, model) = (mesh && card != "gtx1650", card != "tooold");
+    parse(&listing(&[Asked { name, d3d12: Some(true), mesh_shaders: Some(mesh), ray_tracing: Some(rays), model: Some(model) }]))
 }
 
 // ------------------------------------------------------------- the check ---
@@ -311,9 +326,9 @@ mod windows_card {
 
     use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
     use windows::Win32::Graphics::Direct3D12::{
-        D3D12_FEATURE, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7, D3D12_FEATURE_DATA_D3D12_OPTIONS5,
-        D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_RAYTRACING_TIER_NOT_SUPPORTED,
-        ID3D12Device,
+        D3D_SHADER_MODEL_6_6, D3D12_FEATURE, D3D12_FEATURE_D3D12_OPTIONS5, D3D12_FEATURE_D3D12_OPTIONS7,
+        D3D12_FEATURE_DATA_D3D12_OPTIONS5, D3D12_FEATURE_DATA_D3D12_OPTIONS7, D3D12_FEATURE_DATA_SHADER_MODEL,
+        D3D12_FEATURE_SHADER_MODEL, D3D12_MESH_SHADER_TIER_NOT_SUPPORTED, D3D12_RAYTRACING_TIER_NOT_SUPPORTED, ID3D12Device,
     };
     use windows::Win32::Graphics::Dxgi::{DXGI_ERROR_UNSUPPORTED, IDXGIAdapter1};
     use windows::core::Interface;
@@ -323,7 +338,11 @@ mod windows_card {
     /// The device's answer to `feature`; none when Windows does not know the
     /// question (a Windows 10 before 2004 has no mesh shader one).
     fn options<T: Default>(device: &ID3D12Device, feature: D3D12_FEATURE) -> Option<T> {
-        let mut data = T::default();
+        answer(device, feature, T::default())
+    }
+
+    /// The same where the question is asked in `data` itself.
+    fn answer<T>(device: &ID3D12Device, feature: D3D12_FEATURE, mut data: T) -> Option<T> {
         // SAFETY: each caller names the feature `T` is the answer of, and
         // its size is given.
         unsafe { device.CheckFeatureSupport(feature, (&raw mut data).cast(), size_of::<T>() as u32) }.ok()?;
@@ -338,31 +357,42 @@ mod windows_card {
             // "Unsupported" is the card's own answer; any other failure (a
             // driver being updated) says nothing of the card.
             let d3d12 = (made == DXGI_ERROR_UNSUPPORTED).then_some(false);
-            return Asked { name, d3d12, mesh_shaders: None, ray_tracing: None };
+            return Asked { name, d3d12, mesh_shaders: None, ray_tracing: None, model: None };
         }
         // SAFETY: the device just made, owned from here on.
         let device = unsafe { ID3D12Device::from_raw(raw) };
         let mesh = options::<D3D12_FEATURE_DATA_D3D12_OPTIONS7>(&device, D3D12_FEATURE_D3D12_OPTIONS7);
         let rays = options::<D3D12_FEATURE_DATA_D3D12_OPTIONS5>(&device, D3D12_FEATURE_D3D12_OPTIONS5);
+        // The highest asked about goes in; the card's own, or that, comes back.
+        let model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+        let model = answer(&device, D3D12_FEATURE_SHADER_MODEL, model);
         Asked {
             name,
             d3d12: Some(true),
             mesh_shaders: mesh.map(|o| o.MeshShaderTier != D3D12_MESH_SHADER_TIER_NOT_SUPPORTED),
             ray_tracing: rays.map(|o| o.RaytracingTier != D3D12_RAYTRACING_TIER_NOT_SUPPORTED),
+            model: model.map(|m| m.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0),
         }
     }
 }
 
-/// The verdict on an old card, for the tests of what shows it.
+/// The verdict on a card that lacks both and runs with the option, for the
+/// tests of what shows it.
 #[cfg(test)]
 pub fn tests_old_card() -> Cannot {
-    Cannot { name: "AMD Radeon RX 580 2048SP".into(), lacks: "mesh shaders and no ray tracing", option: false }
+    Cannot { name: "AMD Radeon RX 580 2048SP".into(), lacks: "mesh shaders and no ray tracing", no_mesh: true, option: true }
+}
+
+/// The verdict on a card nothing here starts the game on, for the same tests.
+#[cfg(test)]
+pub fn tests_too_old_card() -> Cannot {
+    Cannot { name: "AMD Radeon R9 200 Series".into(), lacks: "mesh shaders and no ray tracing", no_mesh: true, option: false }
 }
 
 /// The verdict on a card that lacks ray tracing alone, for the same tests.
 #[cfg(test)]
 pub fn tests_no_ray_tracing() -> Cannot {
-    Cannot { name: "NVIDIA GeForce GTX 1650".into(), lacks: "ray tracing", option: true }
+    Cannot { name: "NVIDIA GeForce GTX 1650".into(), lacks: "ray tracing", no_mesh: false, option: true }
 }
 
 #[cfg(test)]
@@ -370,29 +400,58 @@ mod tests {
     use super::*;
     use crate::gpu::{AMD, Card, NVIDIA};
 
+    /// A card that runs the shader model.
     fn asked(name: &str, d3d12: Option<bool>, mesh_shaders: Option<bool>, ray_tracing: Option<bool>) -> Asked {
-        Asked { name: name.into(), d3d12, mesh_shaders, ray_tracing }
+        Asked { name: name.into(), d3d12, mesh_shaders, ray_tracing, model: d3d12 }
+    }
+
+    /// The same without it, or where that is not known.
+    fn below(model: Option<bool>, card: Asked) -> Asked {
+        Asked { model, ..card }
     }
 
     const YES: Option<bool> = Some(true);
     const NO: Option<bool> = Some(false);
 
     #[test]
-    fn an_old_card_is_told_what_it_lacks_and_what_would_do() {
-        let c = judge(&[asked("AMD Radeon RX 580 2048SP", YES, NO, NO)]).unwrap();
+    fn a_card_too_old_is_told_what_it_lacks_and_what_would_do() {
+        let c = judge(&[below(NO, asked("AMD Radeon R9 200 Series", YES, NO, NO))]).unwrap();
         assert_eq!(
             c.line(),
-            "AMD Radeon RX 580 2048SP has no mesh shaders and no ray tracing, which the game is drawn with. \
+            "AMD Radeon R9 200 Series has no mesh shaders and no ray tracing, which the game is drawn with. \
              It needs at least a Radeon RX 6000 or GeForce RTX 20 card."
         );
-        assert_eq!(c, tests_old_card());
+        assert_eq!(c, tests_too_old_card());
         assert!(c.more().contains("nothing is wrong with your files"));
         assert_eq!(c.title(), "This card can't run the game");
         assert!(!c.option && !c.more().contains(OPTION), "{}", c.more());
-        // Mesh shaders alone missing, or DirectX 12 itself: no option either.
-        assert!([asked("A", YES, NO, YES), asked("A", NO, None, None)].iter().all(|a| !judge(std::slice::from_ref(a)).unwrap().option));
-        assert!(judge(&[asked("A", YES, NO, YES)]).unwrap().line().starts_with("A has no mesh shaders,"));
-        assert!(judge(&[asked("A", NO, None, None)]).unwrap().line().starts_with("A has no full DirectX 12,"));
+        // DirectX 12 itself missing: no option either.
+        let c = judge(&[asked("A", NO, None, None)]).unwrap();
+        assert!(!c.option && c.line().starts_with("A has no full DirectX 12,"), "{}", c.line());
+    }
+
+    #[test]
+    fn a_card_without_mesh_shaders_is_pointed_at_the_option_where_the_shader_model_runs() {
+        let c = judge(&[asked("AMD Radeon RX 580 2048SP", YES, NO, NO)]).unwrap();
+        assert_eq!(c, tests_old_card());
+        assert_eq!((c.title(), c.short()), ("This card needs one option on", "Option is off"));
+        assert_eq!(
+            c.line(),
+            "AMD Radeon RX 580 2048SP has no mesh shaders and no ray tracing. Old graphics card on the Graphics page starts \
+             the game without them: new and not tested on such a card, it may be slow, freeze or crash."
+        );
+        assert!(c.more().contains("Dark places") && c.more().contains("see-through clothes"), "{}", c.more());
+        // Mesh shaders alone missing: the same.
+        let mesh = judge(&[asked("A", YES, NO, YES)]).unwrap();
+        assert!(mesh.option && mesh.line().starts_with("A has no mesh shaders. Old graphics card"), "{}", mesh.line());
+        // A shader model that could not be asked promises nothing, and one
+        // that is missing takes the option away.
+        for model in [None, NO] {
+            assert!(!judge(&[below(model, asked("A", YES, NO, NO))]).unwrap().option);
+        }
+        // The other way's cards draw as before: their shader model changes nothing.
+        assert!(judge(&[below(None, asked("A", YES, YES, NO))]).unwrap().option);
+        assert_eq!(judge(&[below(None, asked("A", YES, YES, YES))]), None);
     }
 
     #[test]
@@ -411,10 +470,13 @@ mod tests {
         let gtx = asker(c.clone());
         assert_eq!((gtx.cannot(false), gtx.cannot(true)), (Some(c), None));
         assert!(gtx.option_helps());
-        // The option changes nothing for a card that lacks more.
         let rx = asker(tests_old_card());
-        assert_eq!(rx.cannot(true), Some(tests_old_card()));
-        assert!(!rx.option_helps() && !Asker::default().option_helps());
+        assert_eq!((rx.cannot(false), rx.cannot(true)), (Some(tests_old_card()), None));
+        assert!(rx.option_helps());
+        // The option changes nothing for a card that lacks more.
+        let too_old = asker(tests_too_old_card());
+        assert_eq!(too_old.cannot(true), Some(tests_too_old_card()));
+        assert!(!too_old.option_helps() && !Asker::default().option_helps());
     }
 
     #[test]
@@ -435,7 +497,7 @@ mod tests {
     /// it is there on every Windows, a graphics card is not.
     #[cfg(windows)]
     #[test]
-    fn windows_answers_the_three_questions() {
+    fn windows_answers_the_four_questions() {
         use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
         if crate::autotune::on_wine() {
             println!("skipped: under Wine the answers are a translation layer's");
@@ -450,7 +512,7 @@ mod tests {
         let card = windows_card::ask(create, &adapter, "software".into());
         println!("{card:?}");
         assert_eq!(card.d3d12, YES);
-        assert!(card.mesh_shaders.is_some() && card.ray_tracing.is_some(), "{card:?}");
+        assert!(card.mesh_shaders.is_some() && card.ray_tracing.is_some() && card.model.is_some(), "{card:?}");
         // The same through the process's own lines.
         assert_eq!(parse(&listing(std::slice::from_ref(&card))), Some(vec![card]));
     }
@@ -470,13 +532,14 @@ mod tests {
 
     #[test]
     fn the_lines_read_back_and_a_cut_or_strange_answer_is_none() {
-        let cards = [asked("AMD Radeon RX 580", YES, NO, None), asked("Intel(R) HD Graphics", NO, None, None)];
+        let cards = [asked("AMD Radeon RX 580", YES, NO, None), below(NO, asked("Intel(R) HD Graphics", NO, None, None))];
         let out = listing(&cards);
         assert_eq!(parse(&out).as_deref(), Some(&cards[..]));
         assert_eq!(parse(&format!("driver: hello\r\n{}", out.replace('\n', "\r\n"))).as_deref(), Some(&cards[..]));
         assert_eq!(parse(out.trim_end_matches("done\n")), None, "cut short");
-        assert_eq!(parse("card\tX\tyes\tmaybe\tno\ndone\n"), None);
+        assert_eq!(parse("card\tX\tyes\tmaybe\tno\tyes\ndone\n"), None);
         assert_eq!(parse("card\tX\tyes\ndone\n"), None);
+        assert_eq!(parse("card\tX\tyes\tyes\tno\ndone\n"), None, "one answer short");
         assert_eq!(parse(""), None);
         assert_eq!(parse("done\n"), Some(Vec::new()));
         // A tab in a name does not shift the answers.

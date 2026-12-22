@@ -87,9 +87,9 @@ pub fn detect() -> (Option<Card>, Option<u32>) {
 /// The preview's stand-in: an RX 9070 XT on a 165 Hz display, or with
 /// `LARPCITY_PREVIEW_CARD=4gb` an RX 6500 XT (4 GB) on a 60 Hz one, or
 /// with `LARPCITY_PREVIEW_CARD=laptop` a laptop card with a long name on a
-/// 240 Hz one, or with `LARPCITY_PREVIEW_CARD=old` an RX 580, which can't
-/// run the game (`crate::cardcheck`), or with `gtx1650` a GTX 1650, which
-/// needs an option on for it.
+/// 240 Hz one, or with `LARPCITY_PREVIEW_CARD=old` an RX 580 or `gtx1650` a
+/// GTX 1650, which need an option on for the game (`crate::cardcheck`), or
+/// with `tooold` an R9 200, which can't run it.
 #[cfg(not(windows))]
 pub fn detect() -> (Option<Card>, Option<u32>) {
     if std::env::var("LARPCITY_PREVIEW_CARD").as_deref() == Ok("old") {
@@ -98,6 +98,16 @@ pub fn detect() -> (Option<Card>, Option<u32>) {
             vendor: AMD,
             device: 0x6fdf,
             vram_mb: 8_162,
+            driver: Some(PREVIEW_DRIVER),
+        };
+        return (Some(card), Some(60));
+    }
+    if std::env::var("LARPCITY_PREVIEW_CARD").as_deref() == Ok("tooold") {
+        let card = Card {
+            name: "AMD Radeon R9 200 Series".into(),
+            vendor: AMD,
+            device: 0x67b1,
+            vram_mb: 4_078,
             driver: Some(PREVIEW_DRIVER),
         };
         return (Some(card), Some(60));

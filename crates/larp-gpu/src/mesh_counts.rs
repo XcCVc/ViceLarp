@@ -22,6 +22,9 @@
 //! When groups are lost all the same, [`line`] says how many, and all draws that shared the memory
 //! are expected to ask for twice as much from then on. The line also has the frames that forgot,
 //! and the most waits one frame had: the draws behind such a frame are recorded one by one.
+//!
+//! A list counts for itself ([`ListCounts`]) and adds that up when it is closed, so what it counted
+//! is of the frame it is closed in.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -32,7 +35,7 @@ use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
 use crate::host::FastMap;
 use crate::hostmem::Pool;
 
-/// What [`count`] counts.
+/// What is counted.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum What {
     /// Mesh draws with their number of groups from the title, and those groups.
@@ -68,8 +71,43 @@ pub(crate) enum What {
 const KINDS: usize = What::Forgot as usize + 1;
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
-pub(crate) fn count(what: What, n: u64) {
+/// Counts for the process: what [`frame`] sees, once a present, and what lists add up.
+fn count(what: What, n: u64) {
     COUNTS[what as usize].fetch_add(n, Ordering::Relaxed);
+}
+
+/// What one host list counted since it was last closed. As `crate::draw::ListDrawCounts`: only the
+/// thread that records the list writes it, so a bump is a load and a store on lines of its own.
+/// Nothing on a card with mesh shaders, whose lists never count.
+#[derive(Default)]
+pub(crate) struct ListCounts(OnceLock<Box<Own>>);
+
+#[repr(align(64))]
+struct Own([AtomicU64; KINDS]);
+
+impl ListCounts {
+    pub(crate) fn count(&self, what: What, n: u64) {
+        let own = self.0.get_or_init(|| Box::new(Own([const { AtomicU64::new(0) }; KINDS])));
+        let counter = &own.0[what as usize];
+        counter.store(counter.load(Ordering::Relaxed) + n, Ordering::Relaxed);
+    }
+
+    /// Adds the counts to the process's and zeroes them: when the list is closed, and dropped.
+    pub(crate) fn flush(&self) {
+        let Some(own) = self.0.get() else { return };
+        for (all, own) in COUNTS.iter().zip(&own.0) {
+            let n = own.swap(0, Ordering::Relaxed);
+            if n != 0 {
+                all.fetch_add(n, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+impl Drop for ListCounts {
+    fn drop(&mut self) {
+        self.flush();
+    }
 }
 
 #[cfg(test)]
@@ -190,6 +228,8 @@ struct Counts {
     losing: Vec<u32>,
     /// The number of the last draw recorded, from 1 on.
     last: u32,
+    /// The draws recorded since the last frame ended of which nothing was known.
+    unknown: u64,
     /// Moved by [`Counts::forget`]: notes of draws recorded before teach nothing after.
     epoch: u32,
     /// Something was forgotten since the last frame ended.
@@ -210,6 +250,7 @@ impl Counts {
             places: Vec::new(),
             losing: Vec::new(),
             last: 0,
+            unknown: 0,
             epoch: 0,
             forgot: false,
             turned: now,
@@ -229,7 +270,7 @@ impl Counts {
     fn record(&mut self, draw: Draw, run: u32, group_bytes: u32) -> u32 {
         self.last = self.last.wrapping_add(1).max(1);
         if !self.draws.contains_key(&draw) {
-            count(What::Unknown, 1);
+            self.unknown += 1;
         }
         self.recorded.push(Recorded { number: self.last, draw, run, group_bytes, epoch: self.epoch });
         self.last
@@ -293,6 +334,7 @@ impl Counts {
         } else if !self.draws.is_empty() && now.saturating_duration_since(self.moved.1) >= IDLE {
             self.forget();
         }
+        count(What::Unknown, std::mem::take(&mut self.unknown));
         if std::mem::take(&mut self.forgot) {
             count(What::Forgot, 1);
         }
@@ -587,6 +629,25 @@ mod tests {
              more; runs of 1 draw: 2.0, of 2: 1.0, of 3 to 9: 1.0, of 10 and more: 1.0. Since the last line: at most \
              11 waits in one frame, counts forgotten in 1 frames, groups lost: 7 of 3 draws"
         );
+    }
+
+    #[test]
+    #[ignore = "reads the process's counters; run in isolation"]
+    fn a_list_adds_its_counts_up_once_when_it_is_closed_or_dropped() {
+        taken();
+        let waits = || counted(What::Waits);
+        let list = ListCounts::default();
+        list.flush();
+        assert!(list.0.get().is_none(), "nothing is made for a list that counts nothing");
+        list.count(What::Waits, 2);
+        list.count(What::Waits, 3);
+        assert_eq!(waits(), 0, "still recorded");
+        list.flush();
+        list.flush();
+        assert_eq!(waits(), 5);
+        list.count(What::Waits, 1);
+        drop(list);
+        assert_eq!(taken()[What::Waits as usize], 6);
     }
 
     /// (The counters are the process's: other tests may add to them meanwhile.)

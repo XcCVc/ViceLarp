@@ -8,6 +8,22 @@
 ; Under it, sections "[New]", "[Better]", "[Fixed]", "[Faster]", each with
 ; "- " lines; a line indented by two spaces carries on the one above.
 
+== 2026-12-23.1 | Test build: the game on an RX 580 and other old cards
+[New]
+- Graphics, Start-up, "Old graphics card" (off) now also covers cards with
+  no mesh shaders, such as an RX 580: ViceLarp does that work with plain
+  draws there. The Play page says whether the option can help your card.
+- It is new and has not been tried on such a card: it may be slow, show
+  wrong pictures, freeze or crash. There is no ray tracing on those cards,
+  so dark places stay too dark.
+[Better]
+- When the game stops because of the graphics card, it says whether "Old
+  graphics card" would start it, and the launcher then points to it.
+- Graphics, "Recommended for this PC" says Potato on a card that needs the
+  option.
+- A card that has these features is drawn as before. The first start after
+  this update prepares part of the shaders' list once more.
+
 == 2026-12-22.5 | One clear message on a card that can't run the game
 [Better]
 - On a graphics card that can't run the game, the launcher no longer tries

@@ -188,8 +188,9 @@ pub struct Settings {
     /// until it is asked for: at high frame rates it only smears.
     pub motion_blur: bool,
     pub no_tearing: bool,
-    /// Start the game on a card without ray tracing, where larp.exe stops by
-    /// itself (`LARP_ALLOW_NO_RT=1`, `crate::cardcheck`). Off by default:
+    /// Start the game on a card without ray tracing or mesh shaders, where
+    /// larp.exe stops by itself (`LARP_ALLOW_NO_RT=1`, `crate::cardcheck`).
+    /// Nothing changes on a card that has both. Off by default:
     /// not tried on such a card.
     pub old_card: bool,
     pub even_pacing: bool,

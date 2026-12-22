@@ -1316,7 +1316,7 @@ impl App {
                 setting(
                     ui,
                     "Old graphics card",
-                    "No ray tracing, such as a GTX 1650. Not tested, may crash.",
+                    "Such as an RX 580 or GTX 1650. Not tested, may crash.",
                     |ui| {
                         toggle(ui, &mut self.settings.old_card);
                     },

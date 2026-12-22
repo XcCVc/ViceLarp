@@ -37,12 +37,18 @@ impl App {
         )
     }
 
+    /// The profile that suits this PC. By the card's own answer, not by the
+    /// option: turned on where it changes nothing, it says nothing of the card.
+    fn tune_recommended(&self, m: &Machine) -> Profile {
+        autotune::recommend_on(m, self.card_check.option_helps())
+    }
+
     /// A first start whose graphics were never picked: the profile that
     /// suits this PC, to offer (none: nothing to offer, or answered for
     /// this PC). Nothing is applied here.
     pub(super) fn tune_first_offer(&self) -> Option<Profile> {
         let (m, name) = self.tune_machine();
-        let recommended = autotune::recommend(&m);
+        let recommended = self.tune_recommended(&m);
         let current = perfprofile::current(&self.settings, &m);
         let print = autotune::fingerprint(&m, name.as_deref());
         match autotune::offer(self.card.is_some(), true, false, &self.settings.autotune_seen, &print, current, recommended) {
@@ -67,7 +73,7 @@ impl App {
     /// and what the last pick changed with its Undo.
     pub(super) fn profile_bar(&mut self, ui: &mut egui::Ui) {
         let (m, name) = self.tune_machine();
-        let recommended = autotune::recommend(&m);
+        let recommended = self.tune_recommended(&m);
         let current = perfprofile::current(&self.settings, &m);
         let print = autotune::fingerprint(&m, name.as_deref());
         let known = self.card.is_some();

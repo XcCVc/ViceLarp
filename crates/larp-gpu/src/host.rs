@@ -5890,17 +5890,19 @@ enum Barriers {
 /// The adapter to run on, of those found in the system's order of
 /// preference, which are asked only as far as it takes: the first with
 /// enhanced barriers. One without is held back until every other was asked.
-/// It loses to a later one that has all the layer uses (`complete`) and not
-/// to one that lacks something else: that is the integrated graphics beside
-/// an old card. `complete` is asked only where an old card was found first.
+/// It loses to a later one that has mesh shaders too (`mesh_shaders`). Whether
+/// that one has ray tracing is not asked: the option that lets an old card run
+/// is there to run without. It does not lose to one that lacks mesh shaders, as
+/// the integrated graphics beside an old card may. `mesh_shaders` is asked only
+/// where an old card was found first.
 fn choose_adapter<D>(
     adapters: impl IntoIterator<Item = (Barriers, D)>,
-    complete: impl Fn(&D) -> bool,
+    mesh_shaders: impl Fn(&D) -> bool,
 ) -> Option<(Barriers, D)> {
     let mut old = None;
     for (barriers, device) in adapters {
         match barriers {
-            Barriers::Enhanced if old.is_none() || complete(&device) => return Some((barriers, device)),
+            Barriers::Enhanced if old.is_none() || mesh_shaders(&device) => return Some((barriers, device)),
             Barriers::Enhanced => {}
             Barriers::Legacy => old = old.or(Some((barriers, device))),
         }
@@ -5912,11 +5914,11 @@ fn choose_adapter<D>(
 #[test]
 fn an_adapter_with_enhanced_barriers_wins_over_an_old_card() {
     use Barriers::{Enhanced, Legacy};
-    // An adapter: its barriers, whether it has the rest, its name.
+    // An adapter: its barriers, whether it has mesh shaders, its name.
     let chosen = |adapters: &[(Barriers, bool, &'static str)]| {
         let asked = std::cell::Cell::new(0);
-        let found = adapters.iter().inspect(|_| asked.set(asked.get() + 1)).map(|&(b, all, name)| (b, (all, name)));
-        let chosen = choose_adapter(found, |&(all, _)| all).map(|(b, (_, name))| (b, name));
+        let found = adapters.iter().inspect(|_| asked.set(asked.get() + 1)).map(|&(b, mesh, name)| (b, (mesh, name)));
+        let chosen = choose_adapter(found, |&(mesh, _)| mesh).map(|(b, (_, name))| (b, name));
         (chosen, asked.get())
     };
     // Without an old card (none is offered with the option off): the first
@@ -5924,10 +5926,12 @@ fn an_adapter_with_enhanced_barriers_wins_over_an_old_card() {
     assert_eq!(chosen(&[(Enhanced, true, "a"), (Enhanced, true, "b")]), (Some((Enhanced, "a")), 1));
     assert_eq!(chosen(&[(Enhanced, false, "a"), (Enhanced, true, "b")]), (Some((Enhanced, "a")), 1));
     assert_eq!(chosen(&[]), (None, 0));
-    // An old card in front of one with everything, and behind it.
+    // An old card in front of one with mesh shaders, and behind it.
     assert_eq!(chosen(&[(Legacy, false, "old"), (Enhanced, true, "new")]), (Some((Enhanced, "new")), 2));
     assert_eq!(chosen(&[(Enhanced, true, "new"), (Legacy, false, "old")]), (Some((Enhanced, "new")), 1));
-    // Beside graphics that lack something else, by the system's order.
+    // One with mesh shaders and enhanced barriers and no ray tracing, which is not asked for.
+    assert_eq!(chosen(&[(Legacy, false, "RX 580"), (Enhanced, true, "GTX 1650")]), (Some((Enhanced, "GTX 1650")), 2));
+    // Beside graphics that lack mesh shaders, by the system's order.
     assert_eq!(chosen(&[(Legacy, false, "old"), (Enhanced, false, "integrated")]), (Some((Legacy, "old")), 2));
     assert_eq!(chosen(&[(Enhanced, false, "integrated"), (Legacy, false, "old")]), (Some((Enhanced, "integrated")), 1));
     assert_eq!(
@@ -6054,10 +6058,8 @@ fn find_adapter(allowed: bool) -> windows::core::Result<(Barriers, Found)> {
         Some((barriers, Found { device, picked: None }))
     })
     .flatten();
-    let complete = |found: &Found| {
-        mesh_shaders_supported(&found.device) == Some(true) && raytracing_tier(&found.device) >= Some(D3D12_RAYTRACING_TIER_1_1.0)
-    };
-    choose_adapter(by_preference.chain(by_default), complete)
+    let mesh_shaders = |found: &Found| mesh_shaders_supported(&found.device) == Some(true);
+    choose_adapter(by_preference.chain(by_default), mesh_shaders)
         .ok_or_else(|| last_err.take().unwrap_or_else(windows::core::Error::empty))
 }
 
@@ -6316,6 +6318,8 @@ pub(crate) struct HostList {
     /// Its draws, dispatches and drops since it was last closed, added into
     /// the frame line's totals at [`HostList::close`] (and when dropped).
     pub(crate) draw_counts: crate::draw::ListDrawCounts,
+    /// What its emulated mesh draws were since then, added up as those are.
+    pub(crate) mesh_counts: crate::mesh_counts::ListCounts,
     /// The texts of the markers `note_op` and `note_program` set, in order
     /// (for device-removed data without marker texts), with the host GPU
     /// range a copy reads.
@@ -11389,6 +11393,7 @@ impl Host {
                 queries: crate::query::OnList::default(),
                 zones: crate::cardzones::OnList::default(),
                 draw_counts: crate::draw::ListDrawCounts::new(),
+                mesh_counts: Default::default(),
                 notes: Mutex::default(),
                 pix_depth: std::sync::atomic::AtomicU32::new(0),
                 #[cfg(feature = "diagnostics")]
@@ -15880,6 +15885,7 @@ impl HostList {
         }
         // On the thread that recorded it: its counts into the frame line's totals.
         self.draw_counts.flush();
+        self.mesh_counts.flush();
         self.closed_side(LEASE_LIST);
     }
 
@@ -27264,6 +27270,7 @@ pub(crate) mod pix_test_support {
             queries: crate::query::OnList::default(),
             zones: crate::cardzones::OnList::default(),
             draw_counts: crate::draw::ListDrawCounts::new(),
+            mesh_counts: Default::default(),
             notes: Mutex::default(),
             pix_depth: AtomicU32::new(0),
             #[cfg(feature = "diagnostics")]

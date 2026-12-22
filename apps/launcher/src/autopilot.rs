@@ -448,6 +448,10 @@ pub fn read(e: &Ended) -> Option<Reading> {
         // Three stops end with it (`larp_gpu::host`), told apart by larp's line.
         let line = |words: &str| lines.iter().rev().find(|l| l.contains(words));
         let needs = crate::cardcheck::NEEDS;
+        // Its line offers the switch only where that would start it; one
+        // that ran with the switch on names it in another way.
+        let option = line("LARP_ALLOW_NO_RT=1 starts").is_some();
+        let with_option = format!("{} on the Graphics page starts the game anyway. Not tested on such a card: it may freeze or crash.", crate::cardcheck::OPTION);
         let (what, help) = if let Some(l) = line("the D3D12 device was made, but") {
             (
                 sentence(l),
@@ -456,17 +460,12 @@ pub fn read(e: &Ended) -> Option<Reading> {
         } else if line("no usable D3D12 device").is_some() {
             (
                 "No graphics card in this PC could start the game (exit 78).".to_owned(),
-                format!("{needs} If yours is one of those, update its driver."),
+                if option { with_option } else { format!("{needs} If yours is one of those, update its driver.") },
             )
         } else {
             (
                 line("unsupported GPU").map_or_else(|| "The card lacks a feature larp needs (exit 78).".to_owned(), |l| sentence(l)),
-                // Its line names the variable only where that would start it.
-                if line("LARP_ALLOW_NO_RT").is_some() {
-                    format!("{} on the Graphics page starts the game without ray tracing. Not tested on such a card: it may freeze or crash.", crate::cardcheck::OPTION)
-                } else {
-                    format!("{needs} No setting or driver adds what this one lacks.")
-                },
+                if option { with_option } else { format!("{needs} No setting or driver adds what this one lacks.") },
             )
         };
         return Some(Reading { help: Some(help), ..Reading::new(Cause::StartFailed, what) });
@@ -2095,6 +2094,19 @@ mod tests {
         assert_eq!(r.what, "No graphics card in this PC could start the game (exit 78).");
         let help = r.help.unwrap();
         assert!(help.contains("Radeon RX 6000") && help.contains("update its driver"), "{help}");
+        // One without mesh shaders, or without the newer barriers, where
+        // larp's own line says the option starts it: led to the option too.
+        for stop in ["unsupported GPU: it does not support mesh shaders (SM 6.6).", "no usable D3D12 device (the host device has no D3D12 enhanced barriers), so larp stops here."] {
+            let line = format!("2026-12-22T21:00:00.000Z ERROR larp_gpu::host: host device: {stop} LARP_ALLOW_NO_RT=1 starts the title anyway.");
+            let help = crash(78, &line).unwrap().help.unwrap();
+            assert!(help.starts_with("Old graphics card on the Graphics page"), "{help}");
+        }
+        // With the option on already, a line that only names its variable
+        // does not send anyone to it again.
+        let on = "2026-12-22T21:00:00.000Z  WARN larp_gpu::host: host device: no DXR, run anyway (LARP_ALLOW_NO_RT): host ray tracing is off\n\
+                  2026-12-22T21:00:00.000Z ERROR larp_gpu::host: host device: unsupported GPU: it does not support mesh shaders (SM 6.6).";
+        let help = crash(78, on).unwrap().help.unwrap();
+        assert!(help.contains("Radeon RX 6000") && !help.contains("Old graphics card"), "{help}");
         // The device was made and a later step failed: not the card's fault.
         let step = "2026-12-22T21:00:00.000Z ERROR larp_gpu::host: host device: the D3D12 device was made, but creating the copy fence failed (The parameter is incorrect., HRESULT 0x80070057), so larp stops here.";
         let r = crash(78, step).unwrap();

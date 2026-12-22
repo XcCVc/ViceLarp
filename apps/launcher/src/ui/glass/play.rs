@@ -540,20 +540,21 @@ mod tests {
         let rows = ready_rows(&ReadyFacts { card: false, ..facts(Folder::Found, true, Some(&clear)) });
         assert_eq!(hero_title(words, &rows), ("Almost ready".to_owned(), "Graphics card: No DirectX 12 card was found".to_owned()));
         // A card that can't run the game comes first, whatever else is wrong.
-        let old = crate::cardcheck::tests_old_card();
+        let old = crate::cardcheck::tests_too_old_card();
         for (folder, summary) in [(Folder::Found, Some(&clear)), (Folder::None, None)] {
             let rows = ready_rows(&ReadyFacts { cannot: Some(&old), ..facts(folder, true, summary) });
             assert_eq!((rows[0].title, rows[0].status), ("Graphics card", Status::Problem));
             assert_eq!(rows[0].detail, "Can't run the game");
-            assert!(rows[0].more.starts_with("AMD Radeon RX 580 2048SP has no"), "{}", rows[0].more);
+            assert!(rows[0].more.starts_with("AMD Radeon R9 200 Series has no"), "{}", rows[0].more);
             assert!(rows[0].more.contains("nothing is wrong with your files"), "{}", rows[0].more);
             assert_eq!(rows[0].button, None, "nothing here fixes it");
         }
-        // One without ray tracing alone is led to its option.
-        let gtx = crate::cardcheck::tests_no_ray_tracing();
-        let rows = ready_rows(&ReadyFacts { cannot: Some(&gtx), ..facts(Folder::Found, true, Some(&clear)) });
-        assert_eq!((rows[0].detail.as_str(), rows[0].status), ("Option is off", Status::Problem));
-        assert_eq!(rows[0].button, Some(("Show option".to_owned(), Do::OldCard)));
+        // One the option starts the game on is led to it.
+        for card in [crate::cardcheck::tests_no_ray_tracing(), crate::cardcheck::tests_old_card()] {
+            let rows = ready_rows(&ReadyFacts { cannot: Some(&card), ..facts(Folder::Found, true, Some(&clear)) });
+            assert_eq!((rows[0].detail.as_str(), rows[0].status), ("Option is off", Status::Problem));
+            assert_eq!(rows[0].button, Some(("Show option".to_owned(), Do::OldCard)));
+        }
         // Not ready at all: the state's own words.
         let find = ("Let's find your game".to_owned(), "Pick the folder".to_owned());
         let rows = ready_rows(&facts(Folder::None, true, None));

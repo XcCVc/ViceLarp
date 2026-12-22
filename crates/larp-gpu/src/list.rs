@@ -381,6 +381,12 @@ static IDLE: std::sync::Mutex<(Vec<Idle>, u64)> = std::sync::Mutex::new((Vec::ne
 /// larger allocations and 7 lists a frame were made).
 const IDLE_MOST: (usize, u64) = (1024, 256 << 20);
 
+/// [`IDLE_MOST`]'s count, and more where mesh shaders are emulated: each run of
+/// mesh draws there takes one or two host lists besides ([`mesh_draw`]).
+fn idle_most() -> usize {
+    if larp_shader::emit::mesh_emulated() { 4096 } else { IDLE_MOST.0 }
+}
+
 /// Whether host command lists and their command memory are never released
 /// (`LARP_COMMAND_MEMORY`, default `keep` on an Intel card under Windows,
 /// `crate::host::is_intel`, `release` on every other host). By MaxiMaster3557's
@@ -593,7 +599,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
                 crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
                 continue;
             }
-            if !keep_all && projected >= IDLE_MOST.0 {
+            if !keep_all && projected >= idle_most() {
                 #[cfg(feature = "diagnostics")]
                 crate::copystat::add(crate::copystat::C::HostListsOver, 1);
                 continue;
@@ -616,7 +622,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         if !to_idle.is_empty() {
             let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
             for (host, bytes) in to_idle {
-                if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
+                if keep_all || (idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1) {
                     idle.0.push(Idle(host, bytes));
                     idle.1 += bytes;
                 } else {
@@ -643,7 +649,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
             crate::copystat::add(crate::copystat::C::HostListsNotRun, 1);
             continue;
         }
-        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= IDLE_MOST.0 {
+        if !keep_all && IDLE.lock().unwrap_or_else(|e| e.into_inner()).0.len() >= idle_most() {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::HostListsOver, 1);
             continue;
@@ -653,7 +659,7 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
         host.release();
         let bytes = host.scratch_kept();
         let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-        if keep_all || (idle.0.len() < IDLE_MOST.0 && idle.1 + bytes <= IDLE_MOST.1) {
+        if keep_all || (idle.0.len() < idle_most() && idle.1 + bytes <= IDLE_MOST.1) {
             idle.0.push(Idle(host, bytes));
             idle.1 += bytes;
         } else {
@@ -876,7 +882,7 @@ fn end_at_write_with(
 /// the one before it the passes.
 fn mesh_draw(this: This, asked: crate::draw::meshemu::Asked) {
     use crate::draw::meshemu::Asked;
-    use crate::mesh_counts::{What, count};
+    use crate::mesh_counts::What;
     if !larp_shader::emit::mesh_emulated() || this.is_null() || matches!(asked, Asked::Groups(0)) {
         return;
     }
@@ -926,7 +932,7 @@ fn mesh_draw(this: This, asked: crate::draw::meshemu::Asked) {
     if let Some(between) = &between {
         between.goes_on_from(list.ahead.first().map_or(current, |part| &part.host));
         state.mesh_run_writes_in(between);
-        count(What::Lists, 1);
+        between.mesh_counts.count(What::Lists, 1);
     }
     if let Some(fresh) = cut {
         // The title's queries open here go on in the next part.
@@ -938,7 +944,7 @@ fn mesh_draw(this: This, asked: crate::draw::meshemu::Asked) {
         state.replay(&fresh);
         crate::query::take_over(&fresh, open);
         state.mesh_run_goes_on_in(&fresh);
-        count(What::Lists, 1);
+        fresh.mesh_counts.count(What::Lists, 1);
         list.cut_units = 0;
         let waits = std::mem::take(&mut list.gate);
         if let Some(host) = list.host.replace(fresh) {
