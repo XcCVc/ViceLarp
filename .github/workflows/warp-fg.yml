@@ -21,7 +21,8 @@ jobs:
       - name: Build
         run: cargo test --locked -p larp-gpu --lib --no-run --config "profile.dev.package.larp-gpu.opt-level=1"
       - name: The tests that run in every build
-        run: cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg:: dlssfg:: pacing
+        run: |
+          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg:: dlssfg:: pacing
       - name: The table
         shell: bash
         run: |
