@@ -1,7 +1,7 @@
-//! The rules of [`super::FULL_REFLECTIONS`], checked as instructions: by MarkPorohnja and
+//! The rules of `by_hash::FULL_REFLECTIONS`, checked as instructions: by MarkPorohnja and
 //! zeldapkmn, with the rules.
-use super::{
-    Code, CodeKey, NO_RULES, ProgramFacts, TEST_FULL_REFLECTIONS, code_rules_for_key, has_code_rule, lds_bytes, lds_rule,
+use super::by_hash::{
+    self, Code, CodeKey, NO_RULES, ProgramFacts, TEST_FULL_REFLECTIONS, code_rules_for_key, has_code_rule, lds_bytes, lds_rule,
 };
 use crate::native::ComputeIo;
 
@@ -64,7 +64,7 @@ fn the_rules_hold_only_while_the_reflections_are_full_and_key_their_programs() {
         assert_eq!(digest_of(len, fnv ^ 1), NO_RULES);
         let mut unrelated = vec![0; len];
         assert_eq!(lds_bytes(&unrelated, &header), 1536);
-        super::replace_code(&mut unrelated);
+        by_hash::replace_code(&mut unrelated);
         assert_eq!(unrelated, vec![0; len]);
     }
 }
@@ -76,7 +76,7 @@ fn digest_of(len: usize, fnv: u64) -> [u8; 32] {
 /// The digest of program `h`'s rules with code `code`, on a host of 64-lane waves.
 fn rules_digest(h: u64, code: Option<CodeKey>) -> [u8; 32] {
     let facts = ProgramFacts::from_bits(0).expect("no scoped source applies");
-    super::cached_rules_digest(h, code, facts, super::Rules::default(), false)
+    by_hash::cached_rules_digest(h, code, facts, by_hash::Rules::default(), false)
 }
 
 fn resolve_words(fnv: u64) -> Vec<u32> {

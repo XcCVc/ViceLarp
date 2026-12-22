@@ -106,6 +106,9 @@ mod buffer_tests;
 #[cfg(test)]
 mod partial_wave_tests;
 pub(crate) mod by_hash;
+/// The rules by hash of the reflections at the screen's resolution, as instructions.
+#[cfg(test)]
+mod reflection_tests;
 pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for, set_full_reflections};
 
 /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.

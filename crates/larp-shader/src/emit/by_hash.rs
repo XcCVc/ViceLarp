@@ -83,7 +83,7 @@ pub fn set_full_reflections(on: bool) {
 #[cfg(test)]
 thread_local! {
     /// For tests on this thread: as [`set_full_reflections`] would have it.
-    static TEST_FULL_REFLECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static TEST_FULL_REFLECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn full_reflections() -> bool {
@@ -96,7 +96,7 @@ fn full_reflections() -> bool {
 
 /// The shared memory [`FULL_REFLECTIONS_LDS`] gives the program whose code has `len` bytes and
 /// [`code_key`] `fnv`, while its rules hold.
-fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+pub(super) fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
     let full = full_reflections();
     FULL_REFLECTIONS_LDS.iter().find(|e| full && (e.0, e.1) == (len, fnv)).map(|e| e.2)
 }
@@ -122,7 +122,7 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 }
 
 /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
-fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
+pub(super) fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let wave32 = super::host_uses_wave32();
     let full = if full_reflections() { FULL_REFLECTIONS } else { &[] };
     CODE.iter()
@@ -648,7 +648,7 @@ fn host_rules_digest(
     cached_rules_digest(h, code, ProgramFacts::of(program), r, may_retry_wave32)
 }
 
-fn cached_rules_digest(
+pub(super) fn cached_rules_digest(
     h: u64,
     code: Option<CodeKey>,
     facts: ProgramFacts,
@@ -1648,6 +1648,3 @@ mod tiled_shadow_tests {
         }
     }
 }
-
-#[cfg(test)]
-mod reflection_tests;
