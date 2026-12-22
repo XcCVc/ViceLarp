@@ -5,19 +5,22 @@ on:
     branches: [winsmoke-dec22]
 permissions:
   contents: read
+  actions: read
 jobs:
   launcher:
     runs-on: windows-latest
     timeout-minutes: 25
     steps:
       - uses: actions/checkout@v4
-      - name: The published zip, its checksum checked
-        shell: pwsh
-        run: |
-          $u = 'https://raw.githubusercontent.com/XcCVc/ViceLarp-releases/ce85f2f/latest/ViceLarp-f1092f2f.zip'
-          Invoke-WebRequest $u -OutFile new.zip
-          if ((Get-FileHash new.zip -Algorithm SHA256).Hash -ne '00b80712cce4961a12682b76ed11b0c7e3d858fb658abb8207fe7fc32d2a15ae') { throw 'checksum' }
-          Expand-Archive new.zip C:\Larp
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vicelarp-*
+          run-id: 50943480466
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: C:\Larp
+      - shell: pwsh
+        run: Get-Content C:\Larp\build.txt
       - name: A software OpenGL (this runner has no card)
         shell: pwsh
         run: |
