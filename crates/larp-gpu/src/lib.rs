@@ -15,6 +15,17 @@
 //! share, [`console`] which console model the title sees. Planned:
 //! `present` (swap chain).
 
+/// Runs its body only while mesh shaders are emulated (`larp_shader::emit::mesh_emulated`). In
+/// `shader_cache.rs`, whose code is a part of the shader cache's key, the key leaves such a body
+/// out (`larp-shader`'s `src_hash.rs`, `GATED`): always with braces there.
+macro_rules! when_mesh_emulated {
+    ($($body:tt)*) => {
+        if larp_shader::emit::mesh_emulated() {
+            $($body)*
+        }
+    };
+}
+
 /// `println!` and `eprintln!` for this crate, over `larp_core::out`: the
 /// standard ones panic when the write fails (a closed pipe, a full disk),
 /// which from a hook the title calls ends the game. Defined before the
@@ -129,6 +140,7 @@ pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
 mod indirect;
+mod mesh_counts;
 mod mesh_rest;
 pub mod list;
 #[cfg(feature = "diagnostics")]

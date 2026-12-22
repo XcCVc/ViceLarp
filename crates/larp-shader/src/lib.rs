@@ -20,6 +20,24 @@ macro_rules! eprintln {
     }};
 }
 
+/// Runs its body only while mesh shaders are emulated ([`emit::mesh_emulated`]: a graphics card
+/// without them). The shader cache's key leaves these out (`src_hash.rs` `GATED`), so nothing
+/// that runs without that switch may go in here; the emulation's own translations are keyed by
+/// them too ([`mesh_emulation_digest`]). Always with braces: other forms stay in the key.
+macro_rules! when_mesh_emulated {
+    ($($body:tt)*) => {
+        if $crate::emit::mesh_emulated() {
+            $($body)*
+        }
+    };
+}
+
+/// Items only [`when_mesh_emulated`] bodies and the host's mesh fallback name; no part of the
+/// shader cache's key either.
+macro_rules! mesh_emulation_items {
+    ($($item:item)*) => { $($item)* };
+}
+
 pub mod bvh;
 pub mod dxbc;
 pub mod dxil;
@@ -169,6 +187,27 @@ pub fn aux_sources() -> &'static [&'static str] {
         include_str!("emit/validator.rs"),
         include_str!("ir/tests.rs"),
     ]
+}
+
+mesh_emulation_items! {
+    /// The sources of the mesh emulation alone: a mesh program as a compute program
+    /// (`emit/mesh_cs.rs`) and the vertex stage that reads what it stored (`emit/mesh_vs.rs`).
+    pub fn mesh_emulation_sources() -> &'static [&'static str] {
+        &[include_str!("emit/mesh_cs.rs"), include_str!("emit/mesh_vs.rs")]
+    }
+
+    /// The emulation's sources no translation runs: the programs its tests draw, and the test
+    /// that the other programs keep their bytes. Listed here, not in [`aux_sources`], whose list
+    /// is part of every key.
+    pub fn mesh_emulation_test_sources() -> &'static [&'static str] {
+        &[include_str!("emit/mesh_programs.rs"), include_str!("emit/mesh_same_bytes_tests.rs")]
+    }
+
+    /// The digest of the core sources with the code [`when_mesh_emulated`] holds, and of
+    /// [`mesh_emulation_sources`]: the part of a translation's key only that mode has.
+    pub fn mesh_emulation_digest() -> &'static [u8; 32] {
+        &source_digests::MESH_EMULATION
+    }
 }
 
 /// The synthetic rectangle-list geometry shader's source (`emit/rect.rs`):

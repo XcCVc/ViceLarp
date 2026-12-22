@@ -334,6 +334,9 @@ pub(crate) fn on() -> bool {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     crate::slotfree::frame_reset();
+    when_mesh_emulated! {
+        crate::mesh_counts::forget();
+    }
     OWN_TAKEN.store(OWN_SCALE.load(Relaxed), Relaxed);
     let asked = asked_for();
     let was = TAKEN.swap(asked, Relaxed);
@@ -1772,6 +1775,11 @@ pub extern "system" fn dispatch(context: *mut *mut c_void, desc: *const u8) -> u
     let frame_ms: f32 = read(desc, 0x190);
     let pre_exposure: f32 = read(desc, 0x194);
     let reset = read::<u8>(desc, 0x198) != 0;
+    when_mesh_emulated! {
+        if crate::dlssfg::camera_jumped(reset) {
+            crate::mesh_counts::forget();
+        }
+    }
     let dispatch_flags: u32 = read(desc, 0x1AC);
     if dispatch_flags != 0 && ctx.fsr.is_none() {
         static SAID: AtomicBool = AtomicBool::new(false);

@@ -2,8 +2,10 @@
 //! cache keys on them (`src_hash.rs`), without comments, doc comments and `#[cfg(test)]` items:
 //! [`CORE`] in order (`larp_shader::sources_digest`, the translator part of every key) and each
 //! of [`SCOPED`] (the per-program keys of `emit::rules_for`). A comment or test edit then keeps
-//! the translations on disk. The lists name the files of `larp_shader::sources` and
-//! `scoped_sources` in their order: `tests/source_digests.rs` fails where they part.
+//! the translations on disk. And [`MESH_EMULATION`]'s, of the code the others leave out
+//! (`larp_shader::mesh_emulation_digest`). The lists name the files of `larp_shader::sources`,
+//! `scoped_sources` and `mesh_emulation_sources` in their order: `tests/source_digests.rs` fails
+//! where they part.
 
 #[path = "src_hash.rs"]
 mod src_hash;
@@ -57,6 +59,9 @@ const SCOPED: &[(&str, &str)] = &[
     ("SCOPED_COUNTED", "emit/counted.rs"),
 ];
 
+/// `larp_shader::mesh_emulation_sources`, in its order.
+const MESH_EMULATION: &[&str] = &["emit/mesh_cs.rs", "emit/mesh_vs.rs"];
+
 fn read(src: &Path, file: &str) -> String {
     std::fs::read_to_string(src.join(file)).unwrap_or_else(|e| panic!("larp-shader source src/{file}: {e}"))
 }
@@ -74,6 +79,9 @@ fn main() {
     let core: Vec<String> = CORE.iter().map(|f| read(&src, f)).collect();
     let mut out = String::new();
     array(&mut out, "CORE", &src_hash::digest_all(core.iter().map(String::as_str)));
+    let gated: Vec<String> = MESH_EMULATION.iter().map(|f| read(&src, f)).collect();
+    let gated = core.iter().chain(&gated).map(String::as_str);
+    array(&mut out, "MESH_EMULATION", &src_hash::digest_gated(gated));
     for (name, file) in SCOPED {
         array(&mut out, name, &src_hash::digest_one(&read(&src, file)));
     }

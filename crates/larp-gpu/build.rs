@@ -6,7 +6,7 @@
 //! stands for the entries' encoding.
 
 #[path = "../larp-shader/src_hash.rs"]
-#[expect(dead_code, reason = "this build keys one file (digest_one); digest_all is larp-shader's")]
+#[expect(dead_code, reason = "this build keys one file (digest_one); the digests of several are larp-shader's")]
 mod src_hash;
 
 fn main() {

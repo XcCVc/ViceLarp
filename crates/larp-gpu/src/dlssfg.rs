@@ -1636,6 +1636,33 @@ impl View {
     }
 }
 
+/// Whether the title's camera at this upscaler dispatch, which asks for a history reset or not
+/// (`reset`), is another than the frame before had: for what the layer expects from the frames
+/// before (`crate::mesh_counts`). Once a dispatch, on the thread that records it. Where the camera
+/// is not known the title's own word stands alone.
+pub(crate) fn camera_jumped(reset: bool) -> bool {
+    static LAST: Mutex<Option<Seen>> = Mutex::new(None);
+    let camera = CAMERA_SOURCE.get().and_then(|read| read());
+    let now = camera.map(|c| (c.matrix.map(|[x, y, z, _]| [x, y, z]), c.fov_degrees.to_radians()));
+    let mut last = held(&LAST);
+    let jumped = reset || jumped(*last, now);
+    *last = now.map(|(axes, fov)| {
+        let moved = last.filter(|_| !jumped).map(|(before, ..)| [0, 1, 2].map(|j| axes[3][j] - before[3][j]));
+        (axes, fov, moved.unwrap_or([0.0; 3]))
+    });
+    jumped
+}
+
+/// The axes and field of view of a camera ([`camera_cut`]), and the move to it.
+type Seen = ([[f32; 3]; 4], f32, [f32; 3]);
+
+/// Whether the camera `now` is a cut from the `last`; not where one of them is not known.
+fn jumped(last: Option<Seen>, now: Option<([[f32; 3]; 4], f32)>) -> bool {
+    last.zip(now).is_some_and(|((before, before_fov, moving), (axes, fov))| {
+        camera_cut(axes, fov, before, before_fov, moving)
+    })
+}
+
 /// Whether a camera of `axes` (right, up, forward, position) and field of
 /// view `fov` (radians) is a cut from the last frame's, `earlier` and
 /// `earlier_fov`, which had moved by `moving` since the frame before it: an
@@ -5127,6 +5154,16 @@ mod camera_cut_tests {
         assert!(!camera_cut(camera([f32::NAN, 0.0, 0.0], 0.0), fov, old, fov, STILL));
         assert!(!camera_cut(old, fov, old, 0.0, STILL));
         assert!(!camera_cut(old, fov, old, fov, [f32::INFINITY, 0.0, 0.0]));
+    }
+
+    #[test]
+    fn a_camera_that_is_not_known_jumps_nowhere() {
+        let fov = 60f32.to_radians();
+        let (here, there) = (camera([0.0; 3], 0.0), camera([400.0, 0.0, 0.0], 0.0));
+        assert!(super::jumped(Some((here, fov, STILL)), Some((there, fov))));
+        assert!(!super::jumped(Some((here, fov, STILL)), Some((here, fov))));
+        assert!(!super::jumped(None, Some((there, fov))));
+        assert!(!super::jumped(Some((here, fov, STILL)), None));
     }
 }
 

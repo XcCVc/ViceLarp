@@ -363,6 +363,21 @@ pub(crate) struct Shader {
     pub entry: usize,
 }
 
+mesh_emulation_items! {
+    impl Shader {
+        /// Stores `values` (one to four dwords) at byte `at` of the raw UAV `handle`: a mesh
+        /// output of `mesh_cs`, whose place the host sized the buffer for (no clamp).
+        pub(crate) fn mesh_store(&mut self, block: usize, handle: V, at: V, values: &[V]) -> V {
+            let undef = self.m.undef(self.t.i32);
+            let mut args = vec![handle, at, undef];
+            args.extend((0..4).map(|k| values.get(k).copied().unwrap_or(undef)));
+            args.push(self.m.i8((1 << values.len()) - 1));
+            args.push(self.m.i32(4));
+            self.op_inner(block, "rawBufferStore.i32", Attr::NoUnwind, self.t.void, 140, &args, false)
+        }
+    }
+}
+
 impl Shader {
     /// Whether a compute shader's thread group is declared as one row (see
     /// [`Shader::host_threads`]).
@@ -507,6 +522,11 @@ impl Shader {
         opcode: u32,
         args: &[V],
     ) -> V {
+        when_mesh_emulated! {
+            if self.mesh.is_some() && let Some(v) = super::mesh_cs::operation(self, block, opcode, args) {
+                return v;
+            }
+        }
         self.op_inner(block, name, attr, ret, opcode, args, true)
     }
 
@@ -969,6 +989,9 @@ impl Shader {
     }
 
     fn finish_with_exits(mut self, exits: Option<(bool, bool)>) -> (Vec<u8>, usize) {
+        when_mesh_emulated! {
+            super::mesh_cs::finish(&mut self);
+        }
         let ud_size = (self.user_data * 4).next_multiple_of(16);
         self.fix_user_data_size(ud_size);
         // The clean-up, before anything is declared about the code: a
@@ -1394,6 +1417,13 @@ impl Shader {
             parts.push((b"PSG1", &psg1));
         }
         parts.extend([(b"PSV0", &psv0[..]), (b"HASH", &hash), (b"DXIL", &dxil)]);
+        when_mesh_emulated! {
+            if let Some(records) = super::mesh_cs::take_part() {
+                let mut all = parts.clone();
+                all.push((super::mesh_cs::PRIVATE, &records));
+                return (container::build(&all), moved);
+            }
+        }
         (container::build(&parts), moved)
     }
 

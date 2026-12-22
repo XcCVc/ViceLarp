@@ -243,6 +243,12 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     if settings.barycentrics_emulated {
         hash_tagged(hash, b"opt", b"barycentrics_emulated", &[1]);
     }
+    // Left out of this file's own digest with its body (`larp-shader`'s `src_hash.rs`): the keys
+    // of a host with mesh shaders are what they are without these lines. In the emulation every
+    // stage's key has the emulation's code in it.
+    when_mesh_emulated! {
+        hash_tagged(hash, b"opt", b"mesh_emulated", larp_shader::mesh_emulation_digest());
+    }
     if settings.host_is_intel {
         hash_tagged(hash, b"opt", b"host_intel", &[1]);
     }
