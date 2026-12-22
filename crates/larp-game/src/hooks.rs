@@ -74,6 +74,17 @@ pub struct Load {
     pub new: &'static [u8],
 }
 
+/// Three times the four values `v`, as the image holds them.
+const fn ranges(v: [f32; 4]) -> [u8; 48] {
+    let mut out = [0; 48];
+    let mut i = 0;
+    while i < 48 {
+        out[i] = v[i / 4 % 4].to_le_bytes()[i % 4];
+        i += 1;
+    }
+    out
+}
+
 /// Title functions the pieces' replacements call, by offset in the image.
 #[derive(Debug, Clone, Copy)]
 pub struct PiecesCalls {
@@ -1432,6 +1443,11 @@ pub struct Hooks {
     /// than the turn. Made no-ops, the camera stays the last frame's (`apps/larp`
     /// `hooks.rs` `turn_limit`).
     pub turn_limit: Option<Load>,
+    /// Three ranges of the title's global illumination presets, in the row of the quality no
+    /// console uses (ultra): each (start, end, start, start), where the title takes
+    /// `1 / (end - start)`. The other rows' ends differ from their starts; this row's are all
+    /// 1, which gives infinity. Given medium's (`apps/larp` `hooks.rs` `ultra_ranges`).
+    pub ultra_ranges: Option<Load>,
     /// Offsets in the image of `mov r8d, 10h` (`41 B8 10 00 00 00`), the
     /// alignment each function that uploads a constant buffer passes to
     /// the transient pool's allocator for it: the deferred uploads
@@ -2242,6 +2258,9 @@ const HOOKS: &[Hooks] = &[Hooks {
     }),
     // ja +326h: no-ops of its length.
     turn_limit: Some(Load { rva: 0x87_52D4, old: &[0x0F, 0x87, 0x26, 0x03, 0x00, 0x00], new: &[0x90; 6] }),
+    // The presets are rows of 0x100 bytes from 0x6B4D760 (low, medium, high, ultra); the ranges
+    // are at +0x80, +0x90 and +0xA0 of a row.
+    ultra_ranges: Some(Load { rva: 0x6B4_D760 + 3 * 0x100 + 0x80, old: &ranges([1.0; 4]), new: &ranges([0.75, 1.0, 0.75, 0.75]) }),
     first_person: Some(FirstPerson {
         // Call to `title+0x20B9640` inside `view_state::Update`, immediately before the native 1P toggle block.
         view_state_pre_toggle_call: 0x422_42BA,
@@ -2399,6 +2418,22 @@ mod tests {
             .and_then(|h| h.turn_limit)
             .expect("the build's entry");
         assert_eq!(l.rva, 0x87_52D4);
+    }
+
+    /// Ultra's ranges as the image has them give no finite reciprocal; those written do.
+    #[test]
+    fn ultras_ranges_get_a_length() {
+        for l in HOOKS.iter().filter_map(|h| h.ultra_ranges) {
+            assert_eq!((l.old.len(), l.new.len()), (48, 48));
+            let read = |bytes: &[u8], i: usize| f32::from_le_bytes(bytes[4 * i..4 * i + 4].try_into().unwrap());
+            for range in 0..3 {
+                let reciprocal = |bytes| (read(bytes, 4 * range + 1) - read(bytes, 4 * range)).recip();
+                assert_eq!(reciprocal(l.old), f32::INFINITY);
+                assert_eq!(reciprocal(l.new), 4.0);
+            }
+        }
+        let l = hooks("b99f876b74d4a77f03af5f878223b27bd647b5c35a79d5decd9f716504239e93").and_then(|h| h.ultra_ranges);
+        assert_eq!(l.map(|l| l.rva), Some(0x6B4_DAE0));
     }
 
     #[test]

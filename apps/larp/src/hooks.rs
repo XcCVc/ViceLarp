@@ -3690,6 +3690,21 @@ pub fn turn_limit(blake3_hex: &str, base: usize) {
     }
 }
 
+/// Gives the title's ultra global illumination ranges with a length
+/// (`larp_game::hooks::Hooks::ultra_ranges`) in the image at `base`, if it is a build we have
+/// them for: as shipped the title divides by their length of 0 there. No other quality reads
+/// that row. Call before the title runs.
+pub fn ultra_ranges(blake3_hex: &str, base: usize) {
+    let Some(l) = larp_game::hooks::hooks(blake3_hex).and_then(|h| h.ultra_ranges) else { return };
+    // SAFETY: the table is for this exact image (its hash), mapped at `base`, and no title code
+    // runs yet; `patch` checks the bytes, constants of the title's, before it writes others of
+    // the same length.
+    match unsafe { larp_loader::patch(base + l.rva, l.old, l.new) } {
+        Ok(()) => tracing::info!("hook: global illumination at ultra has ranges of a length (title+{:#x})", l.rva),
+        Err(e) => tracing::warn!("hook: ultra's global illumination ranges at title+{:#x} left as they are: {e}", l.rva),
+    }
+}
+
 /// Mip streaming's decisions as they were, for the diagnostics counts
 /// (`larp_gpu::texevents::mips`): add entry, eligible, lower caps,
 /// records' expiry, handle release, record init, owner band (the swap-in's
