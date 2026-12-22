@@ -22,6 +22,10 @@ use crate::host::host;
 #[path = "host/tests.rs"]
 mod tests;
 
+/// Mesh pipelines on a card without mesh shaders.
+#[path = "host/meshemu.rs"]
+pub(crate) mod meshemu;
+
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
 pub(crate) struct GraphicsState {
@@ -661,6 +665,9 @@ pub(crate) struct HostPipeline {
     /// What the card's time spent in it goes under (`crate::cardzones::pipeline`): made at its
     /// first mark and kept for the run.
     pub(crate) card_name: std::sync::OnceLock<&'static str>,
+    /// On a card without mesh shaders, a mesh pipeline's other half ([`meshemu`]); none on any
+    /// other card.
+    pub(crate) emulated: Option<Box<meshemu::Emulated>>,
 }
 
 /// How [`with_rect_fallback`] ended.
@@ -772,6 +779,20 @@ impl HostPipeline {
         let mesh = find("mesh");
         if quad && compute.is_some() {
             return refuse("a quad mask variant of a compute pipeline", shaders);
+        }
+        if let Some(ms) = mesh
+            && larp_shader::emit::mesh_emulated()
+        {
+            return Self::emulated_mesh(
+                device,
+                is_amd,
+                depth_bounds_supported,
+                &log_messages,
+                shaders,
+                [Some(ms), find("pixel")],
+                g,
+                quad,
+            );
         }
         // The variant's pixel stage where the pipeline has none.
         let quad_stage = match (quad, find("pixel"), mesh.or(find("vertex"))) {
@@ -989,6 +1010,7 @@ impl HostPipeline {
                     // address and its fault notes, ray tracing's).
                     let tabled = if uav {
                         !(slot == larp_shader::emit::SLOT_FAULTS
+                            || meshemu::is_slot(slot)
                             || slot == larp_shader::emit::sites::SLOT_RT_COUNTS
                             || crate::rt::is_positions_slot(slot))
                     } else {
@@ -1136,6 +1158,7 @@ impl HostPipeline {
                 quad_stage: false,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                emulated: None,
             });
         }
         let Some(g) = g else {
@@ -1201,6 +1224,7 @@ impl HostPipeline {
                 quad_stage: has_quad_stage,
                 split_signature: std::sync::OnceLock::new(),
                 card_name: std::sync::OnceLock::new(),
+                emulated: None,
             });
         }
 
@@ -1220,8 +1244,10 @@ impl HostPipeline {
         // A pixel shader translated without barycentrics (no `SV_Barycentrics` on the host)
         // reads inputs of ours in their place, which a title vertex shader does not write: a
         // geometry stage writes them (`larp_shader::emit::barycentric_gs`). Triangles only.
+        // (Not behind an emulated mesh program: its vertex stage writes them.)
         let mut bary_gs = None;
         if rect_gs.is_none()
+            && !bound[0].root_srvs.iter().any(|&(slot, _)| meshemu::is_slot(slot))
             && g.topology == D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE
             && let Some(ps) = bound.get(1).map(Stage::translated)
             && larp_shader::emit::reads_emulated_barycentrics(&ps.host.dxil)
@@ -1357,6 +1383,7 @@ impl HostPipeline {
             quad_stage: has_quad_stage,
             split_signature: std::sync::OnceLock::new(),
             card_name: std::sync::OnceLock::new(),
+            emulated: None,
             state: {
                 let (d, r, b) = (&g.depth, &g.rasterizer, &g.blend.RenderTarget[0]);
                 let face = |f: &D3D12_DEPTH_STENCILOP_DESC| {

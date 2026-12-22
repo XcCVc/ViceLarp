@@ -2,6 +2,8 @@
 //! made by `build.rs` with `src_hash.rs`): the build's lists are the files of `sources()` and
 //! `scoped_sources()` in their order, every keyed file parses, and the canonical form drops
 //! comments, doc comments, layout and `#[cfg(test)]` items but nothing a translation reads.
+//! What only the mesh shader emulation runs (`src_hash::GATED`) is left out as well, and is in
+//! `mesh_emulation_digest`, which only the keys made with the emulation on take.
 
 #[path = "../src_hash.rs"]
 mod src_hash;
@@ -29,6 +31,47 @@ fn each_scoped_digest_is_that_of_its_source() {
     for (i, (text, digest)) in texts.iter().zip(digests).enumerate() {
         assert_eq!(&src_hash::digest_one(text), digest, "scoped source {i}: build.rs and scoped_sources() part");
     }
+}
+
+#[test]
+fn the_emulation_digest_is_that_of_the_core_and_its_own_sources_with_the_gated_code() {
+    let texts = larp_shader::sources().iter().chain(larp_shader::mesh_emulation_sources()).copied();
+    assert_eq!(&src_hash::digest_gated(texts), larp_shader::mesh_emulation_digest());
+}
+
+/// The keys of a host with mesh shaders are those of a translator without the emulation: the
+/// gated code, whatever it holds, does not reach the digest they take, and does reach the
+/// emulation's own.
+#[test]
+fn gated_code_counts_in_the_emulation_digest_alone() {
+    let plain = "fn f(x: u32) -> u32 { x + 1 }";
+    let gated = [
+        "fn f(x: u32) -> u32 { when_mesh_emulated! { return x; } x + 1 }",
+        "fn f(x: u32) -> u32 { when_mesh_emulated! { if x > 2 { return 7; } } x + 1 }",
+        "mesh_emulation_items! { mod a; pub fn b() {} } fn f(x: u32) -> u32 { x + 1 }",
+        "macro_rules! when_mesh_emulated { ($($t:tt)*) => { $($t)* } } fn f(x: u32) -> u32 { x + 1 }",
+    ];
+    let mut digests = vec![src_hash::digest_gated([plain])];
+    for text in gated {
+        assert!(same(plain, text), "{text}");
+        assert_eq!(src_hash::digest_all([plain]), src_hash::digest_all([text]), "{text}");
+        digests.push(src_hash::digest_gated([text]));
+    }
+    digests.sort_unstable();
+    digests.dedup();
+    assert_eq!(digests.len(), gated.len() + 1, "each change of gated code gives another digest");
+    // only those names, and only as macros
+    assert!(!same(plain, "fn f(x: u32) -> u32 { when_other! { return x; } x + 1 }"));
+    assert!(!same("fn f() { g(); }", "fn f() { when_mesh_emulated(); g(); }"));
+}
+
+/// `src/lib.rs`'s macros run gated code only behind the switch.
+#[test]
+fn gated_statements_run_only_where_mesh_shaders_are_emulated() {
+    let lib = larp_shader::sources().iter().find(|s| s.contains("macro_rules! when_mesh_emulated")).expect("lib.rs");
+    let at = lib.find("macro_rules! when_mesh_emulated").expect("the macro");
+    let body: String = lib[at..].split("\n}").next().expect("its end").split_whitespace().collect();
+    assert!(body.contains("if$crate::emit::mesh_emulated(){$($body)*}"), "{body}");
 }
 
 #[test]

@@ -515,6 +515,8 @@ pub(crate) struct State {
     /// the copy, the address and bytes asked): a draw that records nothing
     /// again still notes its use of each ([`crate::shadow::Shadow::used_by`]).
     input_copies: Vec<(bool, std::sync::Arc<crate::shadow::Shadow>, u64, u64)>,
+    /// The list's mesh draws on a card without mesh shaders ([`meshemu`]); none on any other.
+    mesh: Option<Box<meshemu::Recording>>,
     /// True only right after [`State::clear_for_recycle`], so [`State::reset`]
     /// on an untouched spare state can skip a redundant [`State::clear`].
     recycled_clean: bool,
@@ -3062,6 +3064,10 @@ macro_rules! once {
     }};
 }
 
+/// Mesh draws on a card without mesh shaders.
+#[path = "draw/meshemu.rs"]
+pub(crate) mod meshemu;
+
 /// Records the expansion of a checked range of whole rectangles.
 /// Returns false for a piece address with no live piece at recording time.
 ///
@@ -3262,6 +3268,7 @@ impl State {
             input_vertex,
             input_index,
             input_copies,
+            mesh,
             recycled_clean,
         } = self;
         for &(heap, first, n) in dynamic.iter() {
@@ -3334,6 +3341,7 @@ impl State {
         *input_vertex = None;
         *input_index = None;
         input_copies.reuse();
+        *mesh = None;
         *recycled_clean = false;
     }
 
@@ -3923,6 +3931,10 @@ impl State {
         if kind == USER_QUAD_MASK {
             return self.quad_bits;
         }
+        // Which index list an emulated mesh program writes ([`meshemu`]).
+        if kind == larp_shader::emit::USER_MESH_CORNERS {
+            return u32::from(self.mesh_corners());
+        }
         if kind == USER_MEMORY_BASE {
             return memory.map_or(0, |m| m.base);
         }
@@ -4041,6 +4053,11 @@ impl State {
             once!("rectangle pipeline: drawn with another topology");
         }
         let p = self.quad_pipeline(p);
+        if let Some(e) = &p.emulated
+            && !self.mesh_dispatches(list, p, e)
+        {
+            return Prepare::Dropped;
+        }
         if !self.bind(list, p, false) {
             return Prepare::Dropped;
         }
@@ -4332,7 +4349,7 @@ impl State {
             // SAFETY: an open list and a live pipeline.
             unsafe { l.SetPipelineState(&p.pso) };
             self.host_pipeline = p.pso.as_raw() as usize;
-            if p.mesh {
+            if p.mesh && p.emulated.is_none() {
                 list.mesh_bound();
             }
             // The title may release the pipeline before it submits the list.
@@ -6143,6 +6160,9 @@ impl State {
         };
         #[cfg(feature = "diagnostics")]
         self.trace("mesh", x, 0);
+        when_mesh_emulated! {
+            self.mesh_work(meshemu::Work::Groups(x));
+        }
         let prepared = self.prepare_for(list, false, true);
         if prepared == Prepare::MaskedOut {
             return;
@@ -6158,8 +6178,12 @@ impl State {
             let cells = self.cells_before(list);
             #[cfg(feature = "diagnostics")]
             let recorded = self.record_before(list, false, || format!("mesh {x}"));
-            // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
-            unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            if larp_shader::emit::mesh_emulated() {
+                self.mesh_draws(list);
+            } else {
+                // SAFETY: an open list7 (inherits ID3D12GraphicsCommandList6) with everything set.
+                unsafe { list.list7.DispatchMesh(x, 1, 1) };
+            }
             if crate::mesh_rest::fenced() || crate::mesh_rest::rest_direct() {
                 list.leave_mesh();
             }
@@ -7991,8 +8015,11 @@ impl State {
             },
             None => None,
         };
+        // (A host without mesh shaders makes no signature of a mesh dispatch: [`meshemu`] has
+        // its own.)
+        let emulated = kind == MESH && larp_shader::emit::mesh_emulated();
         let Some(signature) = matches!(kind, DRAW | INDEXED | DISPATCH | MESH)
-            .then(|| host_signature(kind, stride))
+            .then(|| if emulated { host_signature(DISPATCH, 12) } else { host_signature(kind, stride) })
             .flatten()
         else {
             why("no host signature");
@@ -8123,7 +8150,19 @@ impl State {
         };
         let prepared = match kind {
             DRAW | INDEXED => self.prepare(list, kind == INDEXED),
-            MESH => self.prepare_for(list, false, true),
+            MESH => {
+                when_mesh_emulated! {
+                    // SAFETY: live buffers' addresses.
+                    let gpu = |buffer: &ID3D12Resource, at: u64| unsafe { buffer.GetGPUVirtualAddress() } + at;
+                    self.mesh_work(meshemu::Work::Indirect {
+                        arguments: gpu(&bounded, at),
+                        count: counter.as_ref().map(|(s, at)| gpu(&s.buffer, s.offset(*at))),
+                        stride,
+                        records: max,
+                    });
+                }
+                self.prepare_for(list, false, true)
+            }
             DISPATCH => {
                 if self.bind(list, p, true) {
                     Prepare::Ready
@@ -8194,6 +8233,8 @@ impl State {
                     list.list.ExecuteIndirect(signature, 1, &bounded, at, None, 0);
                 }
                 list.list.SetComputeRoot32BitConstant(param, 0, dword);
+            } else if emulated {
+                self.mesh_draws(list);
             } else {
                 list.list.ExecuteIndirect(
                     &signature,
