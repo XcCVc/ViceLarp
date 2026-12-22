@@ -106,7 +106,7 @@ mod buffer_tests;
 #[cfg(test)]
 mod partial_wave_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for};
+pub use by_hash::{CodeKey, ProgramFacts, code_key, rules_for, set_full_reflections};
 
 /// First 8 bytes (big-endian) of `c`'s BLAKE3 digest.
 pub fn container_hash(c: &Container<'_>) -> u64 {

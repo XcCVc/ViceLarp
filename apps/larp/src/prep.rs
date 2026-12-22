@@ -62,6 +62,7 @@ pub fn run(exe: &Path, options: Options) -> Result<()> {
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    larp_shader::emit::set_full_reflections(crate::run::full_reflections(&settings));
     let shaders = cfg.cache_subdir("shaders")?;
     larp_hle::modules::d3d12x::use_shader_cache(shaders, crate::run::pipelines_dir(&cfg, &settings)?);
     crate::open_shader_replacements()?;

@@ -11,7 +11,9 @@
 //!   consulted from [`crate::native::NativeProgram::patched_code`], which every translation
 //!   path builds its IR from). What follows – IR, structurisation, lowering – then treats the
 //!   program like any other. The key is the length and FNV-1a of the code, the only bytes
-//!   that path holds.
+//!   that path holds. Some apply only while the reflections are traced at the screen's
+//!   resolution ([`FULL_REFLECTIONS`], [`set_full_reflections`]); two of those programs have
+//!   more shared memory than their headers allocate then ([`lds_bytes`]).
 //! - Lowering rules ([`Rules`], [`TABLE`]): what the lowering does differently for the
 //!   program ([`rules`], entered in `emit` for every form tried). The key is the first 8
 //!   bytes of the BLAKE3 hash of the container's `DXIL` part (the console code and its stage
@@ -52,14 +54,69 @@ pub(crate) struct Code {
 /// The table.
 pub(crate) const CODE: &[Code] = include!("by_hash/code.rs");
 
+/// The rules of four of the reflections' programs that hold while the reflections are traced at
+/// the screen's resolution ([`set_full_reflections`]): the title's builds of them are made for
+/// half of it, the only one the console uses. They give the title's own result at half
+/// resolution too, but fill three times the texels there, so they are not on for nothing.
+const FULL_REFLECTIONS: &[Code] = include!("by_hash/full_reflections.rs");
+
+/// The shared memory (bytes a thread group) of the programs of [`FULL_REFLECTIONS`] whose rules
+/// keep more there than the header allocates: the length and FNV-1a of the code, as [`Code`]'s.
+/// 256 entries of a colour (12 bytes, from byte 260) and a position (4 bytes, behind them) end
+/// at byte 4356, in the header's steps of 512.
+const FULL_REFLECTIONS_LDS: [(usize, u64, u32); 2] = [
+    // 71883e40620a567a, CS_TemporalResolve2_Opaque_FrameStatistics
+    (8512, 0x425f_4f8e_ab8c_7578, 4608),
+    // 34992f2b65a789a5, TemporalResolve1_Alpha
+    (9728, 0x4a91_3b36_d8c4_f41d, 4608),
+];
+
+static REFLECTIONS_ARE_FULL: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Says whether the reflections are traced at the screen's resolution (the title's global
+/// illumination quality at ultra): before the first translation, as it is part of the programs'
+/// rules.
+pub fn set_full_reflections(on: bool) {
+    REFLECTIONS_ARE_FULL.store(on, std::sync::atomic::Ordering::Relaxed);
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests on this thread: as [`set_full_reflections`] would have it.
+    static TEST_FULL_REFLECTIONS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn full_reflections() -> bool {
+    #[cfg(test)]
+    if TEST_FULL_REFLECTIONS.get() {
+        return true;
+    }
+    REFLECTIONS_ARE_FULL.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// The shared memory [`FULL_REFLECTIONS_LDS`] gives the program whose code has `len` bytes and
+/// [`code_key`] `fnv`, while its rules hold.
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    let full = full_reflections();
+    FULL_REFLECTIONS_LDS.iter().find(|e| full && (e.0, e.1) == (len, fnv)).map(|e| e.2)
+}
+
+/// The shared memory of the compute program of `code` (as stored) and header `cs`, in bytes: the
+/// header's, or what its rules take.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    let named = FULL_REFLECTIONS_LDS.iter().any(|e| e.0 == code.len());
+    named.then(|| lds_rule(code.len(), code_key(code))).flatten().unwrap_or_else(|| cs.lds_bytes())
+}
+
 /// The replacement of CS_DefragHeap_ComputeRelocations' scan (0xcc..0x5dc), for the two builds
 /// of the program in [`CODE`]: see the comment of the first.
 const DEFRAG_SCAN: &[u32] = include!("by_hash/defrag_scan.rs");
 
 const S_NOP: u32 = 0xBF80_0000;
 
-/// The rules of [`CODE`] for a program's GFX10 code as stored, on this host, in the table's
-/// order: a program may have several, each a stretch of its own.
+/// The rules of [`CODE`] and, while they hold, [`FULL_REFLECTIONS`] for a program's GFX10 code
+/// as stored, on this host, in the tables' order: a program may have several, each a stretch of
+/// its own.
 fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
     code_rules_for_key(code.len(), code_key(code))
 }
@@ -67,7 +124,9 @@ fn code_rules(code: &[u8]) -> impl Iterator<Item = &'static Code> {
 /// [`code_rules`] of a program whose code has `len` bytes and [`code_key`] `fnv`.
 fn code_rules_for_key(len: usize, fnv: u64) -> impl Iterator<Item = &'static Code> {
     let wave32 = super::host_uses_wave32();
+    let full = if full_reflections() { FULL_REFLECTIONS } else { &[] };
     CODE.iter()
+        .chain(full)
         .filter(move |r| r.every_host || wave32)
         .filter(move |r| r.len == len && r.fnv == fnv)
 }
@@ -92,10 +151,11 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
-/// Whether `code` matches any entry in [`CODE`] (on either wave width).
+/// Whether `code` matches any entry in [`CODE`] or [`FULL_REFLECTIONS`] (on either wave width,
+/// whether or not the latter hold).
 pub fn has_code_rule(code: Option<CodeKey>) -> bool {
     let Some((len, fnv)) = code else { return false };
-    CODE.iter().any(|r| r.len == len as usize && r.fnv == fnv)
+    CODE.iter().chain(FULL_REFLECTIONS).any(|r| r.len == len as usize && r.fnv == fnv)
 }
 
 /// What is overridden for one program. The default overrides nothing.
@@ -860,6 +920,12 @@ fn rules_digest_with_scoped(
         f.bool(*every_host);
         any = true;
     }
+    // ([`FULL_REFLECTIONS_LDS`], by the same code)
+    if let Some(bytes) = code.and_then(|(len, fnv)| lds_rule(len as usize, fnv)) {
+        push_tag!(20);
+        f.u32(bytes);
+        any = true;
+    }
     let (fed, has_site) = feed_static(h, r, &mut f, &mut log);
     any |= fed;
     // (tag 11 for scoped `emit/rayquery.rs` and `emit/sites/plan.rs`)
@@ -1582,3 +1648,6 @@ mod tiled_shadow_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reflection_tests;

@@ -44,6 +44,7 @@ pub fn run(
         keep_env.as_deref(),
         keep.as_deref(),
     ));
+    larp_shader::emit::set_full_reflections(full_reflections(&settings));
     let threads = larp_hle::settings::layer_value(&settings, "preload_threads");
     larp_hle::modules::d3d12x::configure_preload_threads(preload_threads_setting(threads.as_deref()));
     let images = cfg.cache_subdir("images")?;
@@ -503,6 +504,19 @@ fn pause_hooks_are_not_installed_without_the_dispatcher() {
     assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
 }
 
+/// Whether the title starts with its reflections traced at the screen's resolution: global
+/// illumination quality at ultra in settings.ini (the console never goes above high). Four
+/// programs are translated with other code then (`larp_shader::emit::set_full_reflections`),
+/// which a change in the menu does not reach until the next start.
+pub(crate) fn full_reflections(settings: &Path) -> bool {
+    let quality = larp_hle::settings::layer_value(settings, "global_illumination_quality");
+    let full = quality.is_some_and(|q| q.trim().eq_ignore_ascii_case("ultra"));
+    if full {
+        tracing::info!("reflections: at the screen's resolution (global illumination quality ultra), their programs made for it");
+    }
+    full
+}
+
 /// The pipeline worker count `preload_threads` in settings.ini asks for:
 /// its trimmed value, or none where it is empty or `default` (the count by
 /// processors and memory). Read here, before the title starts, as
@@ -543,6 +557,22 @@ mod pipeline_residency_tests {
 #[cfg(test)]
 mod preload_threads_tests {
     use super::preload_threads_setting;
+
+    #[test]
+    fn only_ultra_illumination_traces_reflections_at_the_screens_resolution() {
+        let file = std::env::temp_dir().join(format!("larp-full-reflections-{}.ini", std::process::id()));
+        let full = |text: &str| {
+            std::fs::write(&file, text).unwrap();
+            super::full_reflections(&file)
+        };
+        assert!(full("global_illumination_quality = ultra\n"));
+        assert!(full("reflection_quality = low\nglobal_illumination_quality = Ultra \n"));
+        for other in ["", "global_illumination_quality = high\n", "reflection_quality = ultra\n", "; global_illumination_quality = ultra\n"] {
+            assert!(!full(other), "{other:?}");
+        }
+        std::fs::remove_file(&file).unwrap();
+        assert!(!super::full_reflections(&file), "no settings file yet");
+    }
 
     #[test]
     fn the_settings_value_is_asked_for_unless_it_is_default() {
