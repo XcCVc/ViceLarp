@@ -50,7 +50,9 @@ New-Item -ItemType Directory -Force C:\Larp\logs | Out-Null
 $me = $env:USERNAME
 Set-Content C:\Larp\logs\play.log "INFO larp: game in C:\Users\$me\Games\x, on $env:COMPUTERNAME`n15.2 fps, 65.8 ms/frame (9.1 ms preparing; 61.0 ms on the GPU)"
 Set-Content C:\Larp\logs\play.prev.log 'the run before'; Set-Content C:\Larp\logs\freezes.txt 'freeze=1'
-[System.Windows.Forms.SendKeys]::SendWait('^k'); Start-Sleep 2; [System.Windows.Forms.SendKeys]::SendWait('report'); Start-Sleep 2; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 5
+Click 100 415; Start-Sleep 3
+foreach ($k in @(0x11, 0x1D, 0), @(0x4B, 0x25, 0), @(0x4B, 0x25, 2), @(0x11, 0x1D, 2)) { [In]::keybd_event([byte]$k[0], [byte]$k[1], $k[2], $z); Start-Sleep -Milliseconds 60 }
+Start-Sleep 2; [System.Windows.Forms.SendKeys]::SendWait('report'); Start-Sleep 2; Shot 'report-search'; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 5
 Shot 'report-before'
 Click 996 404; Start-Sleep 8
 Shot 'report-after'
