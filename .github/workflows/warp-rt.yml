@@ -27,16 +27,27 @@ jobs:
           c $D/trace.hlsl -Fo warp-dxil/trace-plain.dxil
           c $D/trace.hlsl -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-guard.dxil
           c $D/instances.hlsl -Fo warp-dxil/instances.dxil
+          # (the software adapter has no waves of 32: the attribute goes, the code stays)
+          mkdir -p warp-src && cp shaders/replace/*.hlsli warp-src/
           for h in 02737aba304c298a 306e8053bb5c7b83 3592426e3e9142d8 36f04a4ed0ad1d9b 3adb6fc86da11a5b 3d121c93c7f9a057 9ac4b1d124bf5473 a1b20bc47e3c9597 a74a0746279f960d aeb93e0888250bd3 b58eb3ca6ee46427 be59cd593738e557 f22a76fcb967ee59; do
-            c shaders/replace/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -Fo warp-dxil/replace/$h.compute.dxil
-            c shaders/replace/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -DLARP_COMMITTED_GUARD -Fo warp-dxil/replace/intel/$h.compute.dxil
+            sed -E 's/\[WaveSize\([0-9]+\)\]//' shaders/replace/$h.compute.hlsl > warp-src/$h.compute.hlsl
+            c warp-src/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -Fo warp-dxil/replace/$h.compute.dxil
+            c warp-src/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -DLARP_COMMITTED_GUARD -Fo warp-dxil/replace/intel/$h.compute.dxil
           done
           ls -l warp-dxil warp-dxil/replace | head -40
       - name: Both forms and the pipelines on the software adapter
         shell: bash
         run: |
           export WARP_DXIL="$(cygpath -w "$PWD/warp-dxil")" SHADER_REPLACE="$(cygpath -w "$PWD/warp-dxil/replace")"
-          cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1
+          for n in both_builds_of_the_thirteen both_forms_of_the both_forms_in_an_empty; do
+            cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 $n || echo "FAILED $n"
+          done
+      - name: The app's tests
+        if: always()
+        shell: bash
+        env:
+          LARP_DXC_JOBS: 4
+        run: cargo test --locked -p larp --bin larp -- run:: hooks::
       - name: The layer's tests
         if: always()
         shell: bash

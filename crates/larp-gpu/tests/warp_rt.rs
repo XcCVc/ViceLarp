@@ -156,6 +156,16 @@ fn dir(name: &str) -> PathBuf {
 #[test]
 #[ignore = "the software adapter's run"]
 fn both_forms_of_the_committed_reads_give_the_same_bits() {
+    both_forms(false);
+}
+
+#[test]
+#[ignore = "the software adapter's run"]
+fn both_forms_in_an_empty_top_level() {
+    both_forms(true);
+}
+
+fn both_forms(with_empty: bool) {
     let g = gpu();
     let dxil = |n: &str| std::fs::read(dir("WARP_DXIL").join(n)).unwrap();
     let (cbv, srv, u) = (D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
@@ -217,7 +227,7 @@ fn both_forms_of_the_committed_reads_give_the_same_bits() {
     };
     let (blas, blas_scratch) = made(&bottom);
     let (tlas, tlas_scratch) = made(&top(4));
-    let (empty, empty_scratch) = made(&top(0));
+    let (empty, empty_scratch) = made(&top(if with_empty { 0 } else { 1 }));
     let (sizes, sizes_back) = (
         buffer(&g, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON),
         buffer(&g, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -252,19 +262,21 @@ fn both_forms_of_the_committed_reads_give_the_same_bits() {
         l.Dispatch(1, 1, 1);
         l.ResourceBarrier(&[uav(), transition(&instances, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
         build(top(4), &tlas, &tlas_scratch, 1);
-        build(top(0), &empty, &empty_scratch, 2);
+        if with_empty {
+            build(top(0), &empty, &empty_scratch, 2);
+        }
         l.ResourceBarrier(&[uav(), transition(&sizes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         l.CopyBufferRegion(&sizes_back, 0, &sizes, 0, 24);
         l.SetComputeRootSignature(&trace_root);
-        for (n, o) in out.iter().enumerate() {
+        for (n, o) in out.iter().enumerate().filter(|(n, _)| *n < 2 || with_empty) {
             l.SetPipelineState(&forms[n % 2]);
             l.SetComputeRootShaderResourceView(0, gpu_va(if n < 2 { &tlas } else { &empty }));
             l.SetComputeRootUnorderedAccessView(1, gpu_va(o));
             l.Dispatch(8, 8, 1);
         }
-        let to_copy: Vec<_> = out.iter().map(|o| transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
+        let to_copy: Vec<_> = out.iter().take(if with_empty { 4 } else { 2 }).map(|o| transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
         l.ResourceBarrier(&to_copy);
-        for (o, b) in out.iter().zip(&back) {
+        for (o, b) in out.iter().zip(&back).take(if with_empty { 4 } else { 2 }) {
             l.CopyResource(b, o);
         }
     });
@@ -277,7 +289,7 @@ fn both_forms_of_the_committed_reads_give_the_same_bits() {
     };
     let s = read(&sizes_back, 6);
     println!("compacted sizes {s:?}");
-    assert!(s[0] > 0 && s[2] > 0 && s[4] > 0, "the sizes reach their copy");
+    assert!(s[0] > 0 && s[2] > 0 && (s[4] > 0 || !with_empty), "the sizes reach their copy");
     let words: Vec<Vec<u32>> = back.iter().map(|b| read(b, OUT as usize / 4)).collect();
     let (mut hits, mut misses, mut untraced) = (0, 0, 0);
     for px in words[0].chunks(12) {
