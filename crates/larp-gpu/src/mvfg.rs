@@ -73,6 +73,11 @@ fn pq(format: DXGI_FORMAT) -> bool {
 }
 
 #[cfg(test)]
+mod pictures;
+#[cfg(test)]
+mod scenes;
+
+#[cfg(test)]
 mod hdr_tests {
     use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8G8B8A8_UNORM;
 
@@ -207,11 +212,12 @@ unsafe impl Sync for Shared {}
 
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
     static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device)).as_ref().map_err(Clone::clone)
+    SHARED.get_or_init(|| Shared::new(device, SOURCE)).as_ref().map_err(Clone::clone)
 }
 
 impl Shared {
-    fn new(device: &ID3D12Device) -> Result<Shared, String> {
+    /// The passes of `shader` ([`SOURCE`]) on `device`.
+    fn new(device: &ID3D12Device, shader: &str) -> Result<Shared, String> {
         let range = |kind, count, at| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
             NumDescriptors: count,
@@ -279,7 +285,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+            let source = format!("#define PASS {pass}\n{shader}");
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
@@ -324,6 +330,8 @@ struct History {
 
 /// A frame generation context: for pictures of one size and format, and inputs of one render size at most.
 pub(crate) struct Context {
+    device: ID3D12Device,
+    shared: &'static Shared,
     size: [u32; 2],
     format: DXGI_FORMAT,
     render: [u32; 2],
@@ -345,16 +353,23 @@ fn heap_default() -> D3D12_HEAP_PROPERTIES {
     D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
 }
 
-fn make_resource(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES, what: &str) -> Result<ID3D12Resource, String> {
-    let host = crate::host::host().ok_or("no host device")?;
+fn make_resource(
+    device: &ID3D12Device,
+    desc: &D3D12_RESOURCE_DESC,
+    state: D3D12_RESOURCE_STATES,
+    what: &str,
+) -> Result<ID3D12Resource, String> {
     let heap = heap_default();
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: plain creation of a resource.
-    unsafe { host.device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
+    unsafe { device.CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, desc, state, None, &mut made) }
         .map_err(|e| format!("{what} could not be made ({e})"))?;
     let made = made.ok_or_else(|| format!("{what} could not be made"))?;
-    crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
-    crate::residency::set_resource(&host.device, &made, crate::residency::Priority::Critical);
+    // (The tests' device is not the host's, and is in no account.)
+    if crate::host::host_if_initialized().is_some_and(|host| host.device == *device) {
+        crate::hostmem::committed(crate::hostmem::Pool::FrameGen, &heap, &made);
+        crate::residency::set_resource(device, &made, crate::residency::Priority::Critical);
+    }
     Ok(made)
 }
 
@@ -405,7 +420,18 @@ impl Context {
     /// A context for pictures of `size` and `format`, from inputs of `render` at most.
     pub(crate) fn make(size: [u32; 2], format: DXGI_FORMAT, render: [u32; 2]) -> Result<Context, String> {
         let host = crate::host::host().ok_or("no host device")?;
-        shared(&host.device)?;
+        Context::make_on(&host.device, shared(&host.device)?, size, format, render)
+    }
+
+    /// [`Context::make`] on `device`, with the passes made on it.
+    fn make_on(
+        device: &ID3D12Device,
+        shared: &'static Shared,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        render: [u32; 2],
+    ) -> Result<Context, String> {
+        let make_resource = |desc: &_, state, what: &str| make_resource(device, desc, state, what);
         let uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
         let state = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let dilated = make_resource(&texture_desc(render, DXGI_FORMAT_R16G16B16A16_FLOAT, uav), state, "the dilated motion")?;
@@ -436,6 +462,8 @@ impl Context {
         let picture = make_resource(&texture_desc(size, format, D3D12_RESOURCE_FLAG_NONE), HISTORY_REST, "the picture before")?;
         let memory = 8 * u64::from(render[0]) * u64::from(render[1]) * 2 + elements * 4 + 4 * u64::from(size[0]) * u64::from(size[1]);
         Ok(Context {
+            device: device.clone(),
+            shared,
             size,
             format,
             render,
@@ -459,9 +487,7 @@ impl Context {
     /// Records the generation of `f.outputs.len()` frames between the frame before and `f`'s picture on `list`,
     /// at even steps; Err: what failed.
     pub(crate) fn generate(&self, list: &ID3D12GraphicsCommandList, f: &Frame) -> Result<(), String> {
-        let host = crate::host::host().ok_or("no host device")?;
-        let device = &host.device;
-        let shared = shared(device)?;
+        let (device, shared) = (&self.device, self.shared);
         if f.size != self.size || f.format != self.format || f.render[0] > self.render[0] || f.render[1] > self.render[1] {
             return Err(format!(
                 "the frame ({}x{} format {}, render {}x{}) does not fit the context",
@@ -490,8 +516,8 @@ impl Context {
             })
         };
         if !fits(&history.depth, f.depth) || !fits(&history.vectors, f.vectors) {
-            history.depth = Some(make_resource(&like(f.depth), HISTORY_REST, "the depth before")?);
-            history.vectors = Some(make_resource(&like(f.vectors), HISTORY_REST, "the motion vectors before")?);
+            history.depth = Some(make_resource(device, &like(f.depth), HISTORY_REST, "the depth before")?);
+            history.vectors = Some(make_resource(device, &like(f.vectors), HISTORY_REST, "the motion vectors before")?);
             history.valid = false;
         }
         let (Some(depth_a), Some(vectors_a)) = (history.depth.clone(), history.vectors.clone()) else {
@@ -671,8 +697,21 @@ pub(crate) fn interface(
     format: DXGI_FORMAT,
 ) -> Result<(), String> {
     let host = crate::host::host().ok_or("no host device")?;
-    let device = &host.device;
-    let shared = shared(device)?;
+    interface_on(&host.device, shared(&host.device)?, list, picture, hudless, outputs, size, format)
+}
+
+/// [`interface`] on `device`, with the passes made on it.
+#[allow(clippy::too_many_arguments)]
+fn interface_on(
+    device: &ID3D12Device,
+    shared: &Shared,
+    list: &ID3D12GraphicsCommandList,
+    picture: &ID3D12Resource,
+    hudless: &ID3D12Resource,
+    outputs: &[ID3D12Resource],
+    size: [u32; 2],
+    format: DXGI_FORMAT,
+) -> Result<(), String> {
     // SAFETY: live resources.
     let (a, b) = unsafe { (picture.GetDesc(), hudless.GetDesc()) };
     if (a.Width, a.Height) != (b.Width, b.Height) || read_format(a.Format) != read_format(b.Format) {
