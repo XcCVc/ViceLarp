@@ -77,8 +77,7 @@ pub fn mesh_vertex_stage(cs: &[u8], ps: Option<&[u8]>) -> Result<MeshVertexStage
         Some(ps) => inputs_of(&layout, ps)?,
         None => Vec::new(),
     };
-    let outputs = with_rasterizer_outputs(&layout, outputs)
-        .ok_or_else(|| unsupported("a mesh program without a position"))?;
+    let outputs = with_rasterizer_outputs(&layout, outputs)?;
     let corners = outputs
         .iter()
         .any(|(_, src)| matches!(src, Src::Primitive { .. } | Src::Weights | Src::Vertex { k: Some(_), .. }));
@@ -152,21 +151,63 @@ fn find(layout: &Layout, of: &SigElement, k: Option<u32>) -> Src {
     }
 }
 
+/// The rows of a vertex stage's outputs, and those of its clip and cull distances together
+/// (DXIL's `META.CLIPCULLMAXROWS`).
+const ROWS: u32 = 32;
+const CLIP_ROWS: usize = 2;
+
 /// `outputs` and what the rasterizer needs whether or not the pixel program reads it: the
-/// position and the clip and cull distances, on rows of their own. `None` without a position.
-fn with_rasterizer_outputs(layout: &Layout, mut outputs: Vec<(SigElement, Src)>) -> Option<Vec<(SigElement, Src)>> {
-    let mut row = outputs.iter().filter_map(|(e, _)| e.row).map(|r| r + 1).max().unwrap_or(0);
-    for f in layout.vertex.iter().filter(|f| matches!(f.element.kind, 3 | 6 | 7)) {
+/// position on a row of its own, and the clip and cull distances packed as the mesh program has
+/// them, beside those the pixel program reads. An error without a position, and where the rows do
+/// not hold them all.
+fn with_rasterizer_outputs(
+    layout: &Layout,
+    mut outputs: Vec<(SigElement, Src)>,
+) -> Result<Vec<(SigElement, Src)>, ShaderError> {
+    let unsupported = |what| ShaderError::Unsupported { offset: 0, what };
+    let distance = |e: &SigElement| matches!(e.kind, 6 | 7);
+    let same = |a: &SigElement, b: &SigElement| a.kind == b.kind && a.index == b.index;
+    let free = |outputs: &[(SigElement, Src)]| outputs.iter().filter_map(|(e, _)| e.row).map(|r| r + 1).max().unwrap_or(0);
+    // Of the mesh program's rows of distances, the first, and where it lies among the outputs.
+    let distances = || layout.vertex.iter().map(|f| &f.element).filter(|&e| distance(e));
+    let first = distances().filter_map(|e| e.row).min().unwrap_or(0);
+    let mut base = distances().find_map(|e| {
+        let read = outputs.iter().find(|(o, _)| same(o, e))?.0.row?;
+        read.checked_sub(e.row? - first)
+    });
+    for f in layout.vertex.iter().filter(|f| f.element.kind == 3 || distance(&f.element)) {
         let e = &f.element;
-        if outputs.iter().any(|(o, _)| o.kind == e.kind && o.index == e.index) {
+        if outputs.iter().any(|(o, _)| same(o, e)) {
             continue;
         }
-        let interp = if e.kind == 3 { 4 } else { 2 };
-        let made = SigElement { row: Some(row), col: 0, interp, usage: (1 << e.cols) - 1, ..e.clone() };
-        outputs.push((made, Src::Vertex { k: None, at: f.at, written: e.usage }));
-        row += 1;
+        let (row, col, interp) = if distance(e) {
+            let base = *base.get_or_insert_with(|| free(&outputs));
+            (base + e.row.unwrap_or(first) - first, e.col, 2)
+        } else {
+            (free(&outputs), 0, 4)
+        };
+        // (Elements in one row share its interpolation, and no other kind lies beside distances.)
+        let columns = |e: &SigElement| ((1u32 << e.cols) - 1) << e.col;
+        let made = SigElement { row: Some(row), col, interp, usage: (1 << e.cols) - 1, ..e.clone() };
+        let beside = outputs.iter().map(|(o, _)| o).filter(|o| o.row == Some(row));
+        let mut interp = interp;
+        for other in beside {
+            if !distance(other) || columns(other) & columns(&made) != 0 {
+                return Err(unsupported("clip distances that find no room beside the pixel program's inputs"));
+            }
+            interp = other.interp;
+        }
+        outputs.push((SigElement { interp, ..made }, Src::Vertex { k: None, at: f.at, written: e.usage }));
     }
-    outputs.iter().any(|(e, _)| e.kind == 3).then_some(outputs)
+    if !outputs.iter().any(|(e, _)| e.kind == 3) {
+        return Err(unsupported("a mesh program without a position"));
+    }
+    let rows: std::collections::BTreeSet<_> =
+        outputs.iter().filter(|(e, _)| distance(e)).filter_map(|(e, _)| e.row).collect();
+    if rows.len() > CLIP_ROWS || free(&outputs) > ROWS {
+        return Err(unsupported("more outputs of a mesh program than a vertex stage has rows for"));
+    }
+    Ok(outputs)
 }
 
 fn emit(layout: &Layout, outputs: &[(SigElement, Src)], corners: bool) -> Vec<u8> {
@@ -349,6 +390,87 @@ mod tests {
             for part in [FourCC::ISG1, FourCC::OSG1] {
                 assert!(signature(&emulated.dxil, part).is_empty(), "a compute shader has no signature");
             }
+        }
+    }
+
+    /// What a pixel program does not read of the clip and cull distances keeps the mesh program's
+    /// packing: together they may take two rows. What does not fit is refused, not emitted.
+    #[test]
+    fn clip_and_cull_distances_keep_the_two_rows_they_have() {
+        let element = |kind: u8, index: u32, row: u32, col: u8, cols: u8| SigElement {
+            name: ["SV_Position", "SV_ClipDistance", "SV_CullDistance", "COLOR"][match kind {
+                3 => 0,
+                6 => 1,
+                7 => 2,
+                _ => 3,
+            }]
+            .into(),
+            index,
+            kind,
+            comp: 9,
+            interp: 0,
+            row: Some(row),
+            col,
+            cols,
+            usage: (1 << cols) - 1,
+            half: false,
+        };
+        let layout = |elements: &[SigElement]| {
+            let mut layout = Layout::read(&mesh(KINDS[0], true).0.dxil).expect("a layout");
+            let mut at = 1;
+            layout.vertex = elements
+                .iter()
+                .map(|e| {
+                    let field = super::Field { element: e.clone(), at };
+                    at += u32::from(e.cols);
+                    field
+                })
+                .collect();
+            layout.dwords = at;
+            layout
+        };
+        let read = |e: SigElement| (SigElement { interp: 2, ..e }, Src::Zero);
+        let placed = |layout: &Layout, read: Vec<(SigElement, Src)>| {
+            super::with_rasterizer_outputs(layout, read)
+                .map(|all| all.iter().map(|(e, _)| (e.kind, e.index, e.row.expect("a row"), e.col)).collect::<Vec<_>>())
+        };
+        // A position, four clip distances, two more and one that culls; none is read.
+        let many = layout(&[
+            element(3, 0, 0, 0, 4),
+            element(0, 0, 1, 0, 4),
+            element(6, 0, 2, 0, 4),
+            element(6, 1, 3, 0, 2),
+            element(7, 0, 3, 2, 1),
+        ]);
+        let color = || read(element(0, 0, 0, 0, 4));
+        assert_eq!(
+            placed(&many, vec![color()]).expect("placed"),
+            [(0, 0, 0, 0), (3, 0, 1, 0), (6, 0, 2, 0), (6, 1, 3, 0), (7, 0, 3, 2)]
+        );
+        // Three of one column in one row.
+        let scalars = layout(&[
+            element(3, 0, 0, 0, 4),
+            element(6, 0, 1, 0, 1),
+            element(6, 1, 1, 1, 1),
+            element(6, 2, 1, 2, 1),
+        ]);
+        assert_eq!(
+            placed(&scalars, Vec::new()).expect("placed"),
+            [(3, 0, 0, 0), (6, 0, 1, 0), (6, 1, 1, 1), (6, 2, 1, 2)]
+        );
+        // The pixel program reads one: the others stay beside it.
+        assert_eq!(
+            placed(&many, vec![color(), read(element(6, 1, 5, 0, 2))]).expect("placed"),
+            [(0, 0, 0, 0), (6, 1, 5, 0), (3, 0, 6, 0), (6, 0, 4, 0), (7, 0, 5, 2)]
+        );
+        // No room there, and no row left.
+        assert!(placed(&many, vec![read(element(0, 0, 4, 0, 4)), read(element(6, 1, 5, 0, 2))]).is_err());
+        assert!(placed(&many, vec![read(element(0, 0, 29, 0, 4))]).is_err());
+        assert!(placed(&layout(&[element(0, 0, 0, 0, 4)]), Vec::new()).is_err(), "no position");
+        // The stage emitted from it is one the compiler's validator takes.
+        for of in [&many, &scalars] {
+            let outputs = super::with_rasterizer_outputs(of, Vec::new()).expect("placed");
+            validate(&super::emit(of, &outputs, false));
         }
     }
 

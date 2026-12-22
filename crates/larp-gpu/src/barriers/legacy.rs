@@ -73,6 +73,11 @@
 //! holds ([`Counts`] has how many there were, and how many a shader's
 //! resource read alone asked for).
 //!
+//! A buffer of the layer's own of which every use is known is transitioned by
+//! name instead ([`buffer`]): the scratch of clamped arguments
+//! (`crate::indirect`) and what mesh programs write where they are emulated
+//! (`crate::draw::meshemu`).
+//!
 //! # The rule the title's buffers break
 //!
 //! An open risk, which only such a card can settle. D3D12 promotes a buffer
@@ -757,6 +762,27 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList7, globals: &[Global], text
         }
         send(list, barriers);
     });
+}
+
+/// Into `list`, the transition of `buffer`, one of the layer's own of which
+/// every use is known, from the use `before` to the use `after`.
+pub(crate) fn buffer(
+    list: &crate::host::HostList,
+    buffer: &ID3D12Resource,
+    before: D3D12_RESOURCE_STATES,
+    after: D3D12_RESOURCE_STATES,
+) {
+    list.noted_barrier();
+    #[cfg(feature = "diagnostics")]
+    list.note_op(|| format!("transition (ours): a buffer from state {:#x} to {:#x}", before.0, after.0));
+    #[cfg(any(test, feature = "diagnostics"))]
+    {
+        let mut counts = COUNTS.lock().unwrap_or_else(|e| e.into_inner());
+        counts.native += 1;
+        counts.transitions += 1;
+    }
+    // SAFETY: an open list, which holds the buffer until it has run.
+    unsafe { list.list.ResourceBarrier(&[crate::host::transition(buffer, before, after)]) };
 }
 
 /// What the legacy barriers so far were: what the safe form of a wait costs.

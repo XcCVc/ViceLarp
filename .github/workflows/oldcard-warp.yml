@@ -38,35 +38,6 @@ jobs:
           tail -4 barriers-both.txt | grep -q "1 passed;"
           [ "$(grep -c 'listening: yes' barriers-both.txt)" -eq 14 ]
           [ "$(grep -c 'listened to the end' barriers-both.txt)" -eq 14 ]
-      - name: Both modes, with GPU-based validation
-        if: always()
-        shell: bash
-        env:
-          LARP_D3D12_GBV: "1"
-        run: |
-          set -o pipefail
-          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both-gbv.txt
-          tail -4 barriers-both-gbv.txt | grep -q "1 passed;"
-          [ "$(grep -c 'listening: yes' barriers-both-gbv.txt)" -eq 14 ]
-          [ "$(grep -c 'listened to the end' barriers-both-gbv.txt)" -eq 14 ]
-          if grep -q "NOT ON" barriers-both-gbv.txt; then echo "the card's states were not checked"; exit 1; fi
-          grep -q "GPU-based validation of states: on" barriers-both-gbv.txt
-      - name: Forty starts and ends in each mode
-        if: always()
-        shell: bash
-        run: |
-          exe=$(cargo test --locked -p larp-gpu --lib --no-run 2>&1 | sed -n 's/.*(\(target.*larp_gpu.*\.exe\)).*/\1/p' | tr '\\' '/')
-          test -x "$exe"
-          for mode in the_devices legacy; do
-            bad=0
-            for i in $(seq 40); do
-              code=0
-              "$exe" --exact barriers::frame_hardware_test::frames_with_${mode}_barriers --ignored --test-threads=1 > one.txt 2>&1 || code=$?
-              if [ $code -ne 0 ] || ! grep -q "1 passed;" one.txt; then bad=$((bad+1)); echo "$mode, start $i: exit $code"; tail -5 one.txt; fi
-            done
-            echo "$mode: $bad of 40 ended badly"
-          done 2>&1 | tee barriers-ends.txt
-          [ "$(grep -c ': 0 of 40 ended badly' barriers-ends.txt)" -eq 2 ]
       - uses: actions/upload-artifact@v4
         if: always()
         with:

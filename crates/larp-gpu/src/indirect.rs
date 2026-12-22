@@ -18,6 +18,14 @@
 //! by atomics only (in the source below), between clamps unordered. The
 //! executions that read the scratch record no barrier of their own.
 //!
+//! Without enhanced barriers (`crate::barriers::legacy`) the scratch buffer has
+//! one state as a whole, and that wait would finish and flush all of the card's
+//! work. There the clamp's write is followed by the scratch's transition to
+//! indirect arguments, and a later clamp of the recording into the same
+//! buffer preceded by the one back (`HostList::clamped_into`). A recording's
+//! first finds the buffer common, which its write promotes. What the budget's
+//! words need between clamps is the same there: nothing.
+//!
 //! When a count buffer is given, threads at or past `min(max, count)` return
 //! immediately without charging the list's budget or reading uninitialized
 //! tail slots. Each list has a budget (2^27 vertex instances or threads,
@@ -807,7 +815,8 @@ pub(crate) static EXEMPT_ASKED: [std::sync::atomic::AtomicU64; 3] =
 /// no earlier clamp of the recording wrote (`HostList::indirect_slot`):
 /// the scratch stays common, nothing orders the clamp's write after earlier
 /// work (the title's barrier, widened, orders the record it reads), and one
-/// global barrier orders it before the fetch.
+/// global barrier orders it before the fetch. Without enhanced barriers the
+/// scratch's own transitions do (the module's notes).
 #[allow(clippy::too_many_arguments)]
 fn clamp_into_at(
     list: &HostList,
@@ -819,6 +828,17 @@ fn clamp_into_at(
     spec: (u32, u32, u32),
     how: u32,
 ) -> bool {
+    if crate::barriers::legacy::on() {
+        const WRITTEN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        const FETCHED: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+        if list.clamped_into(dst) {
+            crate::barriers::legacy::buffer(list, dst, FETCHED, WRITTEN);
+        }
+        let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
+        // (With nothing recorded too: the state is the one `clamped_into` says.)
+        crate::barriers::legacy::buffer(list, dst, WRITTEN, FETCHED);
+        return recorded;
+    }
     let recorded = record_clamp_at(c, &list.list, (dst, at), budget, src, count, spec, how);
     if recorded {
         crate::barriers::wait(list, crate::barriers::Wait::ClampAfter);
@@ -902,7 +922,8 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
     // SAFETY: an open list; our root signature and pipeline; live source,
     // count, scratch destination, and budget buffers. `src` and `count` stay
     // in `COMMON` / `GENERIC_READ` via implicit buffer promotion, and the
-    // scratch destination stays `COMMON`, as the host copies do.
+    // scratch destination stays `COMMON`, as the host copies do, or is in
+    // the state of its write (`clamp_into_at`).
     unsafe {
         let mut bound = false;
         for &(src_gpu, count_gpu, dst_gpu, constants, records) in passes {
@@ -925,7 +946,7 @@ fn record_passes(c: &Clamp, l: &ID3D12GraphicsCommandList, budget: u64, passes: 
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::barriers::{Wait, wait};
     use crate::host::transition;
@@ -1104,6 +1125,128 @@ mod tests {
             }
             CloseHandle(event).expect("close event");
         }
+    }
+
+    /// The groups of the clamped dispatches [`clamps_in_a_row`] records, one behind another: in
+    /// parts and as one record in turns, whose record no device needs more than the baseline for.
+    const IN_A_ROW: [u32; 8] = [70_000, 9_000, 140_000, 65_535, 0, 300, 66_000, 1];
+    /// Where a bigger scratch buffer replaces the first, and where the submission's second list
+    /// begins.
+    const GROWN: usize = 3;
+    const SECOND: usize = 6;
+
+    /// Clamped dispatches one behind another in the lists of one submission, twice, for
+    /// `crate::barriers`' tests, with or without enhanced barriers: each adds its number's bit to
+    /// the words of the groups it ran. Says a name of the words, and gives the clamps, and those of
+    /// them that write a scratch buffer an earlier one of their recording wrote.
+    pub(crate) fn clamps_in_a_row() -> [u64; 2] {
+        const ROOM: u32 = 140_000 + 16;
+        const BYTES: u64 = ROOM as u64 * 4;
+        let host = host().expect("a D3D12 host");
+        let probe = make_from(
+            &host.device,
+            r#"
+            cbuffer Constants : register(b0) { uint limit; uint value; uint base; };
+            RWStructuredBuffer<uint> hits : register(u0);
+            [numthreads(1, 1, 1)]
+            void main(uint3 id : SV_GroupID) {
+                uint was;
+                if (base + id.x < limit) {
+                    InterlockedAdd(hits[base + id.x], value, was);
+                }
+            }
+        "#,
+        )
+        .expect("the probe's shader");
+        let parts = split_signature(&host.device, &probe.root, (0, 2)).expect("a signature of the parts");
+        let argument =
+            D3D12_INDIRECT_ARGUMENT_DESC { Type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH, ..Default::default() };
+        let desc = D3D12_COMMAND_SIGNATURE_DESC {
+            ByteStride: 12,
+            NumArgumentDescs: 1,
+            pArgumentDescs: &argument,
+            NodeMask: 0,
+        };
+        let mut whole = None::<ID3D12CommandSignature>;
+        // SAFETY: the description lives through the call.
+        unsafe { host.device.CreateCommandSignature(&desc, None::<&ID3D12RootSignature>, &mut whole) }
+            .expect("a dispatch's signature");
+        let whole = whole.expect("a dispatch's signature");
+        let hits = host.uav_buffer(Pool::Diagnostics, BYTES).expect("the probe's words");
+        let (records, mapped) = host.upload_buffer(Pool::Upload, IN_A_ROW.len() as u64 * 12).expect("the records");
+        for (i, &groups) in IN_A_ROW.iter().enumerate() {
+            // SAFETY: the mapped records, which nothing reads yet.
+            unsafe { mapped.cast::<[u32; 3]>().add(i).write_unaligned([groups, 1, 1]) };
+        }
+        let (zeros, mapped) = host.upload_buffer(Pool::Upload, BYTES).expect("zeros");
+        // SAFETY: as above.
+        unsafe { std::ptr::write_bytes(mapped, 0, BYTES as usize) };
+        let change = |list: &HostList, before, after| {
+            // SAFETY: an open list and a live buffer.
+            unsafe { list.list.ResourceBarrier(&[transition(&hits, before, after)]) };
+        };
+        let lists = [host.new_list().expect("a list"), host.new_list().expect("a list")];
+        let mut counted = [0; 2];
+        // (The second time with the lists and the scratch buffers of the first.)
+        for time in 0..2 {
+            let back = host.read_back_buffer(Pool::ReadBack, BYTES).expect("a buffer");
+            let mut words = vec![0u32; ROOM as usize];
+            // SAFETY: open lists; what they name outlives their submission, which is waited for.
+            unsafe {
+                change(&lists[0], D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST);
+                lists[0].list.CopyBufferRegion(&hits, 0, &zeros, 0, BYTES);
+                change(&lists[0], D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                let mut scratches = Vec::new();
+                for (i, &groups) in IN_A_ROW.iter().enumerate() {
+                    let list = &lists[usize::from(i >= SECOND)];
+                    if i == GROWN && time == 0 {
+                        // No room for one more in the buffer in use.
+                        list.indirect_slot(64 << 10).expect("a place");
+                    }
+                    let path = if i % 2 == 0 { SplitPath::Parts } else { SplitPath::Native };
+                    let (scratch, at) = bound_split(list, (&records, i as u64 * 12), path).expect("a clamp");
+                    let l = &list.list;
+                    l.SetComputeRootSignature(&probe.root);
+                    l.SetPipelineState(&probe.pso);
+                    l.SetComputeRoot32BitConstants(0, 3, [ROOM, 1 << i, 0].as_ptr().cast(), 0);
+                    l.SetComputeRootUnorderedAccessView(3, hits.GetGPUVirtualAddress());
+                    match path {
+                        // (Under Wine as where the counted signature cannot be had: vkd3d-proton makes
+                        // it and runs nothing where the driver has no generated commands.)
+                        SplitPath::Parts if crate::host::on_wine() => {
+                            for part in 0..SPLIT {
+                                l.SetComputeRoot32BitConstant(0, part * PART, 2);
+                                l.ExecuteIndirect(&whole, 1, &scratch, at + u64::from(part) * PART_BYTES + 4, None, 0);
+                            }
+                        }
+                        SplitPath::Parts => execute_split(l, &parts, (&scratch, at)),
+                        SplitPath::Native => l.ExecuteIndirect(&whole, 1, &scratch, at, None, 0),
+                    }
+                    let of = (i >= SECOND, scratch.as_raw() as usize);
+                    counted[0] += 1;
+                    counted[1] += u64::from(scratches.last() == Some(&of));
+                    scratches.push(of);
+                    assert!(groups <= PART || path == SplitPath::Parts);
+                }
+                scratches.dedup();
+                assert_eq!(scratches.len(), if time == 0 { 3 } else { 2 }, "scratch buffers");
+                change(&lists[1], D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
+                lists[1].list.CopyBufferRegion(&back, 0, &hits, 0, BYTES);
+            }
+            lists[1].defer_read_back(back, words.as_mut_ptr().cast(), [BYTES as usize, 1, BYTES as usize]);
+            lists.iter().for_each(HostList::close);
+            host.execute(&[&lists[0], &lists[1]]);
+            for (group, &word) in (0u32..).zip(&words) {
+                let ran = IN_A_ROW.iter().enumerate().filter(|&(_, &groups)| group < groups);
+                assert_eq!(word, ran.map(|(i, _)| 1 << i).sum::<u32>(), "group {group}, time {time}");
+            }
+            let mixed = |n: u64, &w: &u32| (n ^ u64::from(w)).wrapping_mul(0x100_0000_01b3);
+            let name = words.iter().fold(0xcbf2_9ce4_8422_2325, mixed);
+            eprintln!("picture of clamped dispatches, time {time}: {name:016x}");
+            lists.iter().for_each(HostList::reset);
+        }
+        lists.iter().for_each(HostList::close);
+        counted
     }
 
     #[test]

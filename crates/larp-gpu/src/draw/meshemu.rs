@@ -66,7 +66,7 @@
 //!   where it is ends its run. That is a wait less for a run of direct draws and one or two for
 //!   one with indirect ones; a run of one draw costs a host list more, of an indirect one two.
 //! - The arguments are in a buffer of the process's, not in the list's own
-//!   ([`HostList::indirect_slot`]), which the clamp of the title's other indirect draws writes
+//!   ([`HostList::indirect_slot`]), which the clamp of the title's indirect dispatches writes
 //!   and reads in its own time (`crate::indirect`).
 
 use std::sync::OnceLock;

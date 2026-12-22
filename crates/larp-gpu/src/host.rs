@@ -4437,8 +4437,8 @@ pub(crate) fn host() -> Option<&'static Host> {
     let host = HOST
         .get_or_init(|| match create() {
             Ok(host) => {
-                // Shader capabilities first: a card refused for them is not
-                // told that `LARP_ALLOW_NO_RT` bypasses the ray-tracing check.
+                // Shader capabilities first: a card refused for them is told of
+                // `LARP_ALLOW_NO_RT` only where that gets it past them too.
                 let verdict =
                     require_shader_caps(&host.device).and_then(|()| require_ray_queries(&host.device));
                 match verdict {
@@ -4455,7 +4455,10 @@ pub(crate) fn host() -> Option<&'static Host> {
             Err(e) => {
                 let text = match setup_failed() {
                     Some(step) => setup_refusal(step, &e.to_string(), e.code().0),
-                    None => no_device_refusal(&e.to_string(), on_wine()),
+                    None => {
+                        let startable = switch_would_start() == Some(Barriers::Legacy);
+                        no_device_refusal(&e.to_string(), on_wine(), startable)
+                    }
                 };
                 write_fatal(&text);
                 // Only larp-gpu's own test binary returns None so device-dependent
@@ -4475,15 +4478,73 @@ pub(crate) fn host() -> Option<&'static Host> {
     host
 }
 
+/// What a refusal ends with where `LARP_ALLOW_NO_RT` would start the title
+/// ([`switch_would_start`]). The launcher looks for `LARP_ALLOW_NO_RT=1 starts`
+/// in a refusal, and offers its option for old cards only then.
+const STARTS_ANYWAY: &str = " LARP_ALLOW_NO_RT=1 starts the title anyway, without what the card lacks: tested on no \
+                             such card, so expect a slow game, wrong pictures or a crash.";
+
+/// Whether a run that is about to stop would start with `LARP_ALLOW_NO_RT`:
+/// the barriers of the adapter it would then run on, `None` where that one
+/// does not pass [`require_shader_caps`] either, where there is none and with
+/// the switch on. Makes devices, so only a run that stops asks it.
+fn switch_would_start() -> Option<Barriers> {
+    if larp_core::switch::on("LARP_ALLOW_NO_RT") {
+        return None;
+    }
+    // (The log has what the adapters lack from the choice that refused them.)
+    let quiet = tracing::subscriber::NoSubscriber::default();
+    let (barriers, Found { device, .. }) = tracing::subscriber::with_default(quiet, || find_adapter(true)).ok()?;
+    shader_caps_pass_with_switch(
+        barycentrics_supported(&device),
+        barycentrics_switch(),
+        mesh_shaders_supported(&device),
+        shader_model_6_6(&device),
+    )
+    .then_some(barriers)
+}
+
+/// Whether [`require_shader_caps`] lets a device run with `LARP_ALLOW_NO_RT`
+/// on: its answers for barycentrics and mesh shaders (`None`: the query
+/// failed), `LARP_EMULATE_BARYCENTRICS`, and whether it runs shader model 6.6.
+fn shader_caps_pass_with_switch(
+    barycentrics: Option<bool>,
+    emulate_barycentrics: Option<bool>,
+    mesh_shaders: Option<bool>,
+    model: bool,
+) -> bool {
+    let barycentrics =
+        if barycentrics_emulation(barycentrics, emulate_barycentrics) { Some(true) } else { barycentrics };
+    let mesh_shaders = if mesh_emulation(mesh_shaders, model, true) { Some(true) } else { mesh_shaders };
+    !matches!(required_shader_caps(barycentrics, mesh_shaders), RequiredShaderCaps::Refused { .. })
+}
+
+#[cfg(test)]
+#[test]
+fn the_switch_is_offered_only_where_it_gets_past_the_shader_caps() {
+    let (yes, no) = (Some(true), Some(false));
+    // RX 580, RDNA 1: neither, at shader model 6.6.
+    assert!(shader_caps_pass_with_switch(no, None, no, true));
+    assert!(shader_caps_pass_with_switch(yes, None, no, true));
+    assert!(!shader_caps_pass_with_switch(no, None, no, false), "no translation runs below shader model 6.6");
+    assert!(!shader_caps_pass_with_switch(yes, None, no, false));
+    assert!(!shader_caps_pass_with_switch(no, no, no, true), "barycentrics are missing with the switch as without");
+    assert!(!shader_caps_pass_with_switch(no, no, yes, true));
+    // What could not be read stops no run.
+    assert!(shader_caps_pass_with_switch(None, None, None, true));
+}
+
 /// The text a run stopped for having no usable D3D12 device: `error` is the
-/// last adapter's refusal (`create`).
-fn no_device_refusal(error: &str, wine: bool) -> String {
+/// last adapter's refusal (`create`), `startable` whether `LARP_ALLOW_NO_RT`
+/// would start the title on one ([`switch_would_start`]).
+fn no_device_refusal(error: &str, wine: bool, startable: bool) -> String {
     format!(
         "host device: no usable D3D12 device ({error}), so larp stops here instead of starting the title with \
          nothing to draw with. larp needs a DirectX 12 GPU with enhanced barriers, mesh shaders and DXR: check \
          that the GPU driver is current, that a laptop runs larp on its discrete GPU, and that \
          Larp\\bin\\D3D12\\D3D12Core.dll is the one the package ships (enhanced barriers come from that runtime). \
-         Supported GPUs: {SUPPORTED_GPUS}.{}",
+         Supported GPUs: {SUPPORTED_GPUS}.{}{}",
+        if startable { STARTS_ANYWAY } else { "" },
         if wine {
             " Under Wine/Proton the device comes from vkd3d-proton: check that vkd3d-proton and the Vulkan driver \
              are current."
@@ -4533,13 +4594,18 @@ fn a_setup_failure_names_its_step_and_code_and_is_no_missing_feature() {
 #[cfg(test)]
 #[test]
 fn a_run_without_a_device_says_why_and_what_to_check() {
-    let text = no_device_refusal("the host device has no D3D12 enhanced barriers", false);
+    let text = no_device_refusal("the host device has no D3D12 enhanced barriers", false, false);
     assert!(text.starts_with("host device: no usable D3D12 device (the host device has no D3D12 enhanced barriers)"));
     for needle in ["driver", "discrete GPU", "D3D12Core.dll", SUPPORTED_GPUS] {
         assert!(text.contains(needle), "{needle:?} missing from {text:?}");
     }
     assert!(!text.contains("vkd3d"));
-    assert!(no_device_refusal("x", true).contains("vkd3d-proton"));
+    assert!(!text.contains("LARP_ALLOW_NO_RT"));
+    assert!(no_device_refusal("x", true, false).contains("vkd3d-proton"));
+    // A card refused for its barriers alone, which the switch takes.
+    let startable = no_device_refusal("the host device has no D3D12 enhanced barriers", false, true);
+    assert_eq!(startable, format!("{text}{STARTS_ANYWAY}"));
+    assert!(startable.contains("LARP_ALLOW_NO_RT=1 starts"), "{startable}");
 }
 
 /// Whether [`larp_shader::emit::ps_keep_waterfall_enabled`] defaults on:
@@ -4753,14 +4819,16 @@ const WINE_SHADER_CAPS: &str = " Under Wine/Proton these capabilities come from 
 /// The text a run refused for missing `SV_Barycentrics` and/or SM 6.6 mesh
 /// shaders stops with. Missing barycentrics are emulated unless
 /// `LARP_EMULATE_BARYCENTRICS` is off; missing mesh shaders are emulated with
-/// `LARP_ALLOW_NO_RT` alone ([`mesh_emulation`]), which the text does not offer.
-fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool) -> String {
+/// `LARP_ALLOW_NO_RT` alone ([`mesh_emulation`]), which the text offers where
+/// that starts the title (`startable`, [`switch_would_start`]).
+fn shader_caps_refusal(missing_barycentrics: bool, missing_mesh_shaders: bool, wine: bool, startable: bool) -> String {
     let missing = shader_cap_names(missing_barycentrics, missing_mesh_shaders);
     format!(
         "host device: unsupported GPU: it does not support {missing}, which translated pipelines require \
          (D3D12 would refuse them with E_INVALIDARG and the world would not draw). This is a missing GPU \
          capability, not a lost device. GPUs lacking required D3D12 shader capabilities (GTX 10-series, \
-         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}",
+         RX 5000 / RDNA 1, Vega, many integrated GPUs) are not supported: {SUPPORTED_GPUS}.{}{}",
+        if startable { STARTS_ANYWAY } else { "" },
         if wine { WINE_SHADER_CAPS } else { "" }
     )
 }
@@ -4794,9 +4862,9 @@ fn barycentrics_are_emulated_only_where_missing_or_asked() {
 
 /// Refuses a host device missing `SV_Barycentrics` or mesh shaders (SM 6.6):
 /// `Err` is the refusal's text, and `host()` stops the run
-/// ([`refuse_unsupported_gpu`]). Runs before `require_ray_queries`, so cards
-/// without these capabilities are not told `LARP_ALLOW_NO_RT=1` can bypass
-/// them.
+/// ([`refuse_unsupported_gpu`]). Runs before `require_ray_queries`, so a card
+/// without these capabilities is told of `LARP_ALLOW_NO_RT=1` only where that
+/// gets it past both checks.
 fn require_shader_caps(device: &ID3D12Device) -> Result<(), String> {
     // Barycentrics and mesh shaders the translator emulates are not missing.
     let barycentrics = if larp_shader::emit::barycentrics_emulated() {
@@ -4828,6 +4896,7 @@ fn require_shader_caps(device: &ID3D12Device) -> Result<(), String> {
             missing_barycentrics,
             missing_mesh_shaders,
             on_wine(),
+            switch_would_start().is_some(),
         )),
     }
 }
@@ -4972,15 +5041,15 @@ fn ps_keep_waterfall_default_is_windows_amd_without_barycentrics_only() {
 #[test]
 fn shader_caps_refusal_names_missing_caps_and_cards() {
     for wine in [false, true] {
-        let bary_only = shader_caps_refusal(true, false, wine);
+        let bary_only = shader_caps_refusal(true, false, wine, false);
         assert!(bary_only.contains("SV_Barycentrics"), "{bary_only}");
         assert!(!bary_only.contains("mesh shaders"), "{bary_only}");
 
-        let mesh_only = shader_caps_refusal(false, true, wine);
+        let mesh_only = shader_caps_refusal(false, true, wine, false);
         assert!(mesh_only.contains("mesh shaders (SM 6.6)"), "{mesh_only}");
         assert!(!mesh_only.contains("SV_Barycentrics"), "{mesh_only}");
 
-        let both = shader_caps_refusal(true, true, wine);
+        let both = shader_caps_refusal(true, true, wine, false);
         assert!(both.contains("SV_Barycentrics"), "{both}");
         assert!(both.contains("mesh shaders (SM 6.6)"), "{both}");
 
@@ -5008,6 +5077,11 @@ fn shader_caps_refusal_names_missing_caps_and_cards() {
                 assert!(!msg.contains("vkd3d"), "{msg}");
             }
         }
+
+        // Where the switch starts the title the text says so, and nothing else changes.
+        let startable = shader_caps_refusal(false, true, wine, true);
+        assert!(startable.contains("LARP_ALLOW_NO_RT=1 starts"), "{startable}");
+        assert_eq!(startable.replace(STARTS_ANYWAY, ""), mesh_only);
     }
 }
 
@@ -5865,34 +5939,38 @@ fn an_adapter_with_enhanced_barriers_wins_over_an_old_card() {
     assert_eq!(chosen(&[(Legacy, false, "old"), (Legacy, false, "older")]), (Some((Legacy, "old")), 2));
 }
 
-/// Selects the first high-performance hardware D3D12 adapter that supports
-/// enhanced barriers (`#852`), so hybrid-GPU laptops do not stall on an iGPU
-/// that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`. Falls back to the
-/// default adapter if `IDXGIFactory6` enumeration yields none. With
-/// `LARP_ALLOW_NO_RT` a card without them is taken where there is no better
-/// ([`choose_adapter`]), and the layer's barriers are legacy ones from here on.
-unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
-    /// An adapter's device, with what the system says of the adapter; the
-    /// default adapter's has nothing.
-    struct Found {
-        device: ID3D12Device,
-        picked: Option<Picked>,
-    }
-    struct Picked {
-        desc: Option<DXGI_ADAPTER_DESC1>,
-        name: String,
-        vendor: u32,
-        vram_mb: usize,
-    }
-    let allowed = larp_core::switch::on("LARP_ALLOW_NO_RT");
+/// An adapter's device, with what the system says of the adapter; the
+/// default adapter's has nothing.
+struct Found {
+    device: ID3D12Device,
+    picked: Option<Picked>,
+}
+
+struct Picked {
+    desc: Option<DXGI_ADAPTER_DESC1>,
+    name: String,
+    vendor: u32,
+    vram_mb: usize,
+}
+
+/// The adapter to run on: the first high-performance hardware D3D12 adapter
+/// that supports enhanced barriers (`#852`), so hybrid-GPU laptops do not
+/// stall on an iGPU that lacks `D3D12_OPTIONS12.EnhancedBarriersSupported`.
+/// Falls back to the default adapter if `IDXGIFactory6` enumeration yields
+/// none. Where such cards are let run (`allowed`), one without them is taken
+/// where there is no better ([`choose_adapter`]).
+fn find_adapter(allowed: bool) -> windows::core::Result<(Barriers, Found)> {
     let last_err: std::cell::RefCell<Option<windows::core::Error>> = std::cell::RefCell::new(None);
+    // SAFETY: a plain call; the interface it returns is owned.
     let factory = unsafe { CreateDXGIFactory2::<IDXGIFactory6>(DXGI_CREATE_FACTORY_FLAGS(0)) }.ok();
     let mut idx = 0u32;
     let by_preference = std::iter::from_fn(|| {
+        // SAFETY: a live factory; an index past the last adapter is an error.
         while let Ok(adapter) = unsafe {
             factory.as_ref()?.EnumAdapterByGpuPreference::<IDXGIAdapter1>(idx, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE)
         } {
             idx += 1;
+            // SAFETY: a live adapter.
             let desc = unsafe { adapter.GetDesc1() }.ok();
             if let Some(ref d) = desc
                 && (d.Flags & (DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32)) != 0
@@ -5909,6 +5987,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             let vendor = desc.as_ref().map_or(0, |d| d.VendorId);
             let vram_mb = desc.as_ref().map_or(0, |d| d.DedicatedVideoMemory >> 20);
             let mut candidate: Option<ID3D12Device> = None;
+            // SAFETY: a live adapter, and a place for the device.
             let created = unsafe { D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut candidate) }
                 .and_then(|()| candidate.ok_or_else(windows::core::Error::empty));
             match created {
@@ -5953,6 +6032,7 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
             last_err.borrow_mut().get_or_insert(e);
         };
         let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a place for the device; no adapter is the default one.
         if let Err(e) = unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) } {
             failed(e);
             return None;
@@ -5977,9 +6057,15 @@ unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
     let complete = |found: &Found| {
         mesh_shaders_supported(&found.device) == Some(true) && raytracing_tier(&found.device) >= Some(D3D12_RAYTRACING_TIER_1_1.0)
     };
-    let Some((barriers, Found { device, picked })) = choose_adapter(by_preference.chain(by_default), complete) else {
-        return Err(last_err.take().unwrap_or_else(windows::core::Error::empty));
-    };
+    choose_adapter(by_preference.chain(by_default), complete)
+        .ok_or_else(|| last_err.take().unwrap_or_else(windows::core::Error::empty))
+}
+
+/// The device of the adapter to run on ([`find_adapter`]), which is noted.
+/// With `LARP_ALLOW_NO_RT` it may be a card without enhanced barriers, and the
+/// layer's barriers are legacy ones from here on.
+unsafe fn create_host_device() -> windows::core::Result<ID3D12Device> {
+    let (barriers, Found { device, picked }) = find_adapter(larp_core::switch::on("LARP_ALLOW_NO_RT"))?;
     match picked {
         Some(Picked { desc, name, vendor, vram_mb }) => {
             record_host_vendor(vendor);
@@ -8103,6 +8189,9 @@ struct Deferred {
     /// The bytes of the indirect scratch buffer the clamps of this
     /// recording wrote, from its start ([`HostList::indirect_slot`]).
     indirect_used: u64,
+    /// The scratch buffer the last clamp of this recording wrote, where
+    /// barriers are legacy ones ([`HostList::clamped_into`]); 0 before one.
+    indirect_fetched: usize,
     /// Buffer objects (`crate::bufobj`) the list used while a write lock
     /// on them was open, each once: their bytes go up at its submission.
     open_uses: Vec<std::sync::Arc<crate::bufobj::Object>>,
@@ -8162,6 +8251,7 @@ impl Deferred {
             readback_backs,
             budget_zeroed,
             indirect_used,
+            indirect_fetched,
             open_uses,
             at_close,
             #[cfg(feature = "diagnostics")]
@@ -8192,6 +8282,7 @@ impl Deferred {
         readback_backs.reuse();
         *budget_zeroed = false;
         *indirect_used = 0;
+        *indirect_fetched = 0;
         open_uses.reuse();
         at_close.reuse();
         #[cfg(feature = "diagnostics")]
@@ -17385,6 +17476,15 @@ impl HostList {
         let buffer = self.indirect_scratch(at.checked_add(size)?)?;
         self.deferred().indirect_used = at + size;
         Some((buffer, at))
+    }
+
+    /// Whether an earlier clamp of this recording wrote the scratch buffer
+    /// `scratch`, which is left to be fetched as indirect arguments then
+    /// (`crate::indirect`); one has from now on. (A buffer a bigger one
+    /// replaced lives until the reset: no other has its address before.)
+    pub(crate) fn clamped_into(&self, scratch: &ID3D12Resource) -> bool {
+        let scratch = scratch.as_raw() as usize;
+        std::mem::replace(&mut self.deferred().indirect_fetched, scratch) == scratch
     }
 
     /// The list uses the buffer object `object` (`crate::bufobj`) while a

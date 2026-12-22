@@ -1150,6 +1150,17 @@ fn draw_meshes_in_place() {
     said_counts("mesh draws in their place");
 }
 
+/// Indirect dispatches whose arguments are clamped (`crate::indirect`), one behind another. (The
+/// layer clamps no draw's.)
+fn clamp_dispatches() {
+    let [clamps, again] = crate::indirect::tests::clamps_in_a_row();
+    let counts = said_counts("clamped dispatches");
+    if legacy::on() {
+        // The scratch to each fetch, and back to each write behind one.
+        assert_eq!((counts.stalls, counts.transitions), (0, clamps + again), "{counts:?}");
+    }
+}
+
 /// Members of a pool that shares memory, one taken into use behind another.
 fn draw_in_a_pool() {
     super::scope_hardware_test::pooled_textures();
@@ -1259,6 +1270,20 @@ fn meshes_in_place_with_legacy_barriers() {
     listened_to(true, draw_meshes_in_place);
 }
 
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn clamps_with_the_devices_barriers() {
+    named();
+    listened_to(false, clamp_dispatches);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn clamps_with_legacy_barriers() {
+    named();
+    listened_to(true, clamp_dispatches);
+}
+
 /// A message without what differs between two runs of the same calls: the
 /// addresses in it.
 fn without_addresses(line: &str) -> String {
@@ -1302,6 +1327,7 @@ fn legacy_barriers_draw_the_same_picture_and_no_message() {
         ("depth_twin", 0),
         ("mesh_runs", 20),
         ("meshes_in_place", 10),
+        ("clamps", 2),
     ] {
         let [own, old] = ["the_devices", "legacy"].map(|barriers| {
             let name = format!("barriers::frame_hardware_test::{work}_with_{barriers}_barriers");
