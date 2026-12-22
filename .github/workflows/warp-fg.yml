@@ -1,0 +1,48 @@
+# The picture table of MVFG on Windows' software card. Not for the main branch.
+name: WARP frame generation
+on:
+  push:
+    branches: [fg-dec22]
+permissions:
+  contents: read
+jobs:
+  pictures:
+    runs-on: windows-latest
+    timeout-minutes: 75
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { what: before, ref: cc514456ed8059ec59402a1897b6c3617981a4c3, shaders: "" }
+          - { what: nomove, ref: 0b9c594e91e91ece3d70eef9b8cba8f8c4696223, shaders: "" }
+          - { what: now, ref: f25b3191806d8d901ed585acedab89626893579a, shaders: "src/mvfg.hlsl;src/shifted.hlsl" }
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.ref }}
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: warp-fg
+          cache-on-failure: true
+      - name: Build
+        run: cargo test --locked -p larp-gpu --lib --no-run --config "profile.dev.package.larp-gpu.opt-level=1"
+      - name: The tests that run in every build
+        if: matrix.what != 'before'
+        continue-on-error: ${{ matrix.what == 'nomove' }}
+        run: cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg:: dlssfg:: fgpace:: overlay::
+      - name: The table
+        shell: bash
+        env:
+          MVFG_SHADER: ${{ matrix.shaders }}
+          MVFG_ROWS: "720"
+        run: |
+          mkdir -p out
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --ignored --nocapture the_table_of_generated_pictures | tee out/table.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: table-${{ matrix.what }}
+          path: out/table.txt
