@@ -31,7 +31,8 @@ jobs:
       - name: The tests that run in every build
         if: matrix.what != 'before'
         continue-on-error: ${{ matrix.what == 'nomove' }}
-        run: cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg:: dlssfg:: fgpace:: overlay::
+        run: |
+          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg:: dlssfg:: fgpace:: overlay::
       - name: The table
         shell: bash
         env:
