@@ -27,6 +27,13 @@ jobs:
           c $D/trace.hlsl -Fo warp-dxil/trace-plain.dxil
           c $D/trace.hlsl -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-guard.dxil
           c $D/trace.hlsl -DONLY_STATUS -Fo warp-dxil/trace-hits.dxil
+          i=0
+          for d in "-DNO_SKIP" "-DNO_CULL" "-DNO_NAN" "-DNO_ABORT" "-DNO_CANDIDATE" "-DALWAYS" "-DALWAYS -DNO_SKIP" "-DALWAYS -DNO_CULL" "-DALWAYS -DNO_SKIP -DNO_CULL" "-DALWAYS -DNO_CANDIDATE" "-DALWAYS -DNO_ABORT" "-DALWAYS -DNO_SKIP -DNO_CULL -DNO_ABORT -DNO_CANDIDATE -DNO_NAN"; do
+            c $D/trace.hlsl $d -Fo warp-dxil/trace-p$i.dxil
+            c $D/trace.hlsl $d -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-g$i.dxil
+            c $D/trace.hlsl $d -DONLY_STATUS -Fo warp-dxil/trace-s$i.dxil
+            echo "SHADER $i: $d"; i=$((i+1))
+          done
           c $D/least.hlsl -Fo warp-dxil/trace-least.dxil
           c $D/least.hlsl -DOPAQUE -Fo warp-dxil/trace-leastopaque.dxil
           "$DXC" -nologo -T cs_6_5 -E main -DOPAQUE $D/least.hlsl -Fo warp-dxil/trace-least65.dxil
@@ -45,8 +52,8 @@ jobs:
         run: |
           export WARP_DXIL="$(cygpath -w "$PWD/warp-dxil")" SHADER_REPLACE="$(cygpath -w "$PWD/warp-dxil/replace")"
           cargo test --locked -p larp-gpu --test warp_rt --no-run
-          for c in leastopaque,opaque,cpu,one,split,plainas least65,opaque,cpu,one,split,plainas least1,opaque,cpu,one,split,plainas leastopaque,split leastopaque,cpu least,cpu least,opaque,split hits,split hits,cpu,split hits,cpu,split,plainas guard,cpu,split plain,cpu,split plain+guard,cpu,split plain+guard,split plain+guard; do
+          for c in $(for i in 0 1 2 3 4 5 6 7 8 9 10 11; do echo "s$i,split g$i,split p$i,split p$i+g$i"; done); do
             CASE=$c cargo test --locked -q -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 one_case > case.txt 2>&1 && echo "RESULT $c passed" || echo "RESULT $c failed"
-            grep -E "CASE|built|traced|compacted|panicked|exit code|HRESULT|left|right" case.txt | cut -c1-300 || true
+            grep -E "CASE|compacted|panicked|exit code|HRESULT|left|right" case.txt | cut -c1-300 || true
           done
           cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 both_builds
