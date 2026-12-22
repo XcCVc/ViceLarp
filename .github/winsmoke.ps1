@@ -1,6 +1,6 @@
 $ErrorActionPreference = 'Continue'
 $out = 'C:\out'; New-Item -ItemType Directory -Force $out | Out-Null
-$env:PATH = "C:\msys64\mingw64\bin;$env:PATH"; $env:GALLIUM_DRIVER = 'llvmpipe'
+$env:PATH = "$env:MESA_BIN;$env:PATH"; $env:GALLIUM_DRIVER = 'llvmpipe'
 try { Set-DisplayResolution -Width 1920 -Height 1080 -Force } catch { "resolution: $_" }
 Add-Type -AssemblyName System.Windows.Forms, System.Drawing
 $ws = New-Object -ComObject WScript.Shell
