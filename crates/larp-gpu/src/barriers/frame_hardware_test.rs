@@ -2,7 +2,7 @@
 //! the picture, with enhanced barriers and with legacy ones
 //! ([`super::legacy`]), and no word of the debug layer's on the latter.
 
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
 use windows::Win32::Graphics::Direct3D::{D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST, ID3DBlob};
 use windows::Win32::Graphics::Direct3D12::*;
@@ -146,8 +146,21 @@ struct Scene {
 }
 
 /// The name of [`Scene::data`], for what the debug layer says of it
-/// ([`said`]).
+/// ([`KNOWN`]).
 const DATA: &str = "stands for title memory";
+
+/// `size` bytes made as the title's own memory is on the card
+/// (`crate::shadow`), placed in a heap: said to be that ([`DATA`]).
+fn title_memory(host: &Host, size: u64) -> ID3D12Resource {
+    let heap = host.buffer_heap(crate::hostmem::Pool::Copies, size.next_multiple_of(1 << 16)).expect("a heap");
+    let data = host.owned_title_buffer(size, Some((&heap, 0))).expect("a buffer");
+    // One with memory of its own as well, the other way they are made.
+    assert!(host.owned_title_buffer(size, None).is_some());
+    // (`crate::host::name` names nothing unless asked for by a switch.)
+    // SAFETY: a live buffer and a string that ends in a zero.
+    unsafe { data.SetName(&windows::core::HSTRING::from(DATA)) }.unwrap();
+    data
+}
 
 fn bytecode(code: &[u8]) -> D3D12_SHADER_BYTECODE {
     D3D12_SHADER_BYTECODE { pShaderBytecode: code.as_ptr().cast(), BytecodeLength: code.len() }
@@ -186,8 +199,7 @@ impl Scene {
         );
         let picture = texture(DXGI_FORMAT_R8G8B8A8_UNORM, target, [SIDE, 1, 1], D3D12_RESOURCE_STATE_RENDER_TARGET);
         let device = &host.device;
-        let data = host.uav_buffer(crate::hostmem::Pool::Copies, 4096).expect("a buffer");
-        crate::host::name(&data, || DATA.to_owned());
+        let data = title_memory(host, 4096);
 
         let range = |kind, count| D3D12_DESCRIPTOR_RANGE {
             RangeType: kind,
@@ -502,6 +514,32 @@ impl Scene {
         list
     }
 
+    /// The first level read by a shader while the title has it to copy from:
+    /// a mistake made on purpose, that no card minds, to hear whether the
+    /// debug layer judges states on the card ([`ASKED_OF_THE_CARD`]).
+    fn read_in_a_wrong_state(&self, host: &Host) {
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        self.bind(&list, 0);
+        title_call(&list, &[], &[self.scene.entry(READ, COPY_FROM, 0), self.layers.entry(READ, UNORDERED, 0)]);
+        // SAFETY: an open list and objects that outlive the submission.
+        unsafe {
+            list.list.SetPipelineState(&self.gather);
+            list.list.Dispatch(1, 1, 1);
+        }
+        list.close();
+        ON_PURPOSE.store(true, Relaxed);
+        host.execute(&[&list]);
+        // (It reads what the card found once the lists have run.)
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        ON_PURPOSE.store(false, Relaxed);
+        let found = FOUND_BY_THE_CARD.load(Relaxed);
+        eprintln!(
+            "GPU-based validation of states: {}",
+            if found { "on (it found the mistake made on purpose)" } else { "NOT ON (a mistake made on purpose went unsaid)" }
+        );
+    }
+
     fn frame(&self, host: &Host, frame: u32) -> Picture {
         let mut texels = vec![0xAAu8; (SIDE * SIDE * 4) as usize];
         // The lists run in one order and are recorded in either.
@@ -554,7 +592,8 @@ fn check(picture: &Picture, frame: u32) {
     }
 }
 
-/// FNV-1a: a name for a picture.
+/// FNV-1a: a name for a picture. (Two devices may round an average that lies
+/// between two values each its own way: for comparisons on one device.)
 fn hash(picture: &Picture) -> u64 {
     picture.as_flattened().iter().fold(0xcbf2_9ce4_8422_2325, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x100_0000_01b3))
 }
@@ -578,12 +617,191 @@ fn draw_frames() {
         check(&picture, frame);
         assert_eq!(legacy::on(), counts.calls != 0, "the calls translated: {counts:?}");
     }
+    read_in_the_common_layout(host);
+    said_counts("a texture kept in the common layout");
+    read_behind_shader_writes(host);
+    let counts = said_counts("shaders' reads behind shaders' writes");
+    assert!(!legacy::on() || counts.stalls_for_shader_reads == PARTS - 1, "{counts:?}");
+    if ASKED_OF_THE_CARD.load(Relaxed) {
+        scene.read_in_a_wrong_state(host);
+    }
     // SAFETY: a live device.
     unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
 }
 
-/// What the debug layer said since [`listen`], but of [`Scene::data`].
-static SAID: Mutex<Vec<String>> = Mutex::new(Vec::new());
+/// Says and returns the legacy barriers counted since the last time.
+fn said_counts(what: &str) -> legacy::Counts {
+    let counts = legacy::take_counts();
+    let mode = if legacy::on() { "legacy" } else { "enhanced" };
+    eprintln!("barriers {mode}, {what}: {counts:?}");
+    counts
+}
+
+/// Parts of the title's memory [`read_behind_shader_writes`] fills one from
+/// the other.
+const PARTS: u64 = 6;
+
+/// Shaders read what shaders wrote just before, in one buffer of the layer's
+/// as the title's memory is: each part is made of the one before it, with
+/// nothing but the title's wait of an unordered access for a shader resource
+/// read in between.
+fn read_behind_shader_writes(host: &Host) {
+    const NUMBERS: u32 = 4096;
+    const BYTES: u64 = NUMBERS as u64 * 4;
+    const STEP: &str = r"
+cbuffer Of : register(b0) { uint first; };
+ByteAddressBuffer from : register(t0);
+RWByteAddressBuffer to : register(u0);
+[numthreads(64, 1, 1)]
+void step(uint i : SV_DispatchThreadID) {
+    to.Store(i * 4, first != 0 ? first + i : from.Load(i * 4) * 3 + i);
+}
+";
+    let view = D3D12_ROOT_PARAMETER_0 { Descriptor: D3D12_ROOT_DESCRIPTOR { ShaderRegister: 0, RegisterSpace: 0 } };
+    let number = D3D12_ROOT_PARAMETER_0 {
+        Constants: D3D12_ROOT_CONSTANTS { ShaderRegister: 0, RegisterSpace: 0, Num32BitValues: 1 },
+    };
+    let parameters = [
+        (D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, number),
+        (D3D12_ROOT_PARAMETER_TYPE_SRV, view),
+        (D3D12_ROOT_PARAMETER_TYPE_UAV, view),
+    ]
+    .map(|(kind, of)| D3D12_ROOT_PARAMETER {
+        ParameterType: kind,
+        Anonymous: of,
+        ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+    });
+    let desc = D3D12_ROOT_SIGNATURE_DESC {
+        NumParameters: parameters.len() as u32,
+        pParameters: parameters.as_ptr(),
+        ..Default::default()
+    };
+    let code = crate::host::compile(STEP, s!("step"), s!("cs_5_0")).expect("a compute shader");
+    let data = title_memory(host, PARTS * BYTES);
+    let back = host.read_back_buffer(crate::hostmem::Pool::ReadBack, BYTES).expect("a buffer");
+    let mut list = host.new_list().unwrap();
+    list.mark_title();
+    let mut numbers = vec![0u32; NUMBERS as usize];
+    // SAFETY: descriptions and code that live through the calls; an open
+    // list, and what it names outlives its submission.
+    let (_root, _pipeline) = unsafe {
+        let mut blob: Option<ID3DBlob> = None;
+        D3D12SerializeRootSignature(&desc, D3D_ROOT_SIGNATURE_VERSION_1, &mut blob, None).unwrap();
+        let blob = blob.unwrap();
+        let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
+        let root: ID3D12RootSignature = host.device.CreateRootSignature(0, bytes).unwrap();
+        let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(&root),
+            CS: bytecode(&code),
+            ..Default::default()
+        };
+        let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&desc).unwrap();
+        let l = &list.list;
+        l.SetComputeRootSignature(&root);
+        l.SetPipelineState(&pipeline);
+        let at = |part: u64| data.GetGPUVirtualAddress() + part * BYTES;
+        for part in 0..PARTS {
+            // The first is made of nothing: its numbers from 7 on.
+            l.SetComputeRoot32BitConstant(0, if part == 0 { 7 } else { 0 }, 0);
+            l.SetComputeRootShaderResourceView(1, at(part.saturating_sub(1)));
+            l.SetComputeRootUnorderedAccessView(2, at(part));
+            if part != 0 {
+                let wait = ([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
+                title_call(&list, &[wait], &[]);
+            }
+            l.Dispatch(NUMBERS / 64, 1, 1);
+        }
+        title_call(
+            &list,
+            &[([SYNC_COMPUTE_SHADING, SYNC_COPY], [ACCESS_UNORDERED_ACCESS, ACCESS_COPY_SOURCE])],
+            &[],
+        );
+        l.CopyBufferRegion(&back, 0, &data, (PARTS - 1) * BYTES, BYTES);
+        (root, pipeline)
+    };
+    list.defer_read_back(back, numbers.as_mut_ptr().cast(), [BYTES as usize, 1, BYTES as usize]);
+    list.close();
+    host.execute(&[&list]);
+    for (i, &number) in (0u32..).zip(&numbers) {
+        let expected = (1..PARTS).fold(7 + i, |n, _| n.wrapping_mul(3).wrapping_add(i));
+        assert_eq!(number, expected, "number {i} of the last part");
+    }
+}
+
+/// A texture kept in the common layout, as one the title streams is: read
+/// there, then written again in the same submission, with each read's bytes
+/// checked. (Legacy barriers have it promoted by the read.)
+fn read_in_the_common_layout(host: &Host) {
+    const LEFT: u32 = 64;
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: u64::from(LEFT),
+        Height: LEFT,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    const WRITE: Side = (SYNC_COPY, ACCESS_COPY_DEST, LAYOUT_COPY_DEST);
+    const KEPT: Side = (SYNC_COPY, ACCESS_COPY_SOURCE, LAYOUT_COMMON);
+    const UNUSED: Side = (SYNC_NONE, ACCESS_NO_ACCESS, LAYOUT_COMMON);
+    let kept = TitleTexture::of(&desc, D3D12_RESOURCE_STATE_COMMON);
+    let mut list = host.new_list().unwrap();
+    list.mark_title();
+    let row = LEFT as usize * 4;
+    let mut read = [0u8, 0].map(|byte| vec![byte; row * LEFT as usize]);
+    let mut from = UNUSED;
+    for (value, texels) in [0x3Cu8, 0xA5].into_iter().zip(&mut read) {
+        title_call(&list, &[], &[kept.entry(from, WRITE, 0)]);
+        let (source, bytes) = list.upload(host, row as u64 * u64::from(LEFT)).unwrap();
+        let mut placed = D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default();
+        // SAFETY: mapped bytes of that size; an open list, and both ends
+        // outlive its submission.
+        unsafe {
+            std::ptr::write_bytes(bytes, value, row * LEFT as usize);
+            host.device.GetCopyableFootprints(&desc, 0, 1, 0, Some(&mut placed), None, None, None);
+            assert_eq!(placed.Footprint.RowPitch as usize, row);
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&kept.1.texture),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: 0 },
+            };
+            let of = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::transmute_copy(&source),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
+            };
+            list.list.CopyTextureRegion(&to, 0, 0, 0, &of, None);
+        }
+        title_call(&list, &[], &[kept.entry(WRITE, KEPT, 0)]);
+        let (buffer, placed) = crate::capture::read_back(&host.device, &list.list, &kept.1.texture).unwrap();
+        list.defer_read_back(buffer, texels.as_mut_ptr(), [row, LEFT as usize, placed.Footprint.RowPitch as usize]);
+        from = KEPT;
+    }
+    list.close();
+    host.execute(&[&list]);
+    for (value, texels) in [0x3Cu8, 0xA5].iter().zip(&read) {
+        assert!(texels.iter().all(|byte| byte == value), "a texture kept in the common layout: not {value:#x}");
+    }
+}
+
+/// How a line of a message about [`Scene::data`] begins, and one of any other
+/// ([`said`]).
+///
+/// The title's memory is written and read under one buffer of the layer's with
+/// waits that name no resource, so in the debug layer's books that buffer
+/// keeps the state of its first use in a call, with either kind of barrier
+/// (`legacy`'s notes, "Buffers"). Cards keep no such books.
+const KNOWN: &str = "debug layer (known), ";
+const NEW: &str = "debug layer, ";
+
+/// Whether the debug layer is to judge the states a shader finds as well,
+/// on the card (`LARP_D3D12_GBV`; the layer itself has it leave them out).
+static ASKED_OF_THE_CARD: AtomicBool = AtomicBool::new(false);
+/// [`Scene::read_in_a_wrong_state`] is under way; what was said of it.
+static ON_PURPOSE: AtomicBool = AtomicBool::new(false);
+static FOUND_BY_THE_CARD: AtomicBool = AtomicBool::new(false);
 
 unsafe extern "system" fn said(
     _: D3D12_MESSAGE_CATEGORY,
@@ -597,35 +815,76 @@ unsafe extern "system" fn said(
     }
     // SAFETY: the info queue's string, ended by a zero.
     let text = unsafe { std::ffi::CStr::from_ptr(description.as_ptr().cast()) }.to_string_lossy();
-    let lower = text.to_lowercase();
-    let barrier = lower.contains("barrier") || lower.contains("state") || lower.contains("layout");
-    // The title's memory is written and read under one buffer of the layer's
-    // with waits that name no resource, so in the debug layer's books that
-    // buffer keeps the state of its first use in a call (`legacy`'s notes,
-    // "Buffers"). Cards keep no such books.
-    let known = legacy::on() && text.contains(DATA);
-    eprintln!("debug layer, ID {}{}: {text}", id.0, if known { " (known)" } else { "" });
-    if !known && (barrier || severity.0 <= D3D12_MESSAGE_SEVERITY_ERROR.0) {
-        SAID.lock().unwrap_or_else(|e| e.into_inner()).push(format!("ID {}: {text}", id.0));
-    }
+    let known = if ON_PURPOSE.load(Relaxed) {
+        FOUND_BY_THE_CARD.fetch_or(text.contains("GPU-BASED VALIDATION"), Relaxed);
+        "debug layer (made on purpose), "
+    } else if text.contains(DATA) {
+        KNOWN
+    } else {
+        NEW
+    };
+    // One line a message, for the process that started this one.
+    eprintln!("{known}ID {}, severity {}: {}", id.0, severity.0, text.replace(['\r', '\n'], " "));
 }
 
-/// [`draw_frames`] with the debug layer, where there is one.
-fn draw_frames_listened_to() {
-    // SAFETY: this process runs this test alone, and nothing has read it.
-    unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
+/// `drawn` with the debug layer, where there is one: what it says is printed,
+/// and judged by the process that started this one.
+fn listened_to(barriers_are_legacy: bool, drawn: impl FnOnce()) {
+    if barriers_are_legacy {
+        legacy::turn_on();
+    }
+    let on_the_card = larp_core::switch::on("LARP_D3D12_GBV");
+    // SAFETY: this process runs this test alone, and nothing has read them.
+    unsafe {
+        std::env::set_var("LARP_D3D12_DEBUG", "1");
+        std::env::remove_var("LARP_D3D12_GBV");
+    }
+    if on_the_card {
+        let mut layer: Option<ID3D12Debug1> = None;
+        // SAFETY: before the process's device is made.
+        if unsafe { D3D12GetDebugInterface(&mut layer) }.is_ok()
+            && let Some(layer) = layer
+        {
+            // SAFETY: as above.
+            unsafe { layer.SetEnableGPUBasedValidation(true) };
+            ASKED_OF_THE_CARD.store(true, Relaxed);
+        }
+    }
     let host = host().expect("a D3D12 host");
     let queue = host.device.cast::<ID3D12InfoQueue1>().ok();
-    eprintln!("debug layer: {}", if queue.is_some() { "on" } else { "none on this host" });
+    eprintln!("listening: {}", if queue.is_some() { "yes" } else { "no debug layer on this host" });
     if let Some(queue) = &queue {
         let mut cookie = 0;
         // SAFETY: a callback that lives as long as the process.
-        unsafe { queue.RegisterMessageCallback(Some(said), D3D12_MESSAGE_CALLBACK_IGNORE_FILTERS, std::ptr::null_mut(), &mut cookie) }
-            .unwrap();
+        unsafe {
+            queue.RegisterMessageCallback(
+                Some(said),
+                D3D12_MESSAGE_CALLBACK_IGNORE_FILTERS,
+                std::ptr::null_mut(),
+                &mut cookie,
+            )
+        }
+        .unwrap();
+    } else {
+        // The tests' own listeners insist on one that is asked for.
+        // SAFETY: as above; the host is made, and no other thread reads it.
+        unsafe { std::env::remove_var("LARP_D3D12_DEBUG") };
     }
-    draw_frames();
-    let said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-    assert!(said.is_empty(), "the debug layer: {said:#?}");
+    legacy::take_counts();
+    drawn();
+}
+
+/// Members of a pool that shares memory, one taken into use behind another.
+fn draw_in_a_pool() {
+    super::scope_hardware_test::pooled_textures();
+    let counts = said_counts("textures that share memory");
+    assert!(!legacy::on() || counts.aliases != 0, "{counts:?}");
+}
+
+/// A depth texture and its colour twin.
+fn draw_a_depth_twin() {
+    super::scope_hardware_test::depth_twin();
+    said_counts("a depth texture with a colour twin");
 }
 
 /// The frames on this device's own barriers: enhanced ones, or legacy ones
@@ -638,38 +897,102 @@ fn frames_with_title_barriers_draw_their_pictures() {
 
 #[test]
 #[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
-fn frames_listened_to_with_the_devices_barriers() {
-    draw_frames_listened_to();
+fn frames_with_the_devices_barriers() {
+    listened_to(false, draw_frames);
 }
 
 #[test]
 #[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
-fn frames_listened_to_with_legacy_barriers() {
-    // Before the host, so before the first list and texture.
-    legacy::turn_on();
-    draw_frames_listened_to();
+fn frames_with_legacy_barriers() {
+    listened_to(true, draw_frames);
 }
 
-/// The same frames with the device's barriers and with legacy ones made of
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn pool_with_the_devices_barriers() {
+    listened_to(false, draw_in_a_pool);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn pool_with_legacy_barriers() {
+    listened_to(true, draw_in_a_pool);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn depth_twin_with_the_devices_barriers() {
+    listened_to(false, draw_a_depth_twin);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn depth_twin_with_legacy_barriers() {
+    listened_to(true, draw_a_depth_twin);
+}
+
+/// A message without what differs between two runs of the same calls: the
+/// addresses in it.
+fn without_addresses(line: &str) -> String {
+    let mut out = String::new();
+    let mut rest = line;
+    while let Some(at) = rest.find("0x") {
+        let digits = rest[at + 2..].bytes().take_while(u8::is_ascii_hexdigit).count();
+        // (A state or a flag is short, and tells messages apart.)
+        out.push_str(&rest[..at]);
+        out.push_str(if digits >= 8 { "0x.." } else { &rest[at..at + 2 + digits] });
+        rest = &rest[at + 2 + digits..];
+    }
+    out + rest
+}
+
+#[test]
+fn messages_are_compared_without_their_addresses() {
+    assert_eq!(
+        without_addresses("ID 527: state (0x200) of 0x000001D2A4B0C8E0:'x' is not 0x4."),
+        "ID 527: state (0x200) of 0x..:'x' is not 0x4."
+    );
+    assert_eq!(without_addresses("nothing"), "nothing");
+}
+
+/// The same work with the device's barriers and with legacy ones made of
 /// them, each in a process of its own with the debug layer where there is
-/// one: the pictures are the same, and it has nothing to say of the barriers.
-/// For a card with enhanced barriers, whose runtime takes legacy ones as well.
+/// one: the pictures are the same, and it says nothing of the legacy ones that
+/// it does not say of the device's own ([`KNOWN`] aside). Everything is run
+/// and printed whatever comes of any of it. For a card with enhanced
+/// barriers, whose runtime takes legacy ones as well. `LARP_D3D12_GBV=1` has
+/// the states judged on the card too, and says whether they were.
 #[test]
 #[ignore = "requires a D3D12 device; the debug layer (Graphics Tools) makes it judge the states"]
 fn legacy_barriers_draw_the_same_picture_and_no_message() {
-    let run = |name: &str| {
-        let name = format!("barriers::frame_hardware_test::{name}");
-        let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
-            .args(["--exact", &name, "--ignored", "--test-threads=1", "--nocapture"])
-            .output()
-            .expect("the test binary started again");
-        let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
-        eprintln!("{said}");
-        assert!(out.status.success() && said.contains("1 passed;"), "{name} failed");
-        said.lines().filter(|line| line.contains("picture ")).map(str::to_owned).collect::<Vec<_>>()
-    };
-    let own = run("frames_listened_to_with_the_devices_barriers");
-    let legacy = run("frames_listened_to_with_legacy_barriers");
-    assert_eq!(own.len(), 3);
-    assert_eq!(own, legacy, "the pictures with the device's barriers and with legacy ones");
+    let mut wrong = Vec::new();
+    for (work, pictures) in [("frames", 3), ("pool", 0), ("depth_twin", 0)] {
+        let [own, old] = ["the_devices", "legacy"].map(|barriers| {
+            let name = format!("barriers::frame_hardware_test::{work}_with_{barriers}_barriers");
+            let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))
+                .args(["--exact", &name, "--ignored", "--test-threads=1", "--nocapture"])
+                .output()
+                .expect("the test binary started again");
+            let said = format!("{}{}", String::from_utf8_lossy(&out.stdout), String::from_utf8_lossy(&out.stderr));
+            eprintln!("==== {name}\n{said}");
+            // (The first line of a run follows the test's name.)
+            let lines = |of: &str| -> Vec<String> {
+                said.lines().filter_map(|l| l.find(of).map(|at| without_addresses(l[at..].trim_end()))).collect()
+            };
+            (out.status.success() && said.contains("1 passed;"), lines("picture "), lines(NEW))
+        });
+        let added: std::collections::BTreeSet<&String> = old.2.iter().filter(|line| !own.2.contains(line)).collect();
+        eprintln!("==== {work}: with legacy barriers alone the debug layer says {added:#?}");
+        for (bad, what) in [
+            (!own.0, "failed with the device's barriers"),
+            (!old.0, "failed with legacy barriers"),
+            (own.1.len() != pictures || own.1 != old.1, "drew other pictures with legacy barriers"),
+            (!added.is_empty(), "the debug layer has more to say of the legacy barriers"),
+        ] {
+            if bad {
+                wrong.push(format!("{work}: {what}"));
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{wrong:#?}");
 }

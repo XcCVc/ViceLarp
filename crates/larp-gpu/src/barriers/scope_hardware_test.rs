@@ -320,6 +320,12 @@ fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
 #[test]
 #[ignore = "requires a D3D12 device; LARP_D3D12_DEBUG=1 has the debug layer judge it too; run in isolation"]
 fn terminal_depth_uav_twin_copy_on_hardware() {
+    depth_twin();
+}
+
+/// A depth texture's colour twin takes the depths at the title's last barrier
+/// of a list, and only where shaders are to write it.
+pub(super) fn depth_twin() {
     const CLEAR: f32 = 0.25;
     let host = host().expect("D3D12 host with enhanced barriers");
     eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
@@ -605,6 +611,10 @@ fn a_placement_of_the_pool_shares_on_a_full_card_on_hardware() {
 #[test]
 #[ignore = "requires a D3D12 device; LARP_D3D12_DEBUG=1 has the debug layer judge it too; run in isolation"]
 fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
+    pooled_textures();
+}
+
+pub(super) fn pooled_textures() {
     // Read once, at the first host copy in a pool. (Run in isolation.)
     unsafe { std::env::set_var("LARP_ALIAS_SHARE", "1") };
     let host = host().expect("D3D12 host with enhanced barriers");

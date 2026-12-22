@@ -60,22 +60,23 @@
 //!   writes for shader writes becomes.
 //! - The aliasing barrier between no resource and none ([`Op::Stall`]) is what
 //!   every other wait with a write becomes, a shader's resource read behind a
-//!   shader's write as well. The same document guarantees "a full GPU
-//!   execution stall" for it and says that an aliasing barrier "typically"
-//!   waits until "writes are flushed".
+//!   shader's write as well. `CreatePlacedResource`'s documentation ("Notes on
+//!   the aliasing barrier") allows it and gives it the memory coherence and
+//!   the synchronization of an `ExecuteCommandLists` call's end, which is a
+//!   full finish and flush of the card's work: whatever read comes after sees
+//!   what was written.
 //!
-//! **Neither says that the caches a later read goes through are emptied**, and
-//! constants, indices, indirect arguments and resource reads have caches of
-//! their own. So around the stall small buffers of the layer's ([`Flush`]) go
-//! from their resting read states to the state of the write and back: the
-//! barrier the title's entry would be on its own buffer, on another. A driver
-//! that empties a cache for such a barrier does so for the named buffer at
-//! least; that it is for all memory is an assumption, and no card has run it
-//! here. It adds to the stall and nothing depends on it alone.
+//! The stall is dear, and nothing documented is cheaper: a transition would
+//! have to name the buffer and the state it is in, and the title's buffers
+//! are ranges of host buffers they share, each read in one place while it is
+//! written in another. A call makes one stall at most, however many waits it
+//! holds ([`Counts`] has how many there were, and how many a shader's
+//! resource read alone asked for).
 //!
-//! The stall is dear. A call makes one at most, however many waits it holds
-//! ([`Counts`] has how many there were, and how many a shader's resource read
-//! alone asked for).
+//! For the same reason the debug layer's record of a host buffer's state,
+//! which promotion sets at its first use in an `ExecuteCommandLists` call, is
+//! not what the title does with a range of it. A card keeps no state for a
+//! buffer; the debug layer may complain of one.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -105,15 +106,12 @@ pub(crate) fn turn_on() {
 
 // D3D12_RESOURCE_STATES.
 const COMMON: u32 = 0;
-const VERTEX_AND_CONSTANT_BUFFER: u32 = 0x1;
-const INDEX_BUFFER: u32 = 0x2;
 const RENDER_TARGET: u32 = 0x4;
 const UNORDERED_ACCESS: u32 = 0x8;
 const DEPTH_WRITE: u32 = 0x10;
 const DEPTH_READ: u32 = 0x20;
 /// NON_PIXEL_SHADER_RESOURCE and PIXEL_SHADER_RESOURCE.
 const SHADER_RESOURCE: u32 = 0x40 | 0x80;
-const INDIRECT_ARGUMENT: u32 = 0x200;
 const COPY_DEST: u32 = 0x400;
 const COPY_SOURCE: u32 = 0x800;
 const RESOLVE_DEST: u32 = 0x1000;
@@ -230,8 +228,8 @@ pub(super) enum Op {
     /// `after` takes over memory that another resource had.
     Alias { after: usize },
     /// The aliasing barrier that names no resource: all work before it ends,
-    /// and its writes reach memory, before any after it starts (the module's
-    /// notes, "Buffers").
+    /// and what it wrote is seen by all work after it (the module's notes,
+    /// "Buffers").
     Stall,
     /// The contents of `count` subresources from `first` are given up; all
     /// of them for a `first` of [`ALL_SUBRESOURCES`]. Not part of a
@@ -240,26 +238,6 @@ pub(super) enum Op {
     /// What follows goes into another `ResourceBarrier` call.
     Cut,
 }
-
-/// The layer's own buffers that stand for the title's in a global barrier
-/// (the module's notes, "Buffers"): one that shaders write and one that
-/// copies write, each without and with the indirect arguments' read in its
-/// resting state (that read makes the card's front end wait as well).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub(super) struct Flush {
-    pub(super) unordered: [usize; 2],
-    pub(super) copied: [usize; 2],
-}
-
-/// The state a [`Flush`] buffer rests in, by whether indirect arguments are
-/// read behind it. A buffer decays to the common state after each
-/// `ExecuteCommandLists` call; a transition out of the common state may name
-/// any state D3D12 promotes a buffer to as the one before, so this one is
-/// right in a call's first list and in its later ones.
-pub(super) const RESTS: [u32; 2] = {
-    let reads = VERTEX_AND_CONSTANT_BUFFER | INDEX_BUFFER | SHADER_RESOURCE | COPY_SOURCE;
-    [reads, reads | INDIRECT_ARGUMENT]
-};
 
 /// What the global barriers of one call come to.
 #[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
@@ -270,10 +248,6 @@ pub(super) struct Waits {
     stall: bool,
     /// And not for shaders' resource reads behind shaders' writes alone.
     wide: bool,
-    /// Shader writes, then copies' writes, with reads or other writes on the
-    /// other side: without and with indirect arguments read after.
-    shaders: [bool; 2],
-    copies: [bool; 2],
 }
 
 fn waits(globals: &[Global]) -> Waits {
@@ -304,13 +278,6 @@ fn waits(globals: &[Global]) -> Waits {
         }
         waits.stall = true;
         waits.wide |= g.access != [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE];
-        let indirect = usize::from(g.orders_indirect());
-        waits.shaders[indirect] |= names(ACCESS_UNORDERED_ACCESS);
-        waits.copies[indirect] |= names(ACCESS_COPY_DEST);
-    }
-    // The buffer with the longer list of reads does for the other.
-    for kind in [&mut waits.shaders, &mut waits.copies] {
-        kind[0] &= !kind[1];
     }
     waits
 }
@@ -318,37 +285,18 @@ fn waits(globals: &[Global]) -> Waits {
 /// What a list records for one `Barrier` call of the global barriers
 /// `globals` and the texture barriers `textures`, into `out` (emptied
 /// first). `kind` describes a texture; `pooled` says whether it shares its
-/// memory with others; `flush`: the layer's buffers, if there are any. Says
-/// what the global barriers came to.
+/// memory with others. Says what the global barriers came to.
 pub(super) fn plan(
     globals: &[Global],
     textures: &[Texture],
     kind: impl Fn(usize) -> Kind,
     pooled: impl Fn(usize) -> bool,
-    flush: Option<&Flush>,
     out: &mut Vec<Op>,
 ) -> Waits {
     out.clear();
     let waits = waits(globals);
-    let used = |f: &Flush| {
-        let of = |asked: [bool; 2], buffers: [usize; 2], written: u32| {
-            (0..2).filter(move |&i| asked[i]).map(move |i| (buffers[i], RESTS[i], written))
-        };
-        of(waits.shaders, f.unordered, UNORDERED_ACCESS).chain(of(waits.copies, f.copied, COPY_DEST))
-    };
-    if let Some(f) = flush {
-        for (resource, rest, written) in used(f) {
-            out.push(Op::Transition { resource, subresource: ALL_SUBRESOURCES, before: rest, after: written });
-        }
-    }
     if waits.stall {
         out.push(Op::Stall);
-        cut(out);
-    }
-    if let Some(f) = flush {
-        for (resource, rest, written) in used(f) {
-            out.push(Op::Transition { resource, subresource: ALL_SUBRESOURCES, before: written, after: rest });
-        }
     }
     if waits.unordered {
         out.push(Op::Unordered { resource: 0 });
@@ -410,11 +358,7 @@ fn entry(t: &Texture, kind: &Kind, out: &mut Vec<Op>) {
     let resource = t.resource as usize;
     let after = state(t.layout[1], kind);
     let before = match state(t.layout[0], kind) {
-        // What only copies wrote in the common state is in COPY_DEST, and
-        // stays there (the module's notes). Right as well where a barrier of
-        // the layer's brought it back: the common state may be left as any
-        // state D3D12 promotes to.
-        COMMON if t.layout[0] != LAYOUT_UNDEFINED && t.access[0] == ACCESS_COPY_DEST => COPY_DEST,
+        COMMON if t.layout[0] != LAYOUT_UNDEFINED => promoted(t, kind),
         state => state,
     };
     if before == after {
@@ -440,6 +384,27 @@ fn entry(t: &Texture, kind: &Kind, out: &mut Vec<Op>) {
         to(ALL_SUBRESOURCES);
     } else {
         subresources(kind.shape, t.sub).for_each(&mut to);
+    }
+}
+
+/// The state the common state is left as: what the entry says was done in it
+/// is what D3D12 promoted the texture to, and that lasts until a barrier says
+/// otherwise (a copy's writes) or the `ExecuteCommandLists` call ends (reads).
+/// Right as well where nothing was: "it is correct to use either COMMON or any
+/// promotable state" (Direct3D 12's documentation, "Common state promotion").
+/// A depth texture is never promoted.
+fn promoted(t: &Texture, kind: &Kind) -> u32 {
+    let reads = |access: u32| access != ACCESS_COMMON && access & !(ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE) == 0;
+    if kind.depth() {
+        COMMON
+    } else if t.access[0] == ACCESS_COPY_DEST {
+        COPY_DEST
+    } else if reads(t.access[0]) && !(state(t.layout[1], kind) == COMMON && reads(t.access[1])) {
+        let shaders = if t.access[0] & ACCESS_SHADER_RESOURCE != 0 { SHADER_RESOURCE } else { 0 };
+        let copies = if t.access[0] & ACCESS_COPY_SOURCE != 0 { COPY_SOURCE } else { 0 };
+        crate::host::legal_for(kind.flags, shaders | copies)
+    } else {
+        COMMON
     }
 }
 
@@ -512,9 +477,8 @@ pub(super) fn record(list: &ID3D12GraphicsCommandList7, globals: &[Global], text
     let live = |resource: usize| unsafe { ID3D12Resource::from_raw(resource as *mut _) };
     let kind = |resource: usize| Kind::of(&std::mem::ManuallyDrop::new(live(resource)));
     let pooled = |resource: usize| crate::poolheap::pooled(&std::mem::ManuallyDrop::new(live(resource)));
-    let flush = if globals.is_empty() { None } else { flush() };
     SCRATCH.with_borrow_mut(|(ops, barriers)| {
-        let _waits = plan(globals, textures, kind, pooled, flush, ops);
+        let _waits = plan(globals, textures, kind, pooled, ops);
         #[cfg(any(test, feature = "diagnostics"))]
         COUNTS.lock().unwrap_or_else(|e| e.into_inner()).add(ops, _waits);
         barriers.clear();
@@ -543,9 +507,7 @@ pub(crate) struct Counts {
     /// `Barrier` calls translated, and the `ResourceBarrier` calls they made.
     pub(crate) calls: u64,
     pub(crate) native: u64,
-    /// Transitions of textures, and of the layer's [`Flush`] buffers.
     pub(crate) transitions: u64,
-    pub(crate) stand_ins: u64,
     /// Unordered access barriers of no resource, and of a texture.
     pub(crate) unordered: u64,
     pub(crate) unordered_textures: u64,
@@ -563,7 +525,6 @@ static COUNTS: std::sync::Mutex<Counts> = std::sync::Mutex::new(Counts {
     calls: 0,
     native: 0,
     transitions: 0,
-    stand_ins: 0,
     unordered: 0,
     unordered_textures: 0,
     stalls: 0,
@@ -579,10 +540,6 @@ impl Counts {
         self.calls += 1;
         self.native += ops.split(|op| matches!(op, Op::Cut | Op::Discard { .. })).filter(|call| !call.is_empty()).count() as u64;
         self.stalls_for_shader_reads += u64::from(waits.stall && !waits.wide);
-        // (The buffers' transitions stand before the textures', two for each.)
-        let stand_ins = [waits.shaders, waits.copies].as_flattened().iter().filter(|&&asked| asked).count() as u64 * 2;
-        let stand_ins = if ops.first().is_some_and(|op| matches!(op, Op::Transition { .. })) { stand_ins } else { 0 };
-        self.stand_ins += stand_ins;
         for op in ops {
             match op {
                 Op::Transition { .. } => self.transitions += 1,
@@ -594,7 +551,6 @@ impl Counts {
                 Op::Cut => {}
             }
         }
-        self.transitions -= stand_ins;
     }
 }
 
@@ -607,8 +563,7 @@ pub(crate) fn take_counts() -> Counts {
 /// One `ResourceBarrier` call of `barriers`, which it empties; none for none.
 fn send(list: &ID3D12GraphicsCommandList7, barriers: &mut Vec<D3D12_RESOURCE_BARRIER>) {
     if !barriers.is_empty() {
-        // SAFETY: an open list; resources the caller of `record` holds, or
-        // our own buffers, which are never let go.
+        // SAFETY: an open list; resources the caller of `record` holds.
         unsafe { list.ResourceBarrier(barriers) };
         barriers.clear();
     }
@@ -657,31 +612,6 @@ fn native(op: Op) -> Option<D3D12_RESOURCE_BARRIER> {
         Op::Discard { .. } | Op::Cut => return None,
     };
     Some(D3D12_RESOURCE_BARRIER { Type: kind, Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE, Anonymous: barrier })
-}
-
-/// The run's [`Flush`] buffers, made at the first global barrier. `None`,
-/// said once, where the device gives none: the stall then stands alone.
-fn flush() -> Option<&'static Flush> {
-    static BUFFERS: std::sync::OnceLock<Option<(Flush, [ID3D12Resource; 4])>> = std::sync::OnceLock::new();
-    /// Bytes of each: nothing reads or writes them.
-    const SIZE: u64 = 256;
-    BUFFERS
-        .get_or_init(|| {
-            let host = crate::host::host()?;
-            let made: Option<Vec<ID3D12Resource>> =
-                (0..4).map(|_| host.uav_buffer(crate::hostmem::Pool::Copies, SIZE)).collect();
-            let Some(Ok(buffers)) = made.map(<[ID3D12Resource; 4]>::try_from) else {
-                tracing::warn!("legacy barriers: no buffers to stand for the title's; a wait for one is the stall alone");
-                return None;
-            };
-            for buffer in &buffers {
-                crate::host::name(buffer, || "stands for the title's buffers in legacy barriers".to_owned());
-            }
-            let [a, b, c, d] = buffers.each_ref().map(|b| b.as_raw() as usize);
-            Some((Flush { unordered: [a, b], copied: [c, d] }, buffers))
-        })
-        .as_ref()
-        .map(|(flush, _)| flush)
 }
 
 #[cfg(test)]

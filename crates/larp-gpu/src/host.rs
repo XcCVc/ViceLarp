@@ -24743,6 +24743,11 @@ impl Host {
         size: u64,
         placement: Option<(&ID3D12Heap, u64)>,
     ) -> Option<ID3D12Resource> {
+        // The calls below take a first layout, which a device without enhanced
+        // barriers does not, not even a buffer's.
+        if crate::barriers::legacy::on() {
+            return self.title_buffer_in_state(size, placement);
+        }
         let device = self.device.cast::<ID3D12Device10>().ok()?;
         let desc = D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
@@ -24787,6 +24792,37 @@ impl Host {
             Ok(()) => buffer,
             Err(error) => {
                 tracing::warn!(%error, size, placed = placement.is_some(), "host buffers: no GPU-owned title buffer");
+                None
+            }
+        }
+    }
+
+    /// [`Host::owned_title_buffer`] without enhanced barriers: in the common
+    /// state, which D3D12 promotes a buffer from at any use.
+    fn title_buffer_in_state(&self, size: u64, placement: Option<(&ID3D12Heap, u64)>) -> Option<ID3D12Resource> {
+        let Some((heap, offset)) = placement else {
+            return self.uav_buffer(Pool::Copies, size);
+        };
+        let desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: size.max(1),
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            Flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            ..Default::default()
+        };
+        let mut buffer: Option<ID3D12Resource> = None;
+        // SAFETY: a plain buffer in a live heap.
+        let made = unsafe {
+            self.device.CreatePlacedResource(heap, offset, &desc, D3D12_RESOURCE_STATE_COMMON, None, &mut buffer)
+        };
+        match made {
+            Ok(()) => buffer,
+            Err(error) => {
+                tracing::warn!(%error, size, placed = true, "host buffers: no GPU-owned title buffer");
                 None
             }
         }

@@ -2731,6 +2731,27 @@ pub(crate) mod stats {
             c[TWINS_OUT],
             c[TWINS_NOT],
         );
+        if super::legacy::on() {
+            let old = super::legacy::take_counts();
+            let [calls, native, transitions, unordered, unordered_textures, stalls, reads, aliases, discards] = [
+                old.calls,
+                old.native,
+                old.transitions,
+                old.unordered,
+                old.unordered_textures,
+                old.stalls,
+                old.stalls_for_shader_reads,
+                old.aliases,
+                old.discards,
+            ]
+            .map(|n| n as f64 / frames);
+            tracing::debug!(
+                "  the barriers as legacy ones per frame: {calls:.1} calls became {native:.1} ResourceBarrier calls \
+                 of {transitions:.1} transitions, {unordered:.1} unordered access barriers of no resource and \
+                 {unordered_textures:.1} of a texture, {stalls:.1} full stalls ({reads:.1} for shaders' reads behind \
+                 shaders' writes alone) and {aliases:.1} aliasing barriers of a texture, and {discards:.1} discards"
+            );
+        }
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
             let other = MOVED_OTHER.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();

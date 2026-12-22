@@ -23,17 +23,31 @@ jobs:
         run: |
           Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' | Out-String
           if (-not (Test-Path C:\Windows\System32\d3d12SDKLayers.dll)) { throw 'no debug layer' }
-      - name: The device's own barriers
+      - name: Unit tests of the legacy barriers
+        if: always()
         shell: bash
-        run: cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::frames_listened_to_with_the_devices_barriers 2>&1 | tee barriers-own.txt || true
-      - name: The legacy barriers
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --test-threads=1 barriers::legacy 2>&1 | tee barriers-unit.txt
+      - name: Both modes, the debug layer listening
+        if: always()
         shell: bash
-        run: cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::frames_listened_to_with_legacy_barriers 2>&1 | tee barriers-legacy.txt || true
-      - name: The legacy barriers, with GPU-based validation
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both.txt
+          grep -q "1 passed;" barriers-both.txt
+          if grep -q "debug layer: none" barriers-both.txt; then echo "nothing judged the states"; exit 1; fi
+      - name: Both modes, with GPU-based validation
+        if: always()
         shell: bash
         env:
           LARP_D3D12_GBV: "1"
-        run: cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::frames_listened_to_with_legacy_barriers 2>&1 | tee barriers-legacy-gbv.txt || true
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both-gbv.txt
+          grep -q "1 passed;" barriers-both-gbv.txt
+          if grep -q "NOT ON" barriers-both-gbv.txt; then echo "the card's states were not checked"; exit 1; fi
+          grep -q "GPU-based validation of states: on" barriers-both-gbv.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:

@@ -31,11 +31,9 @@ fn entry_of(resource: usize, layout: [u32; 2], sub: [u32; 6], flags: u32) -> Tex
     }
 }
 
-const FLUSH: Flush = Flush { unordered: [0x1000, 0x1001], copied: [0x1002, 0x1003] };
-
 fn planned(globals: &[Global], textures: &[Texture], kind: Kind, pooled: bool) -> Vec<Op> {
     let mut out = vec![Op::Cut];
-    plan(globals, textures, |_| kind, |_| pooled, Some(&FLUSH), &mut out);
+    plan(globals, textures, |_| kind, |_| pooled, &mut out);
     out
 }
 
@@ -130,10 +128,9 @@ impl Judge {
                         continue;
                     };
                     // The common state may be left as any state D3D12
-                    // promotes a texture to; a buffer, to any.
+                    // promotes a texture to.
                     let promoted = real == COMMON && before & !(SHADER_RESOURCE | COPY_SOURCE | COPY_DEST) == 0;
-                    let buffer = real == COMMON && FLUSH_RESOURCES.contains(&resource);
-                    if real != before && !promoted && !buffer {
+                    if real != before && !promoted {
                         self.wrong.push(format!("{resource:#x} {index}: left as {before:#x} and is in {real:#x}"));
                     }
                     if self.call.contains(&(resource, index)) {
@@ -152,22 +149,11 @@ impl Judge {
         self.call.clear();
     }
 
-    /// An `ExecuteCommandLists` call is over: buffers decay.
-    fn executed(&mut self) {
-        for ((resource, _), state) in &mut self.states {
-            if FLUSH_RESOURCES.contains(resource) {
-                *state = COMMON;
-            }
-        }
-    }
-
     #[track_caller]
     fn content(&self, what: impl std::fmt::Debug) {
         assert!(self.wrong.is_empty(), "{what:?}: {:#?}", self.wrong);
     }
 }
-
-const FLUSH_RESOURCES: [usize; 4] = [0x1000, 0x1001, 0x1002, 0x1003];
 
 /// The states of the layouts, by what the texture is.
 #[test]
@@ -291,14 +277,27 @@ fn only_shader_writes_wait_in_one_state() {
 }
 
 /// What a copy wrote in the common state is in COPY_DEST until a barrier
-/// says otherwise.
+/// says otherwise, and what was read there is in the state it was read in.
 #[test]
-fn a_copy_in_the_common_state_is_left_as_a_copy() {
+fn the_common_state_is_left_as_what_was_done_in_it() {
     let from = |access, after| Texture { access: [access, ACCESS_COMMON], ..entry_of(1, [LAYOUT_COMMON, after], WHOLE, 0) };
     let kind = of(UNORDERED_FLAG, [1, 1, 1]);
     assert_eq!(planned(&[], &[from(ACCESS_COPY_DEST, LAYOUT_GENERIC_READ)], kind, false), [whole(1, 0x400, 0x8c0)]);
     assert_eq!(planned(&[], &[from(ACCESS_COPY_DEST, LAYOUT_COMMON)], kind, false), [whole(1, 0x400, 0)]);
     assert_eq!(planned(&[], &[from(ACCESS_COMMON, LAYOUT_GENERIC_READ)], kind, false), [whole(1, 0, 0x8c0)]);
+    assert_eq!(planned(&[], &[from(ACCESS_SHADER_RESOURCE, LAYOUT_COPY_DEST)], kind, false), [whole(1, 0xc0, 0x400)]);
+    assert_eq!(planned(&[], &[from(ACCESS_COPY_SOURCE, LAYOUT_COPY_DEST)], kind, false), [whole(1, 0x800, 0x400)]);
+    let both = ACCESS_COPY_SOURCE | ACCESS_SHADER_RESOURCE;
+    assert_eq!(planned(&[], &[from(both, LAYOUT_COPY_DEST)], kind, false), [whole(1, 0x8c0, 0x400)]);
+    // Read, and to be written there: it waits. To be read again: nothing.
+    assert_eq!(planned(&[], &[from(ACCESS_SHADER_RESOURCE, LAYOUT_COMMON)], kind, false), [whole(1, 0xc0, 0)]);
+    let read = Texture { access: [ACCESS_SHADER_RESOURCE, both], ..from(ACCESS_COMMON, LAYOUT_COMMON) };
+    assert_eq!(planned(&[], &[read], kind, false), []);
+    // Nothing said of what was done (0: no access of a legacy list's).
+    assert_eq!(planned(&[], &[from(ACCESS_NO_ACCESS, LAYOUT_COPY_DEST)], kind, false), [whole(1, 0, 0x400)]);
+    // A depth texture is never promoted.
+    let depth = of(DEPTH_FLAG, [1, 1, 1]);
+    assert_eq!(planned(&[], &[from(ACCESS_SHADER_RESOURCE, LAYOUT_DEPTH_STENCIL_WRITE)], depth, false), [whole(1, 0, 0x10)]);
 }
 
 /// One texture gives memory up and another takes it over in one call,
@@ -365,50 +364,51 @@ fn global(sync: [u32; 2], access: [u32; 2]) -> Global {
 #[test]
 fn a_wait_with_a_write_stalls_unless_shaders_wait_for_shaders_alone() {
     let any = Op::Unordered { resource: 0 };
-    let stalled = |used: &[(usize, u32, u32)], last: &[Op]| {
-        let mut ops: Vec<Op> = used.iter().map(|&(r, rest, written)| whole(r, rest, written)).collect();
-        ops.extend([Op::Stall, Op::Cut]);
-        ops.extend(used.iter().map(|&(r, rest, written)| whole(r, written, rest)));
-        ops.extend(last);
-        ops
-    };
-    let [plain, indirect] = RESTS;
     let of_waits = |g: Global| planned(&[g], &[], PLAIN, false);
     // Shader writes behind shader writes: the barrier D3D12 has for it.
     assert_eq!(of_waits(super::super::EXPOSURE_WAIT), [any]);
     // Shader writes, then a shader's resource read: that barrier says
     // unordered access on both sides, so not it alone.
     let read = global([SYNC_COMPUTE_SHADING; 2], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE]);
-    assert_eq!(of_waits(read), stalled(&[(0x1000, plain, 0x8)], &[any]));
-    // Shader writes, then what reads constants, indices or a view.
-    let shaders = global([SYNC_COMPUTE_SHADING, 0x1000], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | 0x2]);
-    assert_eq!(of_waits(shaders), stalled(&[(0x1000, plain, 0x8)], &[any]));
-    // Then indirect arguments.
-    assert_eq!(of_waits(Wait::ClampAfter.global()), stalled(&[(0x1001, indirect, 0x8)], &[any]));
+    assert_eq!(of_waits(read), [Op::Stall, any]);
+    // Shader writes, then a draw's reads, or indirect arguments.
+    let draw = global([SYNC_COMPUTE_SHADING, 0x2], [ACCESS_UNORDERED_ACCESS, ACCESS_SHADER_RESOURCE | 0x2]);
+    assert_eq!(of_waits(draw), [Op::Stall, any]);
+    let arguments = global([SYNC_COMPUTE_SHADING, SYNC_EXECUTE_INDIRECT], [ACCESS_UNORDERED_ACCESS, ACCESS_INDIRECT_ARGUMENT]);
+    assert_eq!(of_waits(arguments), [Op::Stall, any]);
     // Everything before everything.
-    let all = stalled(&[(0x1001, indirect, 0x8), (0x1003, indirect, 0x400)], &[any]);
-    assert_eq!(of_waits(super::super::FULL), all);
+    assert_eq!(of_waits(super::super::FULL), [Op::Stall, any]);
     // However many waits a call holds, it stalls once.
-    assert_eq!(planned(&[super::super::FULL, shaders, read], &[], PLAIN, false), all, "the longer list does for the shorter");
+    assert_eq!(planned(&[super::super::FULL, arguments, read], &[], PLAIN, false), [Op::Stall, any]);
     // Copies' writes, then a view's reads.
     let copied = global([SYNC_COPY, 0x1000], [ACCESS_COPY_DEST, ACCESS_SHADER_RESOURCE]);
-    assert_eq!(of_waits(copied), stalled(&[(0x1002, plain, 0x400)], &[]));
+    assert_eq!(of_waits(copied), [Op::Stall]);
     // Copies behind copies, and reads behind reads: nothing.
-    assert_eq!(of_waits(Wait::CopyBetween.global()), []);
     assert_eq!(of_waits(global([SYNC_ALL; 2], [ACCESS_SHADER_RESOURCE, ACCESS_INDIRECT_ARGUMENT])), []);
     // A read that a write follows waits as well.
     let read_first = global([0x1000, SYNC_COMPUTE_SHADING], [ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS]);
-    assert_eq!(of_waits(read_first), stalled(&[(0x1000, plain, 0x8)], &[any]));
-    // Indirect arguments read before are not read after.
-    let fetched = global([SYNC_EXECUTE_INDIRECT, SYNC_COMPUTE_SHADING], [ACCESS_INDIRECT_ARGUMENT, ACCESS_UNORDERED_ACCESS]);
-    assert_eq!(of_waits(fetched), stalled(&[(0x1000, plain, 0x8)], &[any]));
-    // A write no buffer of ours stands for.
+    assert_eq!(of_waits(read_first), [Op::Stall, any]);
     let target = global([SYNC_ALL; 2], [ACCESS_RENDER_TARGET, ACCESS_SHADER_RESOURCE]);
-    assert_eq!(of_waits(target), stalled(&[], &[]));
-    // With no buffers of ours the stall still stands.
-    let mut out = Vec::new();
-    plan(&[super::super::FULL], &[], |_| PLAIN, |_| false, None, &mut out);
-    assert_eq!(out, [Op::Stall, Op::Cut, any]);
+    assert_eq!(of_waits(target), [Op::Stall]);
+    // Ahead of the textures' barriers of the same call, and in one call.
+    let read_after = entry_of(1, [LAYOUT_COPY_DEST, LAYOUT_SHADER_RESOURCE], WHOLE, 0);
+    assert_eq!(planned(&[read], &[read_after], PLAIN, false), [Op::Stall, any, whole(1, 0x400, 0xc0)]);
+}
+
+/// Each wait of the layer's own: what follows a write by anything but the
+/// same kind of access stalls.
+#[test]
+fn the_layers_own_waits_stall() {
+    let of_wait = |wait: Wait| planned(&[wait.global()], &[], PLAIN, false);
+    let any = Op::Unordered { resource: 0 };
+    for wait in [Wait::ClampAfter, Wait::WindowCull, Wait::CopyBefore] {
+        assert_eq!(of_wait(wait), [Op::Stall, any]);
+    }
+    assert!(of_wait(Wait::CopyAfter).contains(&Op::Stall));
+    // Legacy copies run one after the other by themselves.
+    assert_eq!(of_wait(Wait::CopyBetween), []);
+    // Ray-tracing structures: such a card has none.
+    assert_eq!(of_wait(Wait::StructureCopyBefore), []);
 }
 
 /// Of every pair of accesses a wait can name, the ones that record less
@@ -442,14 +442,15 @@ fn the_counts_tell_the_stalls_apart() {
     for (globals, textures) in
         [(&[read][..], &[][..]), (&[read, super::super::FULL], &[takes]), (&[super::super::EXPOSURE_WAIT], &[])]
     {
-        let waits = plan(globals, textures, |_| kind, |_| true, Some(&FLUSH), &mut ops);
+        let waits = plan(globals, textures, |_| kind, |_| true, &mut ops);
         counts.add(&ops, waits);
     }
     assert_eq!(counts, Counts {
         calls: 3,
-        native: 2 + 4 + 1,
+        // (The second: its waits, the aliasing barrier, and behind the
+        // discard the transition.)
+        native: 1 + 3 + 1,
         transitions: 1,
-        stand_ins: 2 + 4,
         unordered: 3,
         unordered_textures: 0,
         stalls: 2,
@@ -473,8 +474,7 @@ impl Numbers {
 /// Random calls of a title that keeps the enhanced rules (each entry leaves
 /// the layout its subresources are in, or none at all where the layer put
 /// them back first) break no legacy rule, over textures of every kind,
-/// parts, chains in one call, members of a pool, and many calls to an
-/// `ExecuteCommandLists`.
+/// parts, chains in one call and members of a pool.
 #[test]
 fn no_call_of_a_title_breaks_a_legacy_rule() {
     const LAYOUTS: [(u32, u32); 12] = [
@@ -504,9 +504,6 @@ fn no_call_of_a_title_breaks_a_legacy_rule() {
     let (mut transitions, mut discards, mut aliases) = (0, 0, 0);
     for round in 0..400 {
         let mut judge = Judge::new();
-        for buffer in FLUSH_RESOURCES {
-            judge.made(buffer, of(UNORDERED_FLAG, [1, 1, 1]), false, COMMON);
-        }
         // The textures and the layout of each subresource, as the layer
         // keeps them.
         let textures: Vec<(usize, Kind, bool)> =
@@ -561,15 +558,12 @@ fn no_call_of_a_title_breaks_a_legacy_rule() {
             let globals = &globals[..numbers.below(4)];
             let mut ops = Vec::new();
             for (globals, call) in [(&[][..], &ahead), (globals, &entries)] {
-                plan(globals, call, kind, pooled, Some(&FLUSH), &mut ops);
+                plan(globals, call, kind, pooled, &mut ops);
                 judge.ops(&ops);
                 judge.content((round, call.iter().map(|t| (t.resource, t.layout, t.sub, t.flags)).collect::<Vec<_>>(), &ops));
                 transitions += ops.iter().filter(|op| matches!(op, Op::Transition { .. })).count();
                 discards += ops.iter().filter(|op| matches!(op, Op::Discard { .. })).count();
                 aliases += ops.iter().filter(|op| matches!(op, Op::Alias { .. })).count();
-            }
-            if numbers.below(3) == 0 {
-                judge.executed();
             }
             // And every subresource is where the layout says.
             for (&(resource, index), &layout) in &layouts {
