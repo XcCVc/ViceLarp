@@ -8,6 +8,51 @@
 ; Under it, sections "[New]", "[Better]", "[Fixed]", "[Faster]", each with
 ; "- " lines; a line indented by two spaces carries on the one above.
 
+== 2026-12-22.3 | Cleaner in-between frames, and mods that say Update
+[New]
+- Mods says "Update" on a mod that came with an older ViceLarp and has
+  changed since. One click puts the new one in, on or off as yours is.
+  Before, an old copy stayed and nothing said so: if you installed GG
+  Police before 2.0, press Update there.
+[Better]
+- Frame generation 3x to 6x on AMD: turning the camera no longer shows
+  thin lines in walls and a narrow strip at the sides of the picture, and
+  the edges of people, cars and posts are cleaner. Measured on drawn
+  scenes, where it takes no longer than before; not in the game yet.
+
+== 2026-12-22.2 | Police 2.0, lighter ray tracing, better in-between frames
+[New]
+- GG Police 2.0: stop anyone on the street, search them, check their ID,
+  take their gun, arrest, fine or warn them, tell a driver out of a
+  vehicle, and take callouts, with animations and sounds. A prompt at the
+  top of the screen says what the next press does: Y and N, or RB + D-pad
+  right and RB + X. The guns and cash you find are what they really carry.
+- It stays off until you turn the mod on in Mods, and "On duty" is off at
+  every start. Handcuffs are a switch of their own, off: nobody has tried
+  them in this build yet. If anything looks wrong, turn the mod off.
+[Better]
+- Frame generation 3x to 6x on AMD: the pictures in between are much nearer
+  to the true ones, above all when you turn, where walls and windows were
+  shown twice. A sight's dot in the middle stays sharp.
+- Frame generation: the pictures come at more even steps. That costs under
+  1 ms of delay in most cases.
+[Faster]
+- Ray tracing: turning the camera fast and driving bring many small jobs
+  at once, and each now costs the game much less time. Its memory stays
+  ready while your card has room, and is given back in small steps.
+- New textures: the thread that shows your frames no longer waits for
+  pictures that the others have not started on.
+- Streaming: less copying in memory while the world loads around you.
+[Fixed]
+- Ray tracing on AMD cards: 13 shaders read what a ray hit even where it
+  hit nothing. The first start after this update makes them again, once,
+  and takes a little longer.
+- Frame generation: after a cut or a loading screen the same picture was
+  shown again and counted as a new one. Now it is shown once, so the rate
+  on the screen can dip for a moment there.
+- F10 says when no frames are being generated, and when it failed.
+- A freeze's record in freezes.txt says what ray tracing did in it.
+
 == 2026-12-22.1 | A report that says why a run was slow
 [Fixed]
 - Tools, Help, "Make a report" left out the game's own log: after a run

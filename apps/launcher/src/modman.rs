@@ -113,6 +113,20 @@ pub fn add_copy(src: &Path, mods_dir: &Path) -> std::io::Result<PathBuf> {
     Ok(dest)
 }
 
+/// Put `src` in an installed mod's place, on or off as it is. It is copied
+/// beside it first: when that fails, or the game holds the file, the old one
+/// stays.
+pub fn replace_copy(src: &Path, entry: &ModEntry) -> std::io::Result<()> {
+    let mut name = entry.path.file_name().unwrap_or_default().to_owned();
+    name.push(".new");
+    let beside = entry.path.with_file_name(name);
+    let done = std::fs::copy(src, &beside).and_then(|_| std::fs::rename(&beside, &entry.path));
+    if done.is_err() {
+        let _ = std::fs::remove_file(&beside);
+    }
+    done
+}
+
 /// What the launcher says when switching mod `name` failed (`r`, from
 /// [`set_enabled`]): why, so the switch that flips back is not a mystery;
 /// nothing when it worked.
@@ -261,6 +275,27 @@ mod tests {
         let got = scan_dir(&mods);
         assert_eq!(got.len(), 1);
         assert!(got[0].enabled);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_replaced_mod_stays_on_or_off_and_a_failed_copy_leaves_the_old_one() {
+        let base = std::env::temp_dir().join(format!("larpcity-modman-replace-{}", std::process::id()));
+        let mods = base.join("mods");
+        std::fs::create_dir_all(&mods).unwrap();
+        let src = base.join(GG_EXTRAS);
+        std::fs::write(&src, b"new").unwrap();
+        for name in [GG_EXTRAS.to_owned(), disabled_name(GG_EXTRAS)] {
+            std::fs::write(mods.join(&name), b"old").unwrap();
+            let before = scan_dir(&mods);
+            assert!(replace_copy(&base.join("missing.asi"), &before[0]).is_err());
+            assert_eq!(std::fs::read(mods.join(&name)).unwrap(), b"old");
+            replace_copy(&src, &before[0]).unwrap();
+            assert_eq!(std::fs::read(mods.join(&name)).unwrap(), b"new");
+            assert_eq!(scan_dir(&mods), before, "{name}: on or off as it was");
+            assert_eq!(std::fs::read_dir(&mods).unwrap().count(), 1, "nothing left beside it");
+            std::fs::remove_file(mods.join(&name)).unwrap();
+        }
         let _ = std::fs::remove_dir_all(&base);
     }
 

@@ -1417,6 +1417,16 @@ pub fn installed(files: &[crate::modman::ModEntry]) -> Installed {
     }
 }
 
+/// Whether a tested mod from the zip is in `mods\` as another one than this
+/// build comes with: an update of the launcher leaves installed mods alone.
+pub fn outdated(v: &Vetted, mods: &[crate::modman::ModEntry], root: &Path) -> bool {
+    extras_sources(v, root).unwrap_or_default().iter().any(|src| {
+        src.file_name()
+            .and_then(|n| crate::modman::find(mods, &n.to_string_lossy()))
+            .is_some_and(|m| crate::samemod::differs(&m.path, src))
+    })
+}
+
 /// How many of `states` are installed, and how many of those are on.
 pub fn tally(states: impl IntoIterator<Item = Installed>) -> (usize, usize) {
     states.into_iter().fold((0, 0), |(n, on), s| match s {
@@ -1441,14 +1451,20 @@ pub fn install_blocked(download: bool, busy: bool, missing: Option<&str>) -> Opt
     }
 }
 
-/// The Mods page's line under its title: what is checked, installed and on.
-pub fn head_words(checked: usize, installed: usize, on: usize) -> String {
+/// The Mods page's line under its title: what is checked, installed and on,
+/// and how many this build comes with a changed copy of.
+pub fn head_words(checked: usize, installed: usize, on: usize, updates: usize) -> String {
     let checked = format!("{checked} checked by ViceLarp");
-    match (installed, on) {
+    let words = match (installed, on) {
         (0, _) => format!("{checked} · none installed yet"),
         (n, on) if on == n => format!("{checked} · {n} installed, all on"),
         (n, 0) => format!("{checked} · {n} installed, all off"),
         (n, on) => format!("{checked} · {n} installed · {on} on"),
+    };
+    match updates {
+        0 => words,
+        1 => format!("{words} · 1 update"),
+        n => format!("{words} · {n} updates"),
     }
 }
 
@@ -1753,10 +1769,12 @@ mod tests {
         use Installed::{No, Off, On};
         assert_eq!(tally([On, No, Off, On, No]), (3, 2));
         assert_eq!(tally([]), (0, 0));
-        assert_eq!(head_words(5, 0, 0), "5 checked by ViceLarp · none installed yet");
-        assert_eq!(head_words(5, 3, 2), "5 checked by ViceLarp · 3 installed · 2 on");
-        assert_eq!(head_words(5, 2, 2), "5 checked by ViceLarp · 2 installed, all on");
-        assert_eq!(head_words(5, 2, 0), "5 checked by ViceLarp · 2 installed, all off");
+        assert_eq!(head_words(5, 0, 0, 0), "5 checked by ViceLarp · none installed yet");
+        assert_eq!(head_words(5, 3, 2, 0), "5 checked by ViceLarp · 3 installed · 2 on");
+        assert_eq!(head_words(5, 2, 2, 0), "5 checked by ViceLarp · 2 installed, all on");
+        assert_eq!(head_words(5, 2, 0, 0), "5 checked by ViceLarp · 2 installed, all off");
+        assert_eq!(head_words(5, 2, 0, 1), "5 checked by ViceLarp · 2 installed, all off · 1 update");
+        assert_eq!(head_words(5, 3, 2, 2), "5 checked by ViceLarp · 3 installed · 2 on · 2 updates");
     }
 
     fn repo(name: &str, description: &str, topics: &[&str]) -> Repo {

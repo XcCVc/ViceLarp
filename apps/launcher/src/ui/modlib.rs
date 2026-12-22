@@ -358,7 +358,8 @@ impl App {
     fn library_head(&mut self, ui: &mut egui::Ui) {
         let shelf = lib::tally(vetted::VETTED.iter().map(|v| lib::installed(&lib::files_of(v, &self.mods))));
         let library = lib::tally(self.trial_installed());
-        let sub = lib::head_words(vetted::VETTED.len(), shelf.0 + library.0, shelf.1 + library.1);
+        let updates = vetted::VETTED.iter().filter(|v| lib::outdated(v, &self.mods, &self.paths.root)).count();
+        let sub = lib::head_words(vetted::VETTED.len(), shelf.0 + library.0, shelf.1 + library.1, updates);
         super::pages::header(ui, "Mods", &sub);
     }
 
@@ -676,9 +677,16 @@ impl App {
                 Source::Extras(_) | Source::ExtrasMods(_) => {
                     let mods_dir = self.mods_folder();
                     let srcs = lib::extras_sources(v, &self.paths.root).unwrap_or_default();
-                    let failed = srcs
-                        .iter()
-                        .find_map(|src| modman::add_copy(src, &mods_dir).err());
+                    // One that is in and off stays off.
+                    self.refresh_mods();
+                    let updated = lib::outdated(v, &self.mods, &self.paths.root);
+                    let failed = srcs.iter().find_map(|src| {
+                        let name = src.file_name().unwrap_or_default().to_string_lossy();
+                        match modman::find(&self.mods, &name).filter(|m| !m.enabled) {
+                            Some(off) => modman::replace_copy(src, off).err(),
+                            None => modman::add_copy(src, &mods_dir).err(),
+                        }
+                    });
                     self.refresh_mods();
                     match failed {
                         Some(e) => self.toast(
@@ -691,7 +699,7 @@ impl App {
                             ctx,
                             Icon::Check,
                             GOOD,
-                            format!("{} added to mods\\", v.name),
+                            if updated { format!("{} updated", v.name) } else { format!("{} added to mods\\", v.name) },
                         ),
                     }
                 }
@@ -888,6 +896,8 @@ struct RowState {
     install_tip: String,
     /// It is being downloaded now.
     getting: bool,
+    /// It is installed, and this build comes with a changed one.
+    outdated: bool,
 }
 
 impl RowState {
@@ -900,6 +910,7 @@ impl RowState {
     ) -> Self {
         let installed = lib::installed(&lib::files_of(v, mods));
         let actions = lib::actions(Some(v), installed, !v.repo.is_empty());
+        let outdated = lib::outdated(v, mods, root);
         let (blocked, install_tip, getting) = match v.source {
             Source::Fetch(f) => {
                 let title = format!("Get {}", f.label());
@@ -924,10 +935,14 @@ impl RowState {
                 };
                 (
                     lib::install_blocked(false, busy, missing.map(|p| rel(p)).as_deref()),
-                    format!(
-                        "Copies {} into mods\\",
-                        srcs.iter().map(|p| rel(p)).collect::<Vec<_>>().join(", ")
-                    ),
+                    {
+                        let files = srcs.iter().map(|p| rel(p)).collect::<Vec<_>>().join(", ");
+                        if outdated {
+                            format!("This build comes with a changed one: copies {files} over yours. It stays on or off as it is")
+                        } else {
+                            format!("Copies {files} into mods\\")
+                        }
+                    },
                     false,
                 )
             }
@@ -937,6 +952,18 @@ impl RowState {
             blocked,
             install_tip,
             getting,
+            outdated,
+        }
+    }
+
+    /// Install's words and whether it stands out: `first` when the mod is not
+    /// installed.
+    fn install_words(&self, first: bool) -> (&'static str, bool) {
+        match (self.getting, first, self.outdated) {
+            (true, ..) => ("Installing…", first),
+            (false, true, _) => ("Install", true),
+            (false, false, true) => ("Update", true),
+            (false, false, false) => ("Reinstall", false),
         }
     }
 }
@@ -1273,15 +1300,10 @@ fn actions(
         for a in &st.actions {
             match *a {
                 Action::Install | Action::Reinstall => {
-                    let first = *a == Action::Install;
-                    let words = match (st.getting, first) {
-                        (true, _) => "Installing…",
-                        (false, true) => "Install",
-                        (false, false) => "Reinstall",
-                    };
+                    let (words, strong) = st.install_words(*a == Action::Install);
                     let free = st.blocked.is_none() && !st.getting;
                     let mut s = slot(ui, INSTALL, "install");
-                    let r = button_wide(&mut s, None, words, first, free, SLOTS[INSTALL]);
+                    let r = button_wide(&mut s, None, words, strong, free, SLOTS[INSTALL]);
                     let tip = match (&st.blocked, st.getting) {
                         (Some((_, why)), _) => why.as_str(),
                         (None, true) => "Downloading it now",

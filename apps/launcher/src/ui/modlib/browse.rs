@@ -371,10 +371,12 @@ impl App {
             Places::Yours(v) => {
                 let m = &self.mods[v[i]];
                 let newer = crate::ui::pages::newer_for(m, &self.trial.newer(), &self.paths.root.join("mods")).is_some();
+                let checked = vetted_of(m, &self.mods);
+                let changed = checked.is_some_and(|v| lib::outdated(v, &self.mods, &self.paths.root));
                 Line {
                     pick: Pick::Mine(mine_key(m)),
                     name: m.display.clone(),
-                    word: mine_word(newer, vetted_of(m, &self.mods)).to_owned(),
+                    word: mine_word(newer || changed, checked).to_owned(),
                     switch: Some(m.enabled),
                 }
             }
@@ -384,7 +386,7 @@ impl App {
                 Line {
                     pick: Pick::Checked(c.name),
                     name: c.name.to_owned(),
-                    word: checked_word(installed, c),
+                    word: if lib::outdated(c, &self.mods, &self.paths.root) { "Update".to_owned() } else { checked_word(installed, c) },
                     switch: (installed != lib::Installed::No).then_some(installed == lib::Installed::On),
                 }
             }
@@ -603,8 +605,14 @@ impl App {
             {
                 acts.push(Act::Update(n.id, n.repo.clone()));
             }
+            let changed = checked.is_some_and(|v| lib::outdated(v, &self.mods, root));
+            let (word, tip) = if changed {
+                ("Update", "This build comes with a changed one: it goes over yours, on or off as yours is")
+            } else {
+                ("Reinstall", "Puts back the files ViceLarp checked")
+            };
             if let Some(v) = checked
-                && button(ui, None, "Reinstall", false, true).on_hover_text("Puts back the files ViceLarp checked").clicked()
+                && button(ui, None, word, changed, true).on_hover_text(tip).clicked()
             {
                 acts.push(Act::Do(Do::Install(v)));
             }
@@ -635,15 +643,10 @@ impl App {
             for a in &state.actions {
                 match *a {
                     Action::Install | Action::Reinstall => {
-                        let first = *a == Action::Install;
-                        let words = match (state.getting, first) {
-                            (true, _) => "Installing…",
-                            (false, true) => "Install",
-                            (false, false) => "Reinstall",
-                        };
+                        let (words, strong) = state.install_words(*a == Action::Install);
                         let free = state.blocked.is_none() && !state.getting;
                         let tip = state.blocked.as_ref().map_or(state.install_tip.as_str(), |(_, why)| why.as_str());
-                        if button(ui, None, words, first, free).on_hover_text(tip).clicked() {
+                        if button(ui, None, words, strong, free).on_hover_text(tip).clicked() {
                             acts.push(Act::Do(Do::Install(v)));
                         }
                     }

@@ -326,12 +326,67 @@ float3 lp5(Texture2D<float4> s, float2 q)
     }
     return a / 5.0;
 }
+// What is at the place `c` where nothing of B lands or neither frame has what does: the background. The motion guessed
+// (`v`, at `u` of the way), then A's own followed to this place; a candidate is valid when A, where it lands, moves the
+// way it assumes, and of the valid ones the farthest wins (`w` 1; 0 where none is, the one nearest to it then).
+float4 behind(float2 c, float4 v, float u)
+{
+    const float2 sc = float2(osz) / float2(rsz), lim = float2(osz);
+    float2 cm = v.xy;
+    float3 best = v.xyz, near_ = v.xyz;
+    float best_z = -1.0, near_r = 1e30;
+    for (int it = 0; it < 5; ++it)
+    {
+        const float2 q = c + (1.0 - u) * cm * sc;
+        const int2 iq = texelA(q);
+        const float4 a = ownA[iq];
+        const float2 am = a.xy;
+        const float rr = length(am - cm);
+        if (inside(q) && rr < near_r)
+        {
+            near_r = rr;
+            near_ = float3(cm, a.z);
+        }
+        if (inside(q) && rr < max(2.0, 0.25 * length(cm)) && meters(a.z) > best_z)
+        {
+            best_z = meters(a.z);
+            best = float3(cm, a.z);
+        }
+        cm = am;
+        u = share(ratio(c / lim, a.z));
+    }
+    return best_z >= 0.0 ? float4(best, 1.0) : float4(near_, 0.0);
+}
+float off(float3 a, float3 b)
+{
+    const float3 d = abs(a - b);
+    return max(d.r, max(d.g, d.b));
+}
+// lp5 of both frames at one place, and how far apart they are there on average, place by place.
+void lp5_both(float2 q, out float3 a, out float3 b, out float apart)
+{
+    const int2 c = int2(q);
+    a = b = float3(0.0, 0.0, 0.0);
+    apart = 0.0;
+    for (int k = 0; k < 5; ++k)
+    {
+        const int2 d = k == 0 ? int2(0, 0) : int2((k & 1) != 0 ? 8 : -8, k > 2 ? 8 : -8);
+        const float3 ca = fetch(frameA, c + d).rgb, cb = fetch(frameB, c + d).rgb;
+        a += ca;
+        b += cb;
+        apart += off(ca, cb);
+    }
+    a /= 5.0;
+    b /= 5.0;
+    apart /= 5.0;
+}
 float4 out_of(float3 c, float a)
 {
     if ((flags & F_HDR) != 0u)
         return float4(pq_decode(c / 255.0), a);
     return float4(saturate(c / 255.0), saturate(a / 255.0));
 }
+<<<<<<< HEAD
 float off(float3 a, float3 b)
 {
     const float3 d = abs(a - b);
@@ -348,6 +403,19 @@ bool same_thing(float4 there, float2 m, float rz, float2 mine)
 {
     return meters(max(there.z, there.w)) > meters(rz) * 0.8 - 0.1 && length(m - mine) < 0.25 * length(mine) + 2.0;
 }
+=======
+#if PASS == 8 // ---------------- what stands still on the screen: once a generation, for all its frames ----------------
+// The interface in the picture, subtitles, a sight: the title's motion is that of what is behind them. Such a place is
+// about the same in both real frames, and followed with the motion the two are not the same, though what the motion
+// leads to is there to be seen (nothing nearer covers it). Where both hold (one color, a pattern that repeats) the 8 by
+// 8 pixels around decide: a wall or the sky is also unchanged at most places while its windows go by.
+groupshared uint stand, go;
+// Is what `there` holds, moving by `m` as it does, the thing at `rz` followed by `mine`, with nothing nearer beside it?
+bool same_thing(float4 there, float2 m, float rz, float2 mine)
+{
+    return meters(max(there.z, there.w)) > meters(rz) * 0.8 - 0.1 && length(m - mine) < 0.25 * length(mine) + 2.0;
+}
+>>>>>>> 0e74f520
 // `want` against what is at `q`, a pixel of play each way: an edge that comes a little beside its place is the same.
 float differs(Texture2D<float4> tex, float2 q, float3 want)
 {
@@ -456,17 +524,45 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
             M = n.xy * sc;
         }
     }
-    // A gap (nothing of B lands here: it was hidden in B, so it is background). The pyramid's fill often hands it the
-    // motion of the object that left, a block-shaped ghost beside the character on camera turns. Candidates: that fill,
-    // then A's own motion followed to this place; a candidate is valid when A, where it lands, moves the way it
-    // assumes; of the valid ones the farthest wins.
-    if (hole && !offB && (flags & F_NOGAP) == 0u)
+    // (The motion at the edge is not quite the one past it; A had the place itself.)
+    for (int e = 0; offB && e < 3; ++e)
     {
-        float2 cm = v.xy;
-        float3 best = v.xyz, near_ = v.xyz;
-        float best_z = -1.0, near_r = 1e30;
-        for (int it = 0; it < 5; ++it)
+        const float2 q = c + (1.0 - share(ratio(c / lim, v.z))) * v.xy * sc;
+        const float4 a = ownA[texelA(q)];
+        if (!inside(q) || length(a.xy - v.xy) >= max(2.0, 0.25 * length(v.xy)))
+            break;
+        v.xyz = a.xyz;
+    }
+    // A gap (nothing of B lands here: it was hidden in B, so it is background). The pyramid's fill often hands it the
+    // motion of the object that left, a block-shaped ghost beside the character on camera turns.
+    if (hole && !offB && (flags & F_NOGAP) == 0u)
+        v.xyz = behind(c, v, u).xyz;
+    if (hole)
+        u = share(ratio(c / lim, v.z));
+    float2 m = v.xy * sc;
+    float2 qA = c + (1.0 - u) * m, qB = c - u * m;
+    float zP = meters(v.z);
+    const float thing_z = zP;
+    float4 al = ownA[texelA(qA)], bl = ownB[texelB(qB)];
+    bool seenB = !hole, onlyB = false;
+    // The rim: B's motion was dilated, so what is right beside something nearer came here with that thing's motion, a
+    // line of standing background round everything that moves otherwise. Where neither frame has the thing itself, this
+    // is the background: its own motion.
+    if (!hole && inside(qA) && inside(qB) && meters(al.z) > zP * 1.2 + 0.3 && meters(bl.z) > zP * 1.2 + 0.3)
+    {
+        v = float4(bl.xyz, FILLED);
+        u = share(ratio(c / lim, v.z));
+        m = v.xy * sc;
+        qA = c + (1.0 - u) * m;
+        qB = c - u * m;
+        zP = meters(v.z);
+        al = ownA[texelA(qA)];
+        bl = ownB[texelB(qB)];
+        seenB = meters(bl.z) > zP * 0.8 - 0.1;
+        // (nor does A show it there: between two legs, both frames have a leg where it leads)
+        if (!seenB && (!inside(qA) || meters(al.z) < zP * 0.97 - 0.05 || meters(al.z) > zP * 1.3 + 1.0))
         {
+<<<<<<< HEAD
             const float2 q = c + (1.0 - u) * cm * sc;
             const int2 iq = texelA(q);
             const float4 a = ownA[iq];
@@ -484,9 +580,24 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
             }
             cm = am;
             u = share(ratio(c / lim, a.z));
+=======
+            const float4 w = behind(c, v, u);
+            // (Without a proof only where it is behind the thing: a crossing car came out worse otherwise.)
+            if (w.w > 0.0 || meters(w.z) > thing_z * 1.05)
+            {
+                v.xyz = w.xyz;
+                u = share(ratio(c / lim, v.z));
+                m = v.xy * sc;
+                qA = c + (1.0 - u) * m;
+                qB = c - u * m;
+                zP = meters(v.z);
+                al = ownA[texelA(qA)];
+                bl = ownB[texelB(qB)];
+            }
+>>>>>>> 0e74f520
         }
-        v.xyz = best_z >= 0.0 ? best : near_;
     }
+<<<<<<< HEAD
     if (hole)
         u = share(ratio(c / lim, v.z));
     float2 m = v.xy * sc;
@@ -508,6 +619,34 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
         al = ownA[texelA(qA)];
         bl = ownB[texelB(qB)];
         seenB = meters(bl.z) > zP * 0.8 - 0.1;
+=======
+    // The same where what is beside is hardly farther (the road under a car, from above), told by its motion, alike in
+    // both frames and not the thing's: only past the thing's soft edge (`w`), and only where a frame is seen to have
+    // it, moving so. (By the depth alone, or by one frame's word, a car's side went with the road.)
+    else if (!hole && inside(qA) && inside(qB) && min(min(meters(al.z), meters(bl.z)), meters(bl.w)) > zP * 1.01 &&
+             min(length(al.xy - v.xy), length(bl.xy - v.xy)) > 1.0 &&
+             length(al.xy - bl.xy) < 0.5 * length(bl.xy - v.xy))
+    {
+        const float un = share(ratio(c / lim, bl.z));
+        const float2 mn = bl.xy * sc, qAn = c + (1.0 - un) * mn, qBn = c - un * mn;
+        const float4 an = ownA[texelA(qAn)], bn = ownB[texelB(qBn)];
+        const float near_m = 1.0 + 0.05 * length(bl.xy), zn = meters(bl.z);
+        const bool okA = inside(qAn) && length(an.xy - bl.xy) < near_m && abs(meters(an.z) - zn) < 0.03 * zn + 0.1;
+        const bool okB = inside(qBn) && length(bn.xy - bl.xy) < near_m && abs(meters(bn.z) - zn) < 0.03 * zn + 0.1;
+        if (okA || okB)
+        {
+            v = float4(bl.xyz, FILLED);
+            u = un;
+            m = mn;
+            qA = qAn;
+            qB = qBn;
+            zP = zn;
+            al = an;
+            bl = bn;
+            seenB = okB;
+            onlyB = !okA;
+        }
+>>>>>>> 0e74f520
     }
     const float4 cA = bilinear(frameA, qA);
     const float4 cB = bilinear(frameB, qB);
@@ -515,7 +654,11 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
     // A sample that lands on what stands still over the scene is not of the scene.
     const bool apart = off(cA.rgb, cB.rgb) > 48.0;
     const bool overA = apart && inA && still[int2(qA)] != 0u, overB = apart && inB && still[int2(qB)] != 0u;
+<<<<<<< HEAD
     bool visA = inA && !overA, visB = seenB && inB && !overB;
+=======
+    bool visA = inA && !overA && !onlyB, visB = seenB && inB && !overB;
+>>>>>>> 0e74f520
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     const float2 mA_land = inA ? al.xy : float2(1e4, 1e4); // how A's sample moves (unknown: huge)
     if (visA)
@@ -586,6 +729,7 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
                     want = !inside(c - u * bl.xy * sc);
             }
         }
+<<<<<<< HEAD
         if (want && off(o.rgb, here.rgb) > 2.0)
         {
             const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p));
@@ -598,6 +742,39 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
                 if (inside(pA))
                     moves = off(B0, lp5(frameA, pA));
                 if (inside(pB))
+=======
+        // (Two frames this far apart at the pixel itself are not the same place: see `unlike` below.)
+        if (want && du < 24.0 && off(o.rgb, here.rgb) > 2.0)
+        {
+            // (Looked at where all of lp5's places are in the picture.)
+            const float2 pc = clamp(c, 8.5, lim - 8.5);
+            float3 A0, B0;
+            float unlike;
+            lp5_both(pc, A0, B0, unlike);
+            float kst = kdis * (1.0 - saturate((off(A0, B0) - 6.0) / 6.0));
+            // (Where an edge goes by the sums meet once, though what is around is not alike: a line in a wall.)
+            kst *= 1.0 - saturate((max(unlike, du) - 14.0) / 10.0);
+            // Only what the title's motion does not describe: followed with it, the pixel is not the same (a post not far
+            // from it is in one of the sums below and not in the other). That says nothing where a sample is of what
+            // stands still over the scene: between letters.
+            if (kst > 0.0 && !(inA && still[int2(qA)] != 0u) && !(inB && still[int2(qB)] != 0u))
+            {
+                float own = 1e4;
+                if (inside(c + mbh))
+                    own = off(b0.rgb, bilinear(frameA, c + mbh).rgb);
+                if (inside(c - mah))
+                    own = min(own, off(a0.rgb, bilinear(frameB, c - mah).rgb));
+                kst *= saturate((own - du - 2.0) / 6.0);
+            }
+            // nor is what is around it
+            if (kst > 0.0)
+            {
+                const float2 pA = pc + mbh, pB = pc - mah;
+                float moves = 1e4;
+                if (all(pA >= 8.0) && all(pA < lim - 8.0))
+                    moves = off(B0, lp5(frameA, pA));
+                if (all(pB >= 8.0) && all(pB < lim - 8.0))
+>>>>>>> 0e74f520
                     moves = min(moves, off(A0, lp5(frameB, pB)));
                 kst *= moves < 1e4 ? saturate((moves - off(A0, B0) - 3.0) / 6.0) : 0.0;
             }
