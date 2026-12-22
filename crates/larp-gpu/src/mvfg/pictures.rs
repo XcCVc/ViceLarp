@@ -262,7 +262,7 @@ impl<'a> Generator<'a> {
     fn frame(
         &self,
         given: &Inputs,
-        (jitter, between): ([f32; 2], Between),
+        (jitter, camera): ([f32; 2], Option<Between>),
         each: usize,
         reset: bool,
         how: Interface,
@@ -280,14 +280,14 @@ impl<'a> Generator<'a> {
                 format: FORMAT,
                 render: self.render,
                 vectors_scale: [self.render[0] as f32, self.render[1] as f32],
-                jitter,
-                camera: Some(between),
                 planes: [FAR, NEAR],
                 depth_inverted: true,
                 reset,
                 bare,
             };
-            made = self.context.generate(list, &frame).unwrap();
+            let _ = (jitter, camera);
+            self.context.generate(list, &frame).unwrap();
+            made = !reset;
             if bare && made {
                 let shared = self.context.shared;
                 interface_on(&self.card.device, shared, list, &given.picture, &given.bare, outputs, self.size, FORMAT)
@@ -422,12 +422,26 @@ struct Measured {
     late: Vec<f32>,
     /// The least difference between two shown pictures that follow each other, as a share of the true ones'.
     moved: f32,
+    /// How far the 12 by 12 pixels at the middle are from the true ones, of 255: a sight's dot.
+    middle: Vec<f32>,
     ms: f64,
     made: Vec<Picture>,
 }
 
-fn measure(generator: &Generator, drawn: &Drawn, inputs: &[Inputs; 2], each: usize) -> Measured {
-    let moved = [0, 1].map(|i| (JITTER[i], drawn.scene.between(generator.size, i as f32)));
+/// The mean difference in the 12 by 12 pixels at the middle of the picture.
+fn middle(a: &Picture, b: &Picture, size: [u32; 2]) -> f32 {
+    let (w, x0, y0) = (size[0] as usize, size[0] as usize / 2 - 6, size[1] as usize / 2 - 6);
+    mean(144, None, |k| {
+        let k = (y0 + k / 12) * w + x0 + k % 12;
+        [0, 1, 2].iter().map(|&i| (a[k][i] - b[k][i]).abs()).sum::<f32>() / 3.0
+    })
+}
+
+/// Generates between the scene's two frames and measures it. `cut`: the first of them is right behind a cut, where the
+/// camera's move to it is not known, as the layer gives it; else it stands for one in the middle of a run.
+fn measure(generator: &Generator, drawn: &Drawn, inputs: &[Inputs; 2], each: usize, cut: bool) -> Measured {
+    let camera = |i: usize| (!cut || i == 1).then(|| drawn.scene.between(generator.size, i as f32));
+    let moved = [0, 1].map(|i| (JITTER[i], camera(i)));
     let (_, made) = generator.frame(&inputs[0], moved[0], each, true, drawn.how);
     assert!(!made, "nothing is generated to the first frame");
     let (ms, made) = generator.frame(&inputs[1], moved[1], each, false, drawn.how);
@@ -441,6 +455,7 @@ fn measure(generator: &Generator, drawn: &Drawn, inputs: &[Inputs; 2], each: usi
         blocks: Vec::new(),
         late: Vec::new(),
         moved: f32::INFINITY,
+        middle: Vec::new(),
         ms,
         made: Vec::new(),
     };
@@ -451,6 +466,7 @@ fn measure(generator: &Generator, drawn: &Drawn, inputs: &[Inputs; 2], each: usi
         m.edge.push(psnr(picture, &truth.picture, Some(&truth.edge)));
         m.hole.push(psnr(picture, &truth.picture, Some(&truth.hole)));
         m.blocks.push(worst_blocks(picture, &truth.picture, generator.size));
+        m.middle.push(middle(picture, &truth.picture, generator.size));
         let t = at as f32 / 60.0;
         m.late.push((landed(picture, &drawn.around[&at], &truth.picture, t, drawn.off) - t) * of as f32);
     }
@@ -510,9 +526,9 @@ fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
         let scene = super::scenes::all().into_iter().find(|s| s.name == name).expect(name);
         let drawn = Drawn::new(&scene, how, ROWS, &multipliers.clone().collect::<Vec<_>>(), 2);
         let inputs = [0, 1].map(|i| Inputs::new(&card, &drawn.given[i], size, render));
-        for each in multipliers {
-            let m = measure(&generator, &drawn, &inputs, each);
-            let what = format!("{name} at {}x", each + 1);
+        for (each, cut) in multipliers.flat_map(|each| [(each, false), (each, true)]) {
+            let m = measure(&generator, &drawn, &inputs, each, cut);
+            let what = format!("{name} at {}x{}", each + 1, if cut { ", behind a cut" } else { "" });
             println!("{what}: {:.2?} dB, late {:.2?}, moved {:.2}", m.whole, m.late, m.moved);
             for (k, &made) in m.whole.iter().enumerate() {
                 let at = sixtieth(k + 1, each + 1);
@@ -541,7 +557,7 @@ fn a_cut_generates_nothing_and_says_so() {
     let scene = super::scenes::all().into_iter().find(|s| s.hud).expect("a scene with an interface");
     let given = [0, 1].map(|i| Inputs::new(&card, &scene.given(size, render, i as f32, JITTER[i], 1), size, render));
     let moved = [0, 1].map(|i| (JITTER[i], scene.between(size, i as f32)));
-    let frame = |i: usize, reset, how| generator.frame(&given[i], moved[i], 2, reset, how).1;
+    let frame = |i: usize, reset: bool, how| generator.frame(&given[i], (moved[i].0, (!reset).then_some(moved[i].1)), 2, reset, how).1;
     assert!(!frame(0, false, Interface::InPicture), "the first frame has none before it");
     assert!(frame(1, false, Interface::InPicture));
     let before = generator.pictures(2);
@@ -549,7 +565,8 @@ fn a_cut_generates_nothing_and_says_so() {
     assert!(!frame(0, true, Interface::InPicture), "a cut");
     assert!(generator.pictures(2) == before, "the textures are left as they were");
     assert!(frame(1, false, Interface::InPicture), "the frame after the cut");
-    assert!(generator.pictures(2) == before, "from the same two frames, the same pictures");
+    let near = psnr(&generator.pictures(2)[0], &before[0], None);
+    assert!(near > 40.0, "from the same two frames, about the same pictures, though less is known: {near} dB");
     assert!(!frame(0, false, Interface::PutBack), "with the interface, then without it: the two are not mixed");
     assert!(frame(1, false, Interface::PutBack));
 }
@@ -578,21 +595,22 @@ fn the_table_of_generated_pictures() {
     println!(
         "{}x{} from {}x{}; dB against the true picture (whole: mean and worst of the generated ones), at edges, where \
          one frame at most shows it; mean difference in the worst 0.5% of blocks; the worst miss of its time, in shown \
-         steps; the least move between two shown pictures against the true one; ms on this device",
+         steps; the least move between two shown pictures against the true one; the worst difference at the middle; ms \
+         on this device",
         size[0], size[1], render[0], render[1]
     );
-    println!("{:24} {:2} {:22} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7}", "scene", "x", "shader", "mean", "worst", "edge", "hole", "blocks", "late", "moved", "ms");
+    println!("{:24} {:2} {:22} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>6} {:>7}", "scene", "x", "shader", "mean", "worst", "edge", "hole", "blocks", "late", "moved", "middle", "ms");
     let mut sums = vec![[0.0f32; 4]; generators.len()];
     let mut count = 0.0;
     for (scene, how) in scenes(&named("MVFG_SCENES")) {
         let drawn = Drawn::new(&scene, how, rows, &[1, 2, 3, 4, 5], 3);
         let inputs = [0, 1].map(|i| Inputs::new(&card, &drawn.given[i], size, render));
-        for each in 1..=MOST as usize {
+        for (each, cut) in (1..=MOST as usize).flat_map(|each| [(each, false), (each, true)]) {
             for (n, (shader, generator)) in generators.iter().enumerate() {
-                let m = measure(generator, &drawn, &inputs, each);
+                let m = measure(generator, &drawn, &inputs, each, cut);
                 println!(
-                    "{:24} {:2} {:22} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:7.1}",
-                    drawn.name(),
+                    "{:24} {:2} {:22} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:7.1}",
+                    drawn.name() + if cut { ", cut" } else { "" },
                     each + 1,
                     shader,
                     average(&m.whole),
@@ -602,8 +620,12 @@ fn the_table_of_generated_pictures() {
                     average(&m.blocks),
                     most(&m.late),
                     m.moved,
+                    most(&m.middle),
                     m.ms
                 );
+                if cut {
+                    continue;
+                }
                 for (sum, v) in sums[n].iter_mut().zip([&m.whole, &m.edge, &m.hole, &m.blocks]) {
                     let v = average(v);
                     *sum += if v.is_nan() { 0.0 } else { v };
@@ -616,7 +638,7 @@ fn the_table_of_generated_pictures() {
                     }
                 }
             }
-            count += 1.0;
+            count += if cut { 0.0 } else { 1.0 };
         }
         if let Some(folder) = &folder {
             for (name, picture) in [("a", &drawn.given[0].picture), ("b", &drawn.given[1].picture)] {

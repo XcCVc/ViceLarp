@@ -93,6 +93,8 @@ pub(super) struct Scene {
     pub glass: Option<(Body, f32)>,
     /// The interface drawn over the picture, unmoved.
     pub hud: bool,
+    /// A sight's dot at the middle, unmoved: so many pixels each way.
+    pub dot: i32,
     /// The picture's brightness, and its noise in 8-bit units.
     pub light: f32,
     pub noise: f32,
@@ -369,10 +371,14 @@ impl Scene {
 
     /// The interface over `picture`: a map, a row of stars, a line of text and a sight.
     pub(super) fn interface(&self, picture: &mut [[f32; 3]], size: [u32; 2]) {
+        let (w, h) = (size[0] as i32, size[1] as i32);
+        let dot = self.dot;
+        for (x, y) in (0..dot * dot).map(|k| (w / 2 - dot / 2 + k % dot, h / 2 - dot / 2 + k / dot)) {
+            picture[(y * w + x) as usize] = [250.0, 40.0, 40.0];
+        }
         if !self.hud {
             return;
         }
-        let (w, h) = (size[0] as i32, size[1] as i32);
         let u = h as f32 / 90.0;
         let mut blend = |x: i32, y: i32, c: V3, a: f32| {
             if (0..w).contains(&x) && (0..h).contains(&y) {
@@ -575,6 +581,7 @@ pub(super) fn all() -> Vec<Scene> {
         shadows: Vec::new(),
         glass: None,
         hud: false,
+        dot: 0,
         light: 1.0,
         noise: 0.0,
         before: 1.0,
@@ -656,6 +663,21 @@ pub(super) fn all() -> Vec<Scene> {
         with("interface", &|s| {
             s.path = still([-turn(0.035), turn(0.035)]);
             s.hud = true;
+        }),
+        with("small dot", &|s| {
+            s.path = still([-turn(0.035), turn(0.035)]);
+            s.dot = 3;
+        }),
+        with("dot", &|s| {
+            s.path = still([-turn(0.035), turn(0.035)]);
+            s.dot = 6;
+        }),
+        with("from above", &|s| {
+            // Steeply down on a street with traffic, turning.
+            s.path = Path { at: [[0.0, 16.0, -6.0], [0.0, 16.0, -5.6]], yaw: [0.0, turn(0.03)], pitch: -0.85 };
+            s.bodies.extend(car([-1.6, 0.0, 6.0], [0.9, 0.0, 0.0], [0.82, 0.60, 0.10]));
+            s.bodies.extend(car([2.4, 0.0, 12.0], [-0.7, 0.0, 0.5], [0.15, 0.50, 0.30]));
+            s.bodies.extend(person([0.5, 0.0, 9.0], [0.0, 0.0, 0.25]));
         }),
         with("night", &|s| {
             s.path = still([0.0, turn(0.04)]);
