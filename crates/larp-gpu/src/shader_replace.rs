@@ -174,8 +174,8 @@ struct File {
     /// `rt-counts/`): read, and used in its place, by a diagnostics build only.
     counted: Option<Box<File>>,
     /// Same program and interface compiled with `LARP_COMMITTED_GUARD` defined (`intel/`),
-    /// for an Intel card under Windows ([`host_build`]); its `wide` is that build for the
-    /// 2M-slot heap.
+    /// for the hosts that take it ([`guarded`]); its `wide` is that build for the 2M-slot
+    /// heap.
     intel: Option<Box<File>>,
 }
 
@@ -244,6 +244,8 @@ fn folder_identity(dir: &Path) -> [u8; 32] {
         "nvidia-od/heap-2097152",
         "rt-counts",
         "rt-counts/heap-2097152",
+        "intel",
+        "intel/heap-2097152",
     ] {
         let at = if sub.is_empty() { dir.to_path_buf() } else { dir.join(sub) };
         let Ok(entries) = std::fs::read_dir(&at) else {
@@ -400,7 +402,46 @@ fn needs_wide_lighting_variant(hash: &str) -> bool {
 fn entry(hash: &str, stage: &str) -> Option<&'static File> {
     let stage = STAGES.iter().find(|s| s.0 == stage)?.0;
     let hash = ReplacementHash::parse(hash)?;
-    files().get(&(hash, stage)).map(|file| host_build(file, committed_guard()))
+    let guard = || guarded(hash, committed_guard(), larp_shader::emit::host_is_amd(), guard_asked());
+    files().get(&(hash, stage)).map(|file| host_build(file, guard()))
+}
+
+/// The programs whose build without `LARP_COMMITTED_GUARD` reads a ray query's committed
+/// front face, barycentrics or instance, geometry and primitive fields in lanes whose query
+/// committed nothing. D3D12 defines those getters for a committed hit only (the status and
+/// `CommittedRayT` are the two that are always valid); the other programs with a guarded
+/// build read just `CommittedRayT` there.
+const READS_ON_A_MISS: [u64; 13] = [
+    0x0273_7aba_304c_298a,
+    0x306e_8053_bb5c_7b83,
+    0x3592_426e_3e91_42d8,
+    0x36f0_4a4e_d0ad_1d9b,
+    0x3adb_6fc8_6da1_1a5b,
+    0x3d12_1c93_c7f9_a057,
+    0x9ac4_b1d1_24bf_5473,
+    0xa1b2_0bc4_7e3c_9597,
+    0xa74a_0746_279f_960d,
+    0xaeb9_3e08_8825_0bd3,
+    0xb58e_b3ca_6ee4_6427,
+    0xbe59_cd59_3738_e557,
+    0xf22a_76fc_b967_ee59,
+];
+
+/// Whether program `hash` takes its guarded build ([`File::intel`]): every program with one
+/// where the translator's own ray queries are guarded (`forms`, [`committed_guard`]); on an
+/// AMD card the programs of [`READS_ON_A_MISS`], unless `LARP_COMMITTED_GUARD` is off
+/// (`asked`). AMD's instance index and ID getters load from the structure's memory at the
+/// committed instance's node (GPURT's `GetInstanceIndex3_1`; `radv_load_custom_instance` in
+/// Mesa): a lane that hit nothing loads at a node no hit gave, outside the structure when it
+/// has no instance, and a load outside mapped memory removes the device.
+fn guarded(hash: ReplacementHash, forms: bool, amd: bool, asked: Option<bool>) -> bool {
+    forms || (amd && asked != Some(false) && READS_ON_A_MISS.contains(&hash.0))
+}
+
+/// `LARP_COMMITTED_GUARD` as asked, read once.
+fn guard_asked() -> Option<bool> {
+    static ASKED: OnceLock<Option<bool>> = OnceLock::new();
+    *ASKED.get_or_init(|| larp_core::switch::asked("LARP_COMMITTED_GUARD"))
 }
 
 /// Whether this host takes the replacements' builds with the ray queries' `Committed*`
@@ -412,8 +453,8 @@ fn committed_guard() -> bool {
 }
 
 /// The build of replacement `file` for this host: its `intel/` build where `guard`
-/// ([`committed_guard`]) and the folder has one (the programs that read a committed hit),
-/// the file itself on every other host and for every other program.
+/// ([`guarded`]) and the folder has one (the programs that read a committed hit), the file
+/// itself on every other host and for every other program.
 fn host_build(file: &File, guard: bool) -> &File {
     match file.intel.as_deref() {
         Some(intel) if guard => intel,
@@ -2395,5 +2436,62 @@ mod entry_identity_tests {
         assert_ne!(digest("unopened", b""), digest("", b"unopened"));
         assert_ne!(digest("unopened", b""), digest("", b"unopened\0"));
         assert_ne!(digest("ab c", b"read"), digest("a bc", b"read"));
+    }
+}
+
+#[cfg(test)]
+mod guarded_build_tests {
+    use super::{READS_ON_A_MISS, ReplacementHash, guarded};
+
+    #[test]
+    fn an_amd_card_takes_the_guarded_build_of_the_programs_that_read_on_a_miss() {
+        let reads = ReplacementHash::parse("3592426e3e9142d8").unwrap();
+        // It reads only `CommittedRayT` where nothing was hit, which D3D12 defines.
+        let ray_t = ReplacementHash::parse("1250dc0656b3c091").unwrap();
+        assert!(guarded(reads, false, true, None));
+        assert!(guarded(reads, false, true, Some(true)));
+        assert!(!guarded(reads, false, true, Some(false)), "LARP_COMMITTED_GUARD=0");
+        assert!(!guarded(ray_t, false, true, None), "its pipeline stays as it was");
+        // Other cards as before: all of them where the translator's forms are guarded, else none.
+        for asked in [None, Some(false), Some(true)] {
+            assert!(!guarded(reads, false, false, asked));
+            assert!(guarded(reads, true, false, asked) && guarded(ray_t, true, false, asked));
+        }
+    }
+
+    /// The programs whose source, without the define, reads a field of the committed hit
+    /// outside `hit ? .. : ..` (which HLSL 2021 evaluates only on a hit) are the ones listed.
+    #[test]
+    fn the_programs_that_read_on_a_miss_are_the_listed_ones() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let mut found = Vec::new();
+        let mut arms = 0;
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path.file_name().unwrap().to_str().unwrap().to_owned();
+            if !name.ends_with(".hlsl") && !name.ends_with(".hlsli") {
+                continue;
+            }
+            let source = std::fs::read_to_string(&path).unwrap();
+            let mut reads = false;
+            for arm in source.split("#ifndef LARP_COMMITTED_GUARD").skip(1) {
+                arms += 1;
+                let arm = arm.split("#else").next().unwrap();
+                for line in arm.lines().map(|l| l.split("//").next().unwrap()) {
+                    for (at, _) in line.match_indices(".Committed") {
+                        let getter = &line[at + ".Committed".len()..];
+                        let defined = getter.starts_with("Status(") || getter.starts_with("RayT(");
+                        reads |= !defined && !line[..at].contains('?');
+                    }
+                }
+            }
+            if reads {
+                let hash = name.split('.').next().and_then(ReplacementHash::parse);
+                found.push(hash.unwrap_or_else(|| panic!("{name}: an include that reads on a miss")).0);
+            }
+        }
+        found.sort_unstable();
+        assert!(arms > found.len(), "the guarded arms were not found");
+        assert_eq!(found, READS_ON_A_MISS);
     }
 }
