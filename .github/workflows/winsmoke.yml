@@ -1,0 +1,53 @@
+# Throwaway: the published zip on a real Windows, never merged.
+name: Windows smoke
+on:
+  push:
+    branches: [winsmoke-dec22]
+permissions:
+  contents: read
+jobs:
+  launcher:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - name: The published zip, its checksum checked
+        shell: pwsh
+        run: |
+          $u = 'https://raw.githubusercontent.com/XcCVc/ViceLarp-releases/ce85f2f/latest/ViceLarp-f1092f2f.zip'
+          Invoke-WebRequest $u -OutFile new.zip
+          if ((Get-FileHash new.zip -Algorithm SHA256).Hash -ne '00b80712cce4961a12682b76ed11b0c7e3d858fb658abb8207fe7fc32d2a15ae') { throw 'checksum' }
+          Expand-Archive new.zip C:\Larp
+      - name: A software OpenGL (this runner has no card)
+        shell: pwsh
+        run: |
+          C:\msys64\usr\bin\pacman.exe -Sy --noconfirm mingw-w64-x86_64-mesa | Select-Object -Last 3
+          Get-ChildItem C:\msys64\mingw64\bin\opengl32.dll, C:\msys64\mingw64\bin\libgallium_wgl.dll | Format-Table Name, Length
+          Copy-Item C:\msys64\mingw64\bin\opengl32.dll C:\Larp\
+      - name: Every page, its picture and its rest
+        shell: pwsh
+        run: .github/winsmoke.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: winsmoke
+          path: C:\out
+  update:
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+      - name: The two published zips
+        shell: pwsh
+        run: |
+          Invoke-WebRequest 'https://raw.githubusercontent.com/XcCVc/ViceLarp-releases/661318b/latest/ViceLarp-06f90c74.zip' -OutFile C:\old.zip
+          Invoke-WebRequest 'https://raw.githubusercontent.com/XcCVc/ViceLarp-releases/ce85f2f/latest/ViceLarp-f1092f2f.zip' -OutFile C:\new.zip
+          Get-FileHash C:\old.zip, C:\new.zip -Algorithm SHA256 | Format-List Hash, Path
+      - name: The update, as the Tools page does it
+        shell: pwsh
+        env:
+          VICELARP_UPDATE_ZIPS: C:\old.zip;C:\new.zip
+        run: |
+          rustup toolchain install --no-self-update
+          cargo test --locked -p larpcity-launcher -- --ignored real_builds --nocapture
+          if ($LASTEXITCODE) { exit 1 }
