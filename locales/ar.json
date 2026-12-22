@@ -787,6 +787,7 @@
         "status.ditto_version_answers": "{0} يستجيب.",
         "status.dlss_answers": "DLSS يستجيب.",
         "status.exposure_active": "نشط: {0} EV (سطوع خطي {1}x).",
+        "status.fg_aside": "لا يولّد شيئًا الآن: قائمة أو شاشة تحميل أو إطارات بلا أداة رفع الدقة أو كاميرا. تُعرض إطارات اللعبة وحدها.",
         "status.fg_ditto_active": "يولّد DittoSR عدد {0} لكل إطار ({1}x).",
         "status.fg_dlss_active": "يولّد DLSS عدد {0} لكل إطار ({1}x).",
         "status.fg_fsr_active": "يولّد FSR عدد {0} لكل إطار ({1}x)، عبر {2}.",

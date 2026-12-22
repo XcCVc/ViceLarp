@@ -43,7 +43,8 @@ struct Recorder {
 
 static RECORDER: Mutex<Option<Recorder>> = Mutex::new(None);
 
-/// One of the title's frames reached the host's present, while the small panel shows.
+/// One of the title's frames reached the host's present, while the small panel shows; `presents`:
+/// [`super::perf::shown`] by then.
 pub(super) fn frame(presents: u64) {
     let mut held = RECORDER.lock().unwrap_or_else(|e| e.into_inner());
     // The size is read again under the lock that hiding the panel takes: a present that read it
@@ -104,22 +105,15 @@ impl Recorder {
         let screen = (presents - presents0) as f64 / secs;
         self.counts = (presents, now, 0);
         let lows = super::perf::frame_lows(self.minute.iter().map(|f| f.1));
-        let (times, _, amd, own_presents) = super::perf::generation();
+        let (times, _, amd) = super::perf::generation();
         let (_, height) = output();
         Snapshot {
             fps: title,
             frame_ms: if title > 0.0 { 1000.0 / title } else { 0.0 },
             low1_fps: lows.map_or(0.0, |[ms, _, _]| 1000.0 / f64::from(ms)),
             generation: (times, amd),
-            // `PRESENTS` tracks both NGX and Streamline actually presented generated frames;
-            // under AMD's swap chain our presents are the title's (the generated ones are its own).
-            screen_fps: if times > 1 && own_presents {
-                title * f64::from(times)
-            } else if times > 1 {
-                screen
-            } else {
-                title
-            },
+            // (Counted, whoever presents them ([`super::perf::shown`]): not the title's rate times what is asked.)
+            screen_fps: if times > 1 { screen } else { title },
             counted: lows.is_some(),
 
             height,

@@ -768,6 +768,7 @@
         "status.ditto_version_answers": "{0} aktywny.",
         "status.dlss_answers": "DLSS aktywny.",
         "status.exposure_active": "Aktywne: {0} EV ({1}x jasności liniowej).",
+        "status.fg_aside": "W tej chwili nie generuje żadnych: menu, ekran ładowania albo klatki bez skalera lub kamery. Widać tylko klatki gry.",
         "status.fg_ditto_active": "DittoSR generuje {0} na każdą klatkę ({1}x).",
         "status.fg_dlss_active": "DLSS generuje {0} na każdą klatkę ({1}x).",
         "status.fg_fsr_active": "FSR generuje {0} na każdą klatkę ({1}x), za pomocą {2}.",
