@@ -45,23 +45,23 @@ public static class Cl { [DllImport("user32.dll")] public static extern bool Cli
 '@
 $o = New-Object Cl+P; $null = [Cl]::ClientToScreen($p.MainWindowHandle, [ref]$o); "in front, page at $($o.X),$($o.Y)"
 function Click($x, $y) { $null = [In]::SetCursorPos($o.X + $x, $o.Y + $y); Start-Sleep -Milliseconds 150; [In]::mouse_event(2, 0, 0, 0, $z); Start-Sleep -Milliseconds 70; [In]::mouse_event(4, 0, 0, 0, $z) }
-# What a slow run that did not crash leaves behind, with this PC's names in it.
-New-Item -ItemType Directory -Force C:\Larp\logs | Out-Null
-$me = $env:USERNAME
-Set-Content C:\Larp\logs\play.log "INFO larp: game in C:\Users\$me\Games\x, on $env:COMPUTERNAME`n15.2 fps, 65.8 ms/frame (9.1 ms preparing; 61.0 ms on the GPU)"
-Set-Content C:\Larp\logs\play.prev.log 'the run before'; Set-Content C:\Larp\logs\freezes.txt 'freeze=1'
-Click 100 415; Start-Sleep 3
-foreach ($k in @(0x11, 0x1D, 0), @(0x4B, 0x25, 0), @(0x4B, 0x25, 2), @(0x11, 0x1D, 2)) { [In]::keybd_event([byte]$k[0], [byte]$k[1], $k[2], $z); Start-Sleep -Milliseconds 60 }
-Start-Sleep 2; [System.Windows.Forms.SendKeys]::SendWait('report'); Start-Sleep 2; Shot 'report-search'; [System.Windows.Forms.SendKeys]::SendWait('{ENTER}'); Start-Sleep 5
-Shot 'report-before'
-Click 996 404; Start-Sleep 8
-Shot 'report-after'
-$found = Get-ChildItem "$env:USERPROFILE\Downloads", C:\Larp\logs -Filter 'problems-*.zip' -ErrorAction SilentlyContinue | Select-Object -First 1
-if (!$found) { 'at report: NO ZIP'; exit 0 }
-"at report: $($found.FullName -replace $me, '<me>'), $($found.Length) bytes"
-Expand-Archive $found.FullName C:\rep
-Get-ChildItem C:\rep -Recurse -File | ForEach-Object { "at report, in the zip: $($_.FullName.Substring(7)) $($_.Length) bytes" }
-Get-Content C:\rep\logs\play.log | ForEach-Object { "at report, play.log says: $_" }
-"at report, this PC's names left in it: $(@(Get-ChildItem C:\rep -Recurse -File | Select-String -SimpleMatch $me, $env:COMPUTERNAME).Count)"
-$p.Refresh(); "still open: $(!$p.HasExited)"; $null = $p.CloseMainWindow(); Start-Sleep 5; "closes when asked: $($p.HasExited)"
+# The rows' middles in a window 1280 wide.
+$rows = @(0, 91, 161, 199, 269, 307, 345, 415, 453)
+foreach ($how in 'mouse', 'mouse after a rest') {
+  foreach ($i in 3, 6, 2, 8, 4, 7, 5, 1) {
+    if ($how -match 'rest') { Start-Sleep 14 } else { Start-Sleep -Milliseconds 900 }
+    $t = [Diagnostics.Stopwatch]::StartNew(); Click 100 $rows[$i]
+    "at $how -> $($names[$i-1]): $(Until $names[$i-1]), $([int]$t.ElapsedMilliseconds) ms with the press"
+  }
+}
+function Kept($tag) { "at $tag, launcher.ini: $((Select-String C:\Larp\launcher.ini -Pattern '^motion_blur=').Line)" }
+Kept 'first'
+Click 100 269; Start-Sleep 2; Click 470 375; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('blur'); Start-Sleep 3; Shot 'switch-before'
+Click 1206 481; Start-Sleep 4; Shot 'switch-after'; Kept 'switched on with the mouse'
+$null = $p.CloseMainWindow(); Start-Sleep 5; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
+Kept 'closed'
+$p = Start-Process C:\Larp\ViceLarp.exe -WorkingDirectory C:\Larp -PassThru; Start-Sleep 25
+Click 100 269; Start-Sleep 2; Click 470 375; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('blur'); Start-Sleep 3; Shot 'switch-next-start'; Kept 'opened again'
+Click 1206 481; Start-Sleep 4; Kept 'switched off with the mouse'
+$null = $p.CloseMainWindow(); Start-Sleep 5; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
 exit 0
