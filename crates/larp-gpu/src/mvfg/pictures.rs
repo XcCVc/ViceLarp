@@ -3,6 +3,9 @@
 //! software one), and what it wrote is read back and compared. Skipped where there is no device or no `D3DCompile`
 //! that takes the shader (Wine's).
 //!
+//! [`every_generated_picture_is_one_of_its_own_time_and_near_the_true_one`] holds a few small scenes to what they
+//! measured when it was written.
+//!
 //! `cargo test -p larp-gpu --lib -- --ignored --nocapture the_table_of_generated_pictures` prints the whole table.
 //! `MVFG_SHADER` names other shader files to measure in its place, separated by `;`, `MVFG_SCENES` the scenes (parts
 //! of their names, by `;`), `MVFG_ROWS` the pictures' rows (720), and `MVFG_PICTURES` a folder to write pictures to.
@@ -255,11 +258,19 @@ impl<'a> Generator<'a> {
         Generator { card, context, size, render, outputs }
     }
 
-    /// One frame of the title's, `each` generated to it; the card's time in ms.
-    fn frame(&self, given: &Inputs, jitter: [f32; 2], each: usize, reset: bool, how: Interface) -> f64 {
+    /// One frame of the title's, `each` generated to it; the card's time in ms, and whether it generated.
+    fn frame(
+        &self,
+        given: &Inputs,
+        (jitter, between): ([f32; 2], Between),
+        each: usize,
+        reset: bool,
+        how: Interface,
+    ) -> (f64, bool) {
         let bare = how == Interface::PutBack;
         let outputs = &self.outputs[..each];
-        self.card.run(|list| {
+        let mut made = false;
+        let ms = self.card.run(|list| {
             let frame = Frame {
                 depth: &given.depth,
                 vectors: &given.vectors,
@@ -269,19 +280,21 @@ impl<'a> Generator<'a> {
                 format: FORMAT,
                 render: self.render,
                 vectors_scale: [self.render[0] as f32, self.render[1] as f32],
+                jitter,
+                camera: Some(between),
                 planes: [FAR, NEAR],
                 depth_inverted: true,
                 reset,
                 bare,
             };
-            let _ = jitter;
-            self.context.generate(list, &frame).unwrap();
-            if bare {
+            made = self.context.generate(list, &frame).unwrap();
+            if bare && made {
                 let shared = self.context.shared;
                 interface_on(&self.card.device, shared, list, &given.picture, &given.bare, outputs, self.size, FORMAT)
                     .unwrap();
             }
-        })
+        });
+        (ms, made)
     }
 
     fn pictures(&self, each: usize) -> Vec<Picture> {
@@ -414,8 +427,11 @@ struct Measured {
 }
 
 fn measure(generator: &Generator, drawn: &Drawn, inputs: &[Inputs; 2], each: usize) -> Measured {
-    generator.frame(&inputs[0], JITTER[0], each, true, drawn.how);
-    let ms = generator.frame(&inputs[1], JITTER[1], each, false, drawn.how);
+    let moved = [0, 1].map(|i| (JITTER[i], drawn.scene.between(generator.size, i as f32)));
+    let (_, made) = generator.frame(&inputs[0], moved[0], each, true, drawn.how);
+    assert!(!made, "nothing is generated to the first frame");
+    let (ms, made) = generator.frame(&inputs[1], moved[1], each, false, drawn.how);
+    assert!(made);
     let made = generator.pictures(each);
     let of = each + 1;
     let mut m = Measured {
@@ -475,6 +491,67 @@ fn scenes(named: &str) -> Vec<(Scene, Interface)> {
             std::iter::once((s.clone(), Interface::InPicture)).chain(both.then_some((s, Interface::PutBack)))
         })
         .collect()
+}
+
+/// At every multiplier: each generated picture is near the true one (dB, per scene, a little under what it measured),
+/// nearer than either real frame or a blend of the two by far, lands at its own time, and moves on from the picture
+/// shown before it as far as the true one does.
+#[test]
+fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
+    const ROWS: u32 = 144;
+    let Some(card) = Card::new() else { return };
+    let Some(shared) = card.passes(SOURCE) else { return };
+    let (size, render) = sizes(ROWS);
+    let generator = Generator::new(&card, shared, size, render);
+    let all = 1..=MOST as usize;
+    for (name, how, floor, multipliers) in
+        [("driving, turn", Interface::InPicture, 33.5, all), ("interface", Interface::PutBack, 35.0, 3..=3)]
+    {
+        let scene = super::scenes::all().into_iter().find(|s| s.name == name).expect(name);
+        let drawn = Drawn::new(&scene, how, ROWS, &multipliers.clone().collect::<Vec<_>>(), 2);
+        let inputs = [0, 1].map(|i| Inputs::new(&card, &drawn.given[i], size, render));
+        for each in multipliers {
+            let m = measure(&generator, &drawn, &inputs, each);
+            let what = format!("{name} at {}x", each + 1);
+            println!("{what}: {:.2?} dB, late {:.2?}, moved {:.2}", m.whole, m.late, m.moved);
+            for (k, &made) in m.whole.iter().enumerate() {
+                let at = sixtieth(k + 1, each + 1);
+                let (truth, t) = (&drawn.truth[&at].picture, at as f32 / 60.0);
+                let [a, b] = [0, 1].map(|i| &drawn.given[i].picture);
+                let blend: Picture = a.iter().zip(b).map(|(a, b)| [0, 1, 2].map(|i| a[i] * (1.0 - t) + b[i] * t)).collect();
+                let without = psnr(a, truth, None).max(psnr(b, truth, None)).max(psnr(&blend, truth, None));
+                assert!(made > floor, "{what}, picture {}: {made} dB", k + 1);
+                assert!(made > without + 5.0, "{what}, picture {}: {made} dB, a copy or a blend {without}", k + 1);
+            }
+            assert!(most(&m.late) < 0.1, "{what}: shown steps from their times: {:?}", m.late);
+            assert!(m.moved > 0.85, "{what}: two shown pictures are {} as far apart as the true ones", m.moved);
+        }
+    }
+}
+
+/// After a cut there is no frame to generate from: nothing is, the pictures' textures keep what they had, and the
+/// generation says so. The frame after it is generated to as ever.
+#[test]
+fn a_cut_generates_nothing_and_says_so() {
+    const ROWS: u32 = 90;
+    let Some(card) = Card::new() else { return };
+    let Some(shared) = card.passes(SOURCE) else { return };
+    let (size, render) = sizes(ROWS);
+    let generator = Generator::new(&card, shared, size, render);
+    let scene = super::scenes::all().into_iter().find(|s| s.hud).expect("a scene with an interface");
+    let given = [0, 1].map(|i| Inputs::new(&card, &scene.given(size, render, i as f32, JITTER[i], 1), size, render));
+    let moved = [0, 1].map(|i| (JITTER[i], scene.between(size, i as f32)));
+    let frame = |i: usize, reset, how| generator.frame(&given[i], moved[i], 2, reset, how).1;
+    assert!(!frame(0, false, Interface::InPicture), "the first frame has none before it");
+    assert!(frame(1, false, Interface::InPicture));
+    let before = generator.pictures(2);
+    assert!(absolute(&before[0], &before[1]) > 0.05, "two pictures, not one twice");
+    assert!(!frame(0, true, Interface::InPicture), "a cut");
+    assert!(generator.pictures(2) == before, "the textures are left as they were");
+    assert!(frame(1, false, Interface::InPicture), "the frame after the cut");
+    assert!(generator.pictures(2) == before, "from the same two frames, the same pictures");
+    assert!(!frame(0, false, Interface::PutBack), "with the interface, then without it: the two are not mixed");
+    assert!(frame(1, false, Interface::PutBack));
 }
 
 #[test]

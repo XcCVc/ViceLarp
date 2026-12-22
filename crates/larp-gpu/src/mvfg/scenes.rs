@@ -40,9 +40,7 @@ const FOV: f32 = 0.87;
 /// What a surface is painted with.
 #[derive(Clone, Copy)]
 pub(super) enum Paint {
-    /// Mottled ground between two colors.
-    Ground(V3, V3),
-    /// A road along z with lines every 6 m, on such ground.
+    /// A road along z with lines every 6 m, on mottled ground.
     Road,
     /// A wall with windows.
     Wall(V3),
@@ -98,6 +96,8 @@ pub(super) struct Scene {
     /// The picture's brightness, and its noise in 8-bit units.
     pub light: f32,
     pub noise: f32,
+    /// How fast everything moved from the frame before A to A, as a share of its move from A to B.
+    pub before: f32,
 }
 
 /// The camera at a time: its place and axes (right, up, forward).
@@ -232,7 +232,6 @@ fn color(paint: Paint, hit: &Hit, foot: f32) -> V3 {
     };
     let ground = |a: V3, b: V3| mix(a, b, mottle(uv, 0.7, foot));
     let base = match paint {
-        Paint::Ground(a, b) => ground(a, b),
         Paint::Road => {
             let across = uv[0].abs();
             if across > 7.0 {
@@ -421,6 +420,23 @@ impl Scene {
         }
     }
 
+    /// The camera's move to the frame at `t` (0 or 1) from the one before, as the generator is given it.
+    pub(super) fn between(&self, size: [u32; 2], t: f32) -> super::Between {
+        let share = if t == 0.0 { self.before } else { 1.0 };
+        let views = [t - share, t].map(|t| View::new(&self.path, t, size[0] as f32 / size[1] as f32));
+        let map = |from: &View, to: &View| {
+            // Each axis of the other camera, through this one's axes, and the way between them.
+            let row = |axis: V3, wide: f32| {
+                let k = 1.0 / wide;
+                let of = |own: V3, wide: f32| dot(axis, own) * wide * k;
+                let way = dot(axis, sub(from.at, to.at)) * k;
+                [of(from.right, from.half[0]), of(from.up, from.half[1]), of(from.ahead, 1.0), way]
+            };
+            [row(to.right, to.half[0]), row(to.up, to.half[1]), row(to.ahead, 1.0)]
+        };
+        super::Between { to_before: map(&views[1], &views[0]), from_before: map(&views[0], &views[1]) }
+    }
+
     /// What the title gives of the frame at `t` (0 or 1), rendered at `render` with `jitter` (pixels of it).
     pub(super) fn given(&self, size: [u32; 2], render: [u32; 2], t: f32, jitter: [f32; 2], samples: u32) -> Given {
         let mut bare = self.picture(size, t, samples);
@@ -436,7 +452,9 @@ impl Scene {
         let mut picture = bare.clone();
         self.interface(&mut picture, size);
         let aspect = size[0] as f32 / size[1] as f32;
-        let (now, before) = (View::new(&self.path, t, aspect), View::new(&self.path, t - 1.0, aspect));
+        // (Before A everything moved `before` times as far.)
+        let share = if t == 0.0 { self.before } else { 1.0 };
+        let (now, before) = (View::new(&self.path, t, aspect), View::new(&self.path, t - share, aspect));
         let (w, h) = (render[0] as f32, render[1] as f32);
         let both = rows(render, |y, row| {
             for (x, out) in row.iter_mut().enumerate() {
@@ -446,7 +464,7 @@ impl Scene {
                 let was = match hit.id {
                     SKY => ray,
                     GROUND => sub(hit.at, before.at),
-                    id => sub(sub(add(now.at, scale(ray, hit.z)), self.bodies[id].moves), before.at),
+                    id => sub(sub(add(now.at, scale(ray, hit.z)), scale(self.bodies[id].moves, share)), before.at),
                 };
                 let (from, _) = before.place(was);
                 // Inverted depth: 1 at the near plane, 0 at the far one.
@@ -559,6 +577,7 @@ pub(super) fn all() -> Vec<Scene> {
         hud: false,
         light: 1.0,
         noise: 0.0,
+        before: 1.0,
     };
     let with = |name, change: &dyn Fn(&mut Scene)| {
         let mut s = Scene { name, ..base.clone() };
@@ -584,6 +603,11 @@ pub(super) fn all() -> Vec<Scene> {
         with("slow pan", &|s| s.path = still([0.0, turn(0.012)])),
         with("fast turn", &|s| s.path = still([-turn(0.035), turn(0.035)])),
         with("faster turn", &|s| s.path = still([-turn(0.07), turn(0.07)])),
+        with("turn begins", &|s| {
+            s.path = still([0.0, turn(0.07)]);
+            s.bodies.extend(person([0.35, 0.0, 3.2], [0.0; 3]));
+            s.before = 0.2;
+        }),
         with("mover", &|s| {
             s.path = still([0.0, turn(0.02)]);
             s.bodies.extend(car([-1.4, 0.0, 9.0], [0.75, 0.0, 0.0], [0.82, 0.60, 0.10]));

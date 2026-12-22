@@ -1581,6 +1581,17 @@ impl View {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
+    /// The camera's move from `before` to this one, as MVFG takes it.
+    fn since(&self, before: &View) -> crate::mvfg::Between {
+        // A point at `z` along the view is `(x z, y z, z a + b, z)` in clip space, `a` and `b` the projection's.
+        let map = |from: &View, to: &View| {
+            let m = from.clip_to_clip_of(to);
+            let (a, b) = (-from.to_clip[2][2], from.to_clip[3][2]);
+            [0, 1, 3].map(|j| [m[0][j], m[1][j], m[3][j] + a * m[2][j], b * m[2][j]].map(|v| v as f32))
+        };
+        crate::mvfg::Between { to_before: map(self, before), from_before: map(before, self) }
+    }
+
     /// The camera in the world: its right, up and forward axes and its
     /// position.
     fn axes(&self) -> [[f32; 3]; 4] {
@@ -3528,7 +3539,11 @@ fn queue_shown(
     // ([`fg_async`]; one generated frame, where the layer generates): the
     // list below copies its inputs and leaves our textures in its states,
     // and a compute list behind it generates ([`Presenting::run_compute`]).
-    let asynced = !amd_path && generator == Generator::Fsr && each == 1 && p.compute_queue.is_some() && fg_async();
+    let asynced = !amd_path && !reset && generator == Generator::Fsr && each == 1 && p.compute_queue.is_some() && fg_async();
+    // Whether pictures between the frame before and this one are generated: not where the generation starts anew. AMD's
+    // generator then copies the frame's own picture (`ffx_frameinterpolation.h`), and the layer's writes none: shown,
+    // they would be that picture again and again, counted as generated. The frame's own is shown alone.
+    let mut between = !(reset && matches!(generator, Generator::Fsr | Generator::Mvfg | Generator::Ditto));
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3643,13 +3658,18 @@ fn queue_shown(
                             format,
                             render: inputs.vectors_size,
                             vectors_scale: inputs.vectors_scale,
+                            jitter: inputs.jitter,
+                            camera: (!reset).then(|| view.since(&earlier)),
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                             bare: bare.is_some(),
                         };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
+                        match context.generate(list, &frame) {
+                            Ok(made) => between = made,
+                            Err(why) => failure = Some(why),
+                        }
+                        if let (None, Some(bare)) = (&failure, bare.filter(|_| between)) {
                             let generated = &pictures.generated[..pictures.generated.len().min(crate::mvfg::MOST as usize)];
                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
                                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -3810,10 +3830,12 @@ fn queue_shown(
     };
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    crate::host::frames_generated();
+    if between {
+        GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+        crate::host::frames_generated();
+    }
     if amd_path {
-        PROXY_GENERATED.fetch_add(u64::from(each), Relaxed);
+        PROXY_GENERATED.fetch_add(if between { u64::from(each) } else { 0 }, Relaxed);
         // The title's picture into the swap chain's buffer and presented,
         // here, under [`SHOWING`]: during that Present AMD's swap chain
         // generates the frame before it, and shows both at its own times
@@ -3848,6 +3870,12 @@ fn queue_shown(
         crate::hudless::held_by_generation(hudless.as_ref());
         COPIES_READ.store(Arc::as_ptr(&inputs.copies) as usize, Relaxed);
         p.batch = Some(batch);
+        drop(presenting);
+        WAITING.notify_one();
+        return true;
+    }
+    if !between {
+        p.waiting.push_back((now, Shown::Kept));
         drop(presenting);
         WAITING.notify_one();
         return true;
@@ -5033,6 +5061,30 @@ mod streamline_camera_tests {
         assert!((right[0] - 0.14f32.cos()).abs() < 1e-6 && (forward[2] + 0.14f32.cos()).abs() < 1e-6);
         assert_eq!(constants.to_clip[2][3], -1.0);
         assert_eq!((constants.near, constants.far), (NEAR, FAR));
+    }
+
+    #[test]
+    fn mvfg_is_given_where_a_point_was_and_how_far_away_it_was() {
+        // Far out in the world, as the title's cameras are.
+        let (earlier, now) = (view([2010.0, 32.0, -1505.0], 0.10), view([2010.6, 32.1, -1505.9], 0.14));
+        let between = now.since(&earlier);
+        // A point at rest in a camera's picture: its place, and its distance along the view.
+        let placed = |view: &View, point: [f64; 3]| {
+            let p = seen(view, point);
+            let away = (0..3).map(|j| (view.to_world[3][j] - point[j]) * view.to_world[2][j]).sum::<f64>();
+            [p[0], p[1], away]
+        };
+        for point in [[2012.0, 33.0, -1530.0], [2009.0, 30.4, -1509.0], [1990.0, 60.0, -1800.0]] {
+            let (was, is) = (placed(&earlier, point), placed(&now, point));
+            assert!(is[2] > 0.0, "the point is before the camera: {is:?}");
+            for (map, from, to) in [(between.to_before, is, was), (between.from_before, was, is)] {
+                let p = [from[0] * from[2], from[1] * from[2], from[2], 1.0];
+                let got = map.map(|row| (0..4).map(|k| f64::from(row[k]) * p[k]).sum::<f64>());
+                for (got, want) in [got[0] / got[2], got[1] / got[2], got[2]].into_iter().zip(to) {
+                    assert!((got - want).abs() < 1e-3 * want.abs().max(1.0), "{point:?}: {got} for {want}");
+                }
+            }
+        }
     }
 
     #[test]
