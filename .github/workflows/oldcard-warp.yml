@@ -20,9 +20,12 @@ jobs:
           shared-key: oldcard-warp
       - name: Pictures, native and emulated
         shell: bash
+        env:
+          LARP_WARP: "1"
         run: |
           set -o pipefail
           cargo test --locked -p larp-shader --lib -- --nocapture --test-threads=1 mesh_vs mesh_cs 2>&1 | tee mesh.txt
+          if grep -qE "skipped|nothing to compare with" mesh.txt; then echo "a picture test compared nothing"; exit 1; fi
       - name: The source digests
         shell: bash
         run: cargo test --locked -p larp-shader --test source_digests --test sources --test sources_completeness -- --test-threads=1
