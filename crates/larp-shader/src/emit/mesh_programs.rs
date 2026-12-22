@@ -3,7 +3,7 @@
 
 use super::bitcode::{Attr, Bin, Cast, Term, pred};
 use super::container::SigElement;
-use super::mesh_cs::TEST_EMULATE_MESH;
+use super::mesh_cs::{TEST_EMULATE_MESH, TEST_VIEWS_UNORDERED};
 use super::shader::Shader;
 use super::{EMULATED_BARYCENTRICS, EMULATED_CORNER, HostShader, lower, validator};
 use crate::native::{
@@ -271,6 +271,15 @@ pub fn emulating<T>(emulated: bool, f: impl FnOnce() -> T) -> T {
     let was = TEST_EMULATE_MESH.replace(Some(emulated));
     let t = f();
     TEST_EMULATE_MESH.set(was);
+    t
+}
+
+/// `f` with what is translated on this thread meant for a host with rasterizer ordered views or,
+/// `unordered`, without ([`super::views_unordered`]).
+pub fn unordered<T>(unordered: bool, f: impl FnOnce() -> T) -> T {
+    let was = TEST_VIEWS_UNORDERED.replace(Some(unordered));
+    let t = f();
+    TEST_VIEWS_UNORDERED.set(was);
     t
 }
 

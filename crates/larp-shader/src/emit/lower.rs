@@ -6641,6 +6641,9 @@ impl<'a> Lower<'a> {
             s.flags |= flags::EARLY_DEPTH;
         }
         s.ordered_views = super::by_hash::current_lowering().ordered_views;
+        when_mesh_emulated! {
+            s.ordered_views &= !super::mesh_cs::views_unordered();
+        }
         let insts = || p.blocks.iter().flat_map(|b| &b.insts);
         let writes_uavs = insts().any(|i| writes_uav(&i.fields, i.name()));
         // A compute program whose threads hand each other data through memory across its group

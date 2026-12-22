@@ -161,7 +161,7 @@ mesh_emulation_items! {
     mod mesh_vs;
     pub use mesh_cs::{
         MeshShape, SLOT_MESH_INDICES, SLOT_MESH_RECORDS, USER_MESH_OUTPUT, mesh_emulated, mesh_shape,
-        set_emulate_mesh,
+        set_emulate_mesh, set_views_unordered, views_unordered,
     };
     pub use mesh_vs::{MeshVertexStage, mesh_vertex_stage};
 }

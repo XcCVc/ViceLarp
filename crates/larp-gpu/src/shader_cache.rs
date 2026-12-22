@@ -248,6 +248,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
     // stage's key has the emulation's code in it.
     when_mesh_emulated! {
         hash_tagged(hash, b"opt", b"mesh_emulated", larp_shader::mesh_emulation_digest());
+        if larp_shader::emit::views_unordered() {
+            hash_tagged(hash, b"opt", b"views_unordered", &[1]);
+        }
     }
     if settings.host_is_intel {
         hash_tagged(hash, b"opt", b"host_intel", &[1]);

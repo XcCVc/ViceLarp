@@ -37,6 +37,21 @@ jobs:
           cargo test --locked -p larp-gpu --lib -- --ignored --nocapture --test-threads=1 list::mesh_run_tests 2>&1 | tee mesh-runs.txt
           if grep -q "skipped" mesh-runs.txt; then echo "nothing was compared"; exit 1; fi
           if grep -q "test result: ok. 0 passed" mesh-runs.txt; then echo "no test ran"; exit 1; fi
+      - name: The counts read back
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --include-ignored --nocapture --test-threads=1 mesh_counts 2>&1 | tee mesh-counts.txt
+          if grep -q "skipped" mesh-counts.txt; then echo "nothing was compared"; exit 1; fi
+          if grep -q "test result: ok. 0 passed" mesh-counts.txt; then echo "no test ran"; exit 1; fi
+      - name: The ordered flag and the same bytes
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-shader --lib -- --nocapture mesh ordered 2>&1 | tee mesh-shader.txt
+          if grep -q "test result: ok. 0 passed" mesh-shader.txt; then echo "no test ran"; exit 1; fi
       - name: Keys, gates and sources
         if: always()
         shell: bash

@@ -62,6 +62,8 @@ thread_local! {
     /// For tests on this thread: whether mesh programs become compute programs, whatever
     /// [`set_emulate_mesh`] said.
     pub(crate) static TEST_EMULATE_MESH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The same for [`set_views_unordered`].
+    pub(crate) static TEST_VIEWS_UNORDERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tells the translator that the host has no mesh shaders: mesh programs translated from now
@@ -77,6 +79,24 @@ pub fn mesh_emulated() -> bool {
         return on;
     }
     EMULATED.load(Ordering::Relaxed)
+}
+
+static VIEWS_UNORDERED: AtomicBool = AtomicBool::new(false);
+
+/// Tells the translator that a host without mesh shaders has no rasterizer ordered views
+/// either: it would refuse the pipelines of programs that declare some
+/// (`by_hash::ORDERED_VIEWS`), so none does. Their overlapping fragments then come in any order.
+pub fn set_views_unordered(on: bool) {
+    VIEWS_UNORDERED.store(on, Ordering::Relaxed);
+}
+
+/// What [`set_views_unordered`] said; counts only while [`mesh_emulated`].
+pub fn views_unordered() -> bool {
+    #[cfg(any(test, feature = "host"))]
+    if let Some(on) = TEST_VIEWS_UNORDERED.get() {
+        return on;
+    }
+    VIEWS_UNORDERED.load(Ordering::Relaxed)
 }
 
 /// What a group of such a program stores.

@@ -6,7 +6,8 @@
 //! longer makes. Here: under the core digest the table below was made at, by a translator
 //! without any gated code, programs of all four stages still translate to those bytes.
 
-use super::mesh_programs::{self as programs, KINDS, Pixel, element, emulating, lowered};
+use super::by_hash::{Lowering, enter_lowering};
+use super::mesh_programs::{self as programs, KINDS, Pixel, element, emulating, lowered, unordered};
 use crate::native::{
     ComputeIo, HwStage, NativeProgram, PsInput, ResourceType, RootParam, RootType, StageIo, Usage, UsedResource,
     VsInput, VsOutput,
@@ -119,6 +120,13 @@ fn compute() -> Vec<u8> {
         0x80 << 24 | 2 << 16 | 1 << 8 | 2,
         S_ENDPGM,
     ];
+    let (layout, table) = stored_to();
+    let io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [64, 1, 1] });
+    lowered(&native(HwStage::Cs, layout, vec![table], io, &code), Vec::new(), Vec::new(), Vec::new(), 0).dxil
+}
+
+/// Four root constants and a table whose first entry is a raw buffer the program writes.
+fn stored_to() -> (Vec<RootParam>, UsedResource) {
     let table = UsedResource {
         kind: ResourceType::Uav,
         root: RootType::Table,
@@ -129,9 +137,35 @@ fn compute() -> Vec<u8> {
         user_data: 4,
         slot: 1,
     };
-    let layout = vec![parameter(RootType::Constants, 4, 0, 0), parameter(RootType::Table, 1, 4, 1)];
-    let io = StageIo::Cs(ComputeIo { rsrc2: 5 << 1 | 1 << 15, threads: [64, 1, 1] });
-    lowered(&native(HwStage::Cs, layout, vec![table], io, &code), Vec::new(), Vec::new(), Vec::new(), 0).dxil
+    (vec![parameter(RootType::Constants, 4, 0, 0), parameter(RootType::Table, 1, 4, 1)], table)
+}
+
+/// A pixel program that stores a root constant to a raw buffer, its views rasterizer ordered on
+/// the console or not.
+fn storing_pixel(ordered: bool) -> Vec<u8> {
+    let _lowering = enter_lowering(Lowering { ordered_views: ordered, ..Lowering::default() });
+    let code = [
+        0xBE85_0380,                               // s_mov_b32 s5, 0
+        0x3D << 26 | 0x02 << 18 | 8 << 6 | 4 >> 1, // s_load_dwordx4 s[8:11], s[4:5], 0
+        125 << 25,
+        0x7E00_0200 | 2 << 17,                     // v_mov_b32 v2, s0
+        0x38 << 26 | 0x1C << 18,                   // buffer_store_dword v2, s[8:11], 0
+        0x80 << 24 | 2 << 16 | 2 << 8,
+        0xF800_180F,                               // exp mrt0 v2, v2, v2, v2 done vm
+        0x0202_0202,
+        S_ENDPGM,
+    ];
+    let (layout, table) = stored_to();
+    let io = StageIo::Ps {
+        inputs: Vec::new(),
+        input_addr: 1 << 1,
+        db_shader_control: 0,
+        cb_shader_mask: 0xF,
+        patches: Vec::new(),
+    };
+    let target = super::container::SigElement { usage: 15, ..element("SV_Target", 16, 0, 0) };
+    let n = native(HwStage::Ps, layout, vec![table], io, &code);
+    lowered(&n, vec![element("SV_Position", 3, 4, 0)], vec![target], Vec::new(), 0).dxil
 }
 
 /// Every program's name and bytes, with the switch off.
@@ -178,4 +212,19 @@ fn the_bytes_are_the_same_after_translations_with_the_emulation() {
         assert_ne!(programs::mesh(kind, true).dxil, programs::mesh(kind, false).dxil);
     }
     assert!(before == all());
+}
+
+/// A program of ordered views declares them on every host but one that has neither mesh shaders
+/// nor such views, whatever the switch says elsewhere; there it is the program without the rule.
+#[test]
+fn ordered_views_are_left_out_only_where_the_emulated_host_has_none() {
+    let made = |emulated: bool, without: bool, ordered: bool| {
+        emulating(emulated, || unordered(without, || storing_pixel(ordered)))
+    };
+    let (ordered, plain) = (made(false, false, true), made(false, false, false));
+    assert!(ordered != plain);
+    assert!(made(false, true, true) == ordered, "with mesh shaders the switch says nothing");
+    assert!(made(true, false, true) == ordered, "an emulated host that has them");
+    assert!(made(true, true, true) == plain);
+    assert!(made(true, true, false) == plain);
 }

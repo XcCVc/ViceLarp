@@ -4604,6 +4604,16 @@ fn mesh_emulation(supported: Option<bool>, model: bool, allowed: bool) -> bool {
     allowed && model && supported == Some(false)
 }
 
+/// Whether the device has rasterizer ordered views; `None` if the query failed.
+fn ordered_views_supported(device: &ID3D12Device) -> Option<bool> {
+    let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
+    // SAFETY: a plain query into a struct of its size.
+    let asked = unsafe {
+        device.CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS, (&raw mut options).cast(), size_of_val(&options) as u32)
+    };
+    asked.is_ok().then(|| options.ROVsSupported.as_bool())
+}
+
 /// Whether the device runs shader model 6.6.
 fn shader_model_6_6(device: &ID3D12Device) -> bool {
     let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
@@ -5430,6 +5440,14 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         larp_shader::emit::set_emulate_mesh(emulate);
+        let unordered = emulate && ordered_views_supported(&device) == Some(false);
+        if unordered {
+            tracing::warn!(
+                "host device: no rasterizer ordered views either: overlapping parts of characters' see-through \
+                 clothes may flicker"
+            );
+        }
+        larp_shader::emit::set_views_unordered(unordered);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
