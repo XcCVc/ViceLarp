@@ -23,26 +23,41 @@ $p = Start-Process C:\Larp\ViceLarp.exe -WorkingDirectory C:\Larp -PassThru
 Start-Sleep 45
 if ($p.HasExited) { "the launcher closed: $($p.ExitCode)"; Shot 'closed'; exit 1 }
 "window: '$($p.MainWindowTitle)' $($p.MainWindowHandle)"
-$names = 'play', 'mods', 'runs', 'graphics', 'controls', 'language', 'tools', 'about'
-for ($i = 1; $i -le 8; $i++) {
-  $null = $ws.AppActivate($p.Id); Start-Sleep -Milliseconds 400
-  [System.Windows.Forms.SendKeys]::SendWait("^$i"); Start-Sleep 3
-  Shot "$i-$($names[$i-1])"
-  $moving = Rest $p 5; Start-Sleep 25
-  "$($names[$i-1]): $moving% just used, $(Rest $p 10)% of one core at rest"
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class In {
+  [DllImport("user32.dll")] public static extern void keybd_event(byte k, byte s, uint f, UIntPtr e);
+  [DllImport("user32.dll")] public static extern void mouse_event(uint f, uint x, uint y, uint d, UIntPtr e);
+  [DllImport("user32.dll")] public static extern bool SetCursorPos(int x, int y);
+  [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out R r);
+  [DllImport("user32.dll")] public static extern IntPtr GetForegroundWindow();
+  public struct R { public int L, T, Rt, B; }
 }
-$p.Refresh(); "memory: $([math]::Round($p.WorkingSet64/1MB)) MB, handles $($p.HandleCount), threads $($p.Threads.Count)"
-foreach ($blur in 'as shipped', 'on') {
-  if ($blur -eq 'on') {
-    $null = $p.CloseMainWindow(); Start-Sleep 4; if (!$p.HasExited) { "still open"; $p.Kill(); Start-Sleep 1 }
-    (Get-Content C:\Larp\launcher.ini) -replace '^motion_blur=.*', 'motion_blur=1' | Set-Content C:\Larp\launcher.ini
-    $p = Start-Process C:\Larp\ViceLarp.exe -WorkingDirectory C:\Larp -PassThru; Start-Sleep 25
+'@
+$names = 'Play', 'Mods', 'Runs', 'Graphics', 'Controls', 'Language', 'Tools', 'About'
+function Page { $p.Refresh(); ($p.MainWindowTitle -split ' - ')[0] }
+function Until($want) { $t = [Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt 6) { if ((Page) -eq $want) { return "$([int]$t.ElapsedMilliseconds) ms" }; Start-Sleep -Milliseconds 15 }; "MISSED (still $(Page))" }
+$z = [UIntPtr]::Zero
+$null = $ws.AppActivate($p.Id); Start-Sleep 2; "in front: $([In]::GetForegroundWindow() -eq $p.MainWindowHandle)"
+foreach ($how in 'fast keys', 'human keys', 'human keys after a rest', 'mouse', 'mouse after a rest') {
+  $r = New-Object In+R; $null = [In]::GetWindowRect($p.MainWindowHandle, [ref]$r)
+  foreach ($i in 3, 6, 2, 8, 4, 7, 5, 1) {
+    if ($how -match 'rest') { Start-Sleep 14 } else { Start-Sleep -Milliseconds 900 }
+    if ($how -match 'mouse') {
+      # The sidebar's rows, measured on the pictures at 100%.
+      $y = @(0, 95, 131, 151, 187, 207, 226, 263, 282)[$i]
+      $null = [In]::SetCursorPos($r.L + 90, $r.T + [int](($y - 31) * 1.29)); Start-Sleep -Milliseconds 120
+      [In]::mouse_event(2, 0, 0, 0, $z); Start-Sleep -Milliseconds 70; [In]::mouse_event(4, 0, 0, 0, $z)
+    } else {
+      $hold = if ($how -eq 'fast keys') { 0 } else { 60 }
+      [In]::keybd_event(0x11, 0x1D, 0, $z); Start-Sleep -Milliseconds $hold
+      [In]::keybd_event([byte](0x30 + $i), [byte]($i + 1), 0, $z); Start-Sleep -Milliseconds $hold
+      [In]::keybd_event([byte](0x30 + $i), [byte]($i + 1), 2, $z); Start-Sleep -Milliseconds $hold
+      [In]::keybd_event(0x11, 0x1D, 2, $z)
+    }
+    "at $how -> $($names[$i-1]): $(Until $names[$i-1])"
   }
-  $null = $ws.AppActivate($p.Id); Start-Sleep -Milliseconds 400
-  [System.Windows.Forms.SendKeys]::SendWait('^1'); Start-Sleep 2; [System.Windows.Forms.SendKeys]::SendWait('{F5}'); Start-Sleep 15
-  Shot "play-pressed-$($blur -replace ' ', '-')"; Inis "blur $blur"
 }
-$p.Refresh(); if ($p.HasExited) { "closed by itself: $($p.ExitCode)" } else { $null = $p.CloseMainWindow(); Start-Sleep 4; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() } }
-Get-WinEvent -FilterHashtable @{ LogName = 'Application'; ProviderName = 'Application Error' } -ErrorAction SilentlyContinue | Where-Object Message -match 'ViceLarp|larp' | Select-Object -First 3 -ExpandProperty Message
-Copy-Item C:\Larp\logs $out\logs -Recurse -ErrorAction SilentlyContinue; Copy-Item C:\Larp\launcher.ini $out -ErrorAction SilentlyContinue
+Shot 'end'
+$null = $p.CloseMainWindow(); Start-Sleep 4; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
 exit 0
