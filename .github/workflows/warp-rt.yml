@@ -27,17 +27,19 @@ jobs:
           c $D/trace.hlsl -Fo warp-dxil/trace-plain.dxil
           c $D/trace.hlsl -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-guard.dxil
           c $D/trace.hlsl -DONLY_STATUS -Fo warp-dxil/trace-hits.dxil
-          i=0
-          for d in "-DNO_SKIP" "-DNO_CULL" "-DNO_NAN" "-DNO_ABORT" "-DNO_CANDIDATE" "-DALWAYS" "-DALWAYS -DNO_SKIP" "-DALWAYS -DNO_CULL" "-DALWAYS -DNO_SKIP -DNO_CULL" "-DALWAYS -DNO_CANDIDATE" "-DALWAYS -DNO_ABORT" "-DALWAYS -DNO_SKIP -DNO_CULL -DNO_ABORT -DNO_CANDIDATE -DNO_NAN"; do
-            c $D/trace.hlsl $d -Fo warp-dxil/trace-p$i.dxil
-            c $D/trace.hlsl $d -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-g$i.dxil
-            c $D/trace.hlsl $d -DONLY_STATUS -Fo warp-dxil/trace-s$i.dxil
-            echo "SHADER $i: $d"; i=$((i+1))
+          one() { c $D/least.hlsl "${@:2}" -Fo warp-dxil/trace-$1.dxil; }
+          one few -DFEW
+          one all
+          one some -DSOME
+          one mask -DSOME_MASK
+          one tmax -DSOME_TMAX
+          one skip -DSKIP
+          one cull -DCULL
+          one cand -DCANDIDATE
+          for v in "x" "k -DSKIP -DCULL" "c -DSKIP -DCULL -DCANDIDATE" "s -DSOME" "a -DSKIP -DCULL -DCANDIDATE -DSOME" "n -DNO_INSTANCE"; do
+            set -- $v
+            one g$1 -DREAD_GUARDED "${@:2}"; one p$1 -DREAD_PLAIN "${@:2}"
           done
-          c $D/least.hlsl -Fo warp-dxil/trace-least.dxil
-          c $D/least.hlsl -DOPAQUE -Fo warp-dxil/trace-leastopaque.dxil
-          "$DXC" -nologo -T cs_6_5 -E main -DOPAQUE $D/least.hlsl -Fo warp-dxil/trace-least65.dxil
-          "$DXC" -nologo -T cs_6_5 -E main -DOPAQUE -DGROUP=1 $D/least.hlsl -Fo warp-dxil/trace-least1.dxil
           c $D/instances.hlsl -Fo warp-dxil/instances.dxil
           # (the software adapter has no waves of 32: the attribute goes, the code stays)
           mkdir -p warp-src && cp shaders/replace/*.hlsli warp-src/
@@ -52,8 +54,8 @@ jobs:
         run: |
           export WARP_DXIL="$(cygpath -w "$PWD/warp-dxil")" SHADER_REPLACE="$(cygpath -w "$PWD/warp-dxil/replace")"
           cargo test --locked -p larp-gpu --test warp_rt --no-run
-          for c in $(for i in 0 1 2 3 4 5 6 7 8 9 10 11; do echo "s$i,split g$i,split p$i,split p$i+g$i"; done); do
+          for c in few all some mask tmax skip cull cand gx px px+gx gk pk pk+gk gc pc pc+gc gs ps ps+gs ga pa pa+ga gn pn pn+gn all,cpu; do
             CASE=$c cargo test --locked -q -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 one_case > case.txt 2>&1 && echo "RESULT $c passed" || echo "RESULT $c failed"
-            grep -E "CASE|compacted|panicked|exit code|HRESULT|left|right" case.txt | cut -c1-300 || true
+            grep -E "CASE|exit code|the two forms" case.txt | cut -c1-300 || true
           done
           cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 both_builds
