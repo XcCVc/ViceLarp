@@ -1,4 +1,4 @@
-# The picture table of MVFG on Windows' software card. Not for the main branch.
+# Pictures of one scene from two generators. Not for the main branch.
 name: WARP frame generation
 on:
   push:
@@ -8,44 +8,34 @@ permissions:
 jobs:
   pictures:
     runs-on: windows-latest
-    timeout-minutes: 75
+    timeout-minutes: 40
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { what: a, scenes: "still;slow pan;fast turn;faster turn" }
-          - { what: b, scenes: "turn begins;mover;hole;posts" }
-          - { what: c, scenes: "leaving;driving" }
-          - { what: d, scenes: "on foot;glass;interface" }
-          - { what: e, scenes: "dot;from above;night" }
+          - { what: old, ref: cc514456ed8059ec59402a1897b6c3617981a4c3 }
+          - { what: new, ref: 5f3d5d44d934ad8c356273f7bc8126ddbcaed7b9 }
     steps:
       - uses: actions/checkout@v4
         with:
           persist-credentials: false
+          ref: ${{ matrix.ref }}
       - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: warp-fg
-          cache-on-failure: true
-      - name: Build
-        run: |
-          cargo test --locked -p larp-gpu --lib --no-run --config "profile.dev.package.larp-gpu.opt-level=1"
-      - name: The tests that run in every build
-        if: matrix.what == 'e'
-        run: |
-          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg::
-      - name: The table
+          save-if: false
+      - name: The pictures
         shell: bash
         env:
-          MVFG_SHADER: "src/was.hlsl;src/shifted.hlsl;src/mvfg.hlsl"
+          MVFG_ROWS: "720"
+          MVFG_SCENES: "from above;mover"
         run: |
           mkdir -p out
+          export MVFG_PICTURES="$(cygpath -w "$PWD/out")"
           set -o pipefail
-          table() { MVFG_SCENES="$1" MVFG_ROWS=$2 cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --ignored --nocapture the_table_of_generated_pictures | tee out/$3.txt; }
-          if [ ${{ matrix.what }} = e ]; then table "dot;from above" 144 small; fi
-          table "${{ matrix.scenes }}" 720 table
+          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --ignored --nocapture the_table_of_generated_pictures | tee out/table.txt
       - uses: actions/upload-artifact@v4
-        if: always()
         with:
-          name: tables-${{ matrix.what }}
+          name: seen-${{ matrix.what }}
           path: out

@@ -125,14 +125,12 @@ float2 follow(int2 o, float4 a)
     const float2 swept = (float2(stood.x, -stood.y) / max(stood.z, 1e-3) * 0.5 + 0.5 - at) * float2(rszA);
     if (length(swept) > 2.0 && length(a.xy) < 0.25 * length(swept) + 0.7)
         return a.xy * float2(rsz) / float2(rszA);
-    // the way it went itself, in the camera's axes: none up or down, which gives how far away it was. Where that gives
-    // nothing (about at the eye's height, or it does go up or down) it was as far away as it is, and went as it was seen
-    // to on the screen: someone on the ground seen from above goes up and down in it.
+    // the way it went itself, in the camera's axes: none up or down
     float dz = abs(s.y) > 0.1 ? stood.z - stood.y / s.y : 0.0;
     dz = abs(dz) < 0.15 * z ? dz : 0.0;
-    float3 way = float3(stood.x - s.x * (stood.z - dz), stood.y - s.y * (stood.z - dz), dz);
+    float3 way = float3(stood.x - s.x * (stood.z - dz), 0.0, dz);
     // under half a render pixel: it stands still
-    if (all(abs(way.xy) / max(stood.z, 1e-3) * float2(rszA) < 1.0) && abs(dz) < 0.02 * z)
+    if (abs(way.x) / max(stood.z, 1e-3) * float(rszA.x) < 1.0 && abs(dz) < 0.02 * z)
         way = float3(0.0, 0.0, 0.0);
     for (int k = 0; k < 2; ++k)
         way = float3(dot(toB[0].xyz, way), dot(toB[1].xyz, way), dot(toB[2].xyz, way));
