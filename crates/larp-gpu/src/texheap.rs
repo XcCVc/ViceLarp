@@ -475,8 +475,9 @@ pub(crate) fn title_piece(
     )
 }
 
-/// The plain description of `d` (no sampler feedback region), for the size queries.
-fn plain_desc(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
+/// The plain description of `d` (no sampler feedback region), for the size
+/// queries and the creation calls that take no layout.
+pub(crate) fn plain_desc(d: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1) -> D3D12_RESOURCE_DESC {
     D3D12_RESOURCE_DESC {
         Dimension: d.Dimension,
         Alignment: d.Alignment,

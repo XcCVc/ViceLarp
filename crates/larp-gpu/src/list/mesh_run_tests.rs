@@ -15,6 +15,7 @@ use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R
 use windows::core::{IUnknown, Interface};
 
 use super::*;
+use crate::barriers::legacy;
 use crate::draw::meshemu::test_support::*;
 use crate::draw::meshemu::{At, RUNS, Runs, order};
 use crate::host::Host;
@@ -146,6 +147,24 @@ impl Target {
         execute_indirect(this, signature, records, buffer, offsets.0, counter, offsets.1);
     }
 
+    /// The buffer of arguments is memory the GPU owns: what a shader or a copy on the card writes.
+    fn is_the_gpus(&self) {
+        let (at, bytes) = resource::buffer_bytes(self.arguments.as_raw().cast_const().cast()).expect("a buffer");
+        assert!(
+            crate::regions::owned(at as usize, bytes as usize) || crate::regions::take(at as usize, bytes as usize)
+        );
+    }
+
+    /// Two indirect draws, of records 0 and 1, whose mesh program reads its tint at [`TINT`].
+    fn two_reading(&self, this: This) {
+        set_pipeline(this, reading());
+        constants(this, full(0.0));
+        state::graphics_view(this, u32::from(READ_SLOT), self.record_at(TINT));
+        for i in 0..2 {
+            self.draws(this, i, 1, None);
+        }
+    }
+
     fn handle(&self) -> u64 {
         self.view.as_ptr() as u64
     }
@@ -154,6 +173,11 @@ impl Target {
     fn set(&self, this: This) {
         clear_rtv(this, self.handle(), &[0.0; 4], 0, std::ptr::null());
         state::targets(this, 1, &self.handle(), 0, std::ptr::null());
+        self.view(this);
+    }
+
+    /// The viewport and the topology it is drawn into with.
+    fn view(&self, this: This) {
         let size = SIZE as f32;
         state::viewports(this, 1, &D3D12_VIEWPORT { Width: size, Height: size, MaxDepth: 1.0, ..Default::default() });
         state::scissors(this, 1, &RECT { left: 0, top: 0, right: SIZE as i32, bottom: SIZE as i32 });
@@ -161,12 +185,25 @@ impl Target {
     }
 
     fn picture(&self, host: &Host) -> Picture {
+        const DRAWN: u32 = D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32;
+        const COPIED: u32 = D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32;
         let list = host.new_list().expect("a host list");
-        list.uses(self.owner.as_raw().cast(), &self.texture, D3D12_RESOURCE_STATE_COPY_SOURCE.0 as u32);
+        let raw: This = self.owner.as_raw().cast_const().cast();
+        crate::barriers::title_transition(&list, raw as usize, u32::MAX, DRAWN, COPIED);
+        list.uses(raw, &self.texture, COPIED);
         let picture = copied(host, &list, &self.texture.texture);
+        crate::barriers::title_transition(&list, raw as usize, u32::MAX, COPIED, DRAWN);
         list.close();
         host.execute(&[&list]);
         picture()
+    }
+}
+
+impl Drop for Target {
+    fn drop(&mut self) {
+        if let Some((at, _)) = resource::buffer_bytes(self.arguments.as_raw().cast_const().cast()) {
+            crate::regions::untake(at as usize);
+        }
     }
 }
 
@@ -309,16 +346,22 @@ type Record = fn(This, &Target, &mut Memory);
 struct Scene {
     name: &'static str,
     record: Record,
-    whole: Option<[u64; 4]>,
+    /// What the title records into another list of the same submission.
+    then: Option<Record>,
+    whole: Option<Whole>,
     /// The picture is another if nothing ends the runs.
     ends: bool,
 }
 
-const fn scene(name: &'static str, record: Record, whole: Option<[u64; 4]>, ends: bool) -> Scene {
-    Scene { name, record, whole, ends }
+/// Dispatches, waits, draws and host lists more than one of a scene in runs; and its waits and
+/// lists without enhanced barriers, where the first draw of a run is behind a cut as well.
+type Whole = ([u64; 4], [u64; 2]);
+
+const fn scene(name: &'static str, record: Record, whole: Option<Whole>, ends: bool) -> Scene {
+    Scene { name, record, then: None, whole, ends }
 }
 
-const SCENES: [Scene; 19] = [
+const SCENES: [Scene; 20] = [
     scene(
         "one draw",
         |this, target, _| {
@@ -327,7 +370,7 @@ const SCENES: [Scene; 19] = [
             constants(this, full(1.0));
             state::dispatch_mesh(this, 3, 1, 1);
         },
-        Some([1, 2, 1, 0]),
+        Some(([1, 2, 1, 0], [2, 1])),
         false,
     ),
     scene(
@@ -340,7 +383,7 @@ const SCENES: [Scene; 19] = [
                 state::dispatch_mesh(this, 1 + i % 4, 1, 1);
             }
         },
-        Some([200, 3, 200, 1]),
+        Some(([200, 3, 200, 1], [2, 1])),
         false,
     ),
     scene(
@@ -354,7 +397,7 @@ const SCENES: [Scene; 19] = [
                 state::dispatch_mesh(this, 4 - i % 3, 1, 1);
             }
         },
-        Some([9, 3, 9, 1]),
+        Some(([9, 3, 9, 1], [2, 1])),
         false,
     ),
     scene(
@@ -377,7 +420,7 @@ const SCENES: [Scene; 19] = [
                 }
             }
         },
-        Some([6, 3, 6, 1]),
+        Some(([6, 3, 6, 1], [2, 1])),
         false,
     ),
     scene(
@@ -452,7 +495,7 @@ const SCENES: [Scene; 19] = [
                 state::dispatch_mesh(this, 4 - i % 4, 1, 1);
             }
         },
-        Some([6, 3, 6, 1]),
+        Some(([6, 3, 6, 1], [2, 1])),
         false,
     ),
     scene(
@@ -509,7 +552,7 @@ const SCENES: [Scene; 19] = [
                 state::dispatch_mesh(this, i % 3, 1, 1);
             }
         },
-        Some([4, 3, 4, 1]),
+        Some(([4, 3, 4, 1], [2, 1])),
         false,
     ),
     scene(
@@ -520,7 +563,7 @@ const SCENES: [Scene; 19] = [
             constants(this, full(1.0));
             target.indirect(this, 0, &[3]);
         },
-        Some([2, 3, 1, 0]),
+        Some(([2, 3, 1, 0], [3, 2])),
         false,
     ),
     scene(
@@ -534,7 +577,7 @@ const SCENES: [Scene; 19] = [
             }
         },
         // (Four times what they ask for is more than one arena of the tests.)
-        Some([400, 10, 200, 4]),
+        Some(([400, 10, 200, 4], [8, 4])),
         false,
     ),
     scene(
@@ -556,7 +599,7 @@ const SCENES: [Scene; 19] = [
                 }
             }
         },
-        Some([32, 5, 12, 2]),
+        Some(([32, 5, 12, 2], [4, 2])),
         false,
     ),
     scene(
@@ -573,7 +616,7 @@ const SCENES: [Scene; 19] = [
                 }
             }
         },
-        Some([14, 5, 9, 2]),
+        Some(([14, 5, 9, 2], [4, 2])),
         false,
     ),
     scene(
@@ -591,7 +634,7 @@ const SCENES: [Scene; 19] = [
                 }
             }
         },
-        Some([12, 5, 6, 2]),
+        Some(([12, 5, 6, 2], [4, 2])),
         false,
     ),
     scene(
@@ -645,7 +688,48 @@ const SCENES: [Scene; 19] = [
         None,
         true,
     ),
+    // One buffer of the GPU's in one submission: written by shaders, read as arguments and by the
+    // mesh program, and then copied into on the card and read as both again.
+    Scene {
+        then: Some(|this, target, memory| {
+            state::targets(this, 1, &target.handle(), 0, std::ptr::null());
+            target.view(this);
+            let copy = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+            for reads in [MESH_READS, ARGUMENT_READS] {
+                buffer_barrier(this, reads, copy);
+            }
+            copy_memory(this, target.record_at(0), memory.at(4096), 4, 0);
+            copy_memory(this, target.record_at(TINT), memory.at(4100), 4, 0);
+            for reads in [MESH_READS, ARGUMENT_READS] {
+                buffer_barrier(this, copy, reads);
+            }
+            target.two_reading(this);
+        }),
+        ..scene(
+            "arguments and what is read, written and copied",
+            |this, target, memory| {
+                target.set(this);
+                target.is_the_gpus();
+                let (from, compute) = (memory.write(4096, &[0, 0]), writing());
+                // What the second list copies: two groups, and another tint.
+                write_between(this, compute, from, 2, MESH_READS);
+                write_between(this, compute, from + 4, 9f32.to_bits(), MESH_READS);
+                for (i, groups) in [(0, 4), (1, 1)] {
+                    for (word, value) in [(0, groups), (1, 1), (2, 1)] {
+                        write_between(this, compute, target.record_at(i) + 4 * word, value, ARGUMENT_READS);
+                    }
+                }
+                write_by_compute(this, compute, target.record_at(TINT), 3.0);
+                target.two_reading(this);
+            },
+            None,
+            false,
+        )
+    },
 ];
+
+/// The place among the records of what [`reading`] reads there.
+const TINT: u32 = 256;
 
 /// What a frame of a scene was.
 struct Drawn {
@@ -684,13 +768,31 @@ impl Title {
         step: std::time::Duration,
         record: impl FnOnce(This, &Target, &mut Memory),
     ) -> Drawn {
+        self.frame_of(host, step, record, None)
+    }
+
+    /// [`Title::frame`] of two lists, if there is a second.
+    fn frame_of(
+        &mut self,
+        host: &Host,
+        step: std::time::Duration,
+        record: impl FnOnce(This, &Target, &mut Memory),
+        then: Option<Record>,
+    ) -> Drawn {
         let (before, lost) = (counts(), counted(What::Lost));
         order::taken();
-        let list = recorded(|this| {
-            state::heaps(this, 1, &self.heap.as_raw().cast_const().cast());
+        let heap = self.heap.as_raw().cast_const().cast();
+        let mut lists = vec![recorded(|this| {
+            state::heaps(this, 1, &heap);
             record(this, &self.target, &mut self.memory);
-        });
-        let ran = submitted(host, &[list]);
+        })];
+        lists.extend(then.map(|then| {
+            recorded(|this| {
+                state::heaps(this, 1, &heap);
+                then(this, &self.target, &mut self.memory);
+            })
+        }));
+        let ran = submitted(host, &lists);
         self.now += step;
         let mut places = mesh_counts::test_support::frame_at(self.now);
         places.sort_unstable();
@@ -717,11 +819,16 @@ const STEP: std::time::Duration = std::time::Duration::from_millis(16);
 
 /// The last of `frames` frames of `record`, before which nothing is known of its indirect draws.
 fn drawn(host: &Host, record: Record, frames: u32) -> Drawn {
+    drawn_of(host, (record, None), frames)
+}
+
+/// [`drawn`] of two lists, if there is a second.
+fn drawn_of(host: &Host, (record, then): (Record, Option<Record>), frames: u32) -> Drawn {
     let mut title = Title::new();
     for _ in 1..frames {
-        title.frame(host, STEP, record);
+        title.frame_of(host, STEP, record, then);
     }
-    title.frame(host, STEP, record)
+    title.frame_of(host, STEP, record, then)
 }
 
 fn with_runs<T>(runs: Runs, f: impl FnOnce() -> T) -> T {
@@ -746,7 +853,8 @@ fn runs_of_mesh_draws_give_the_same_picture_as_draws_one_by_one() {
         return;
     };
     let mut wrong = Vec::new();
-    for Scene { name: scene, record, whole, ends } in SCENES {
+    for Scene { name: scene, record, then, whole, ends } in SCENES {
+        let record = (record, then);
         let mut lacking = Vec::new();
         let mut say = |how: &str, d: &Drawn| {
             let [dispatches, waits, draws, bytes, _] = d.counts;
@@ -761,17 +869,17 @@ fn runs_of_mesh_draws_give_the_same_picture_as_draws_one_by_one() {
                 lacking.push(format!("{scene}, {how}: {} waits missing, the first: {first}", d.missing.len()));
             }
         };
-        let single = with_runs(Runs::Single, || drawn(host, record, 1));
+        let single = with_runs(Runs::Single, || drawn_of(host, record, 1));
         let covered = single.picture.iter().filter(|t| **t != [0; 4]).count();
         eprintln!("{scene}: {covered} texels, picture {}", name(&single.picture));
         say("one by one", &single);
         // In the first frame nothing is known of the indirect draws; the second is like all after.
         let indirect = scene.contains("indirect") || scene.contains("arguments");
-        let first = indirect.then(|| with_runs(Runs::Whole, || drawn(host, record, 1)));
+        let first = indirect.then(|| with_runs(Runs::Whole, || drawn_of(host, record, 1)));
         if let Some(first) = &first {
             say("in runs, first frame", first);
         }
-        let runs = with_runs(Runs::Whole, || drawn(host, record, if indirect { 2 } else { 1 }));
+        let runs = with_runs(Runs::Whole, || drawn_of(host, record, if indirect { 2 } else { 1 }));
         say("in runs", &runs);
         assert_eq!(single.counts[4], 0, "{scene}");
         if covered == 0 {
@@ -784,7 +892,7 @@ fn runs_of_mesh_draws_give_the_same_picture_as_draws_one_by_one() {
             }
         }
         if indirect {
-            let two = with_runs(Runs::InTwo, || drawn(host, record, 2));
+            let two = with_runs(Runs::InTwo, || drawn_of(host, record, 2));
             say("in runs of two parts", &two);
             let differ = differ(&single.picture, &two.picture);
             if differ > 0 {
@@ -793,11 +901,18 @@ fn runs_of_mesh_draws_give_the_same_picture_as_draws_one_by_one() {
         }
         wrong.append(&mut lacking);
         let [dispatches, waits, draws, _, lists] = runs.counts;
+        let whole = whole.map(|(whole, old)| match legacy::on() {
+            true => [whole[0], old[0], whole[2], old[1]],
+            false => whole,
+        });
         if whole.is_some_and(|whole| whole != [dispatches, waits, draws, lists]) {
             wrong.push(format!("{scene}: records {:?}, not {whole:?}", [dispatches, waits, draws, lists]));
         }
+        if waits > single.counts[1] {
+            wrong.push(format!("{scene}: {waits} waits in runs, {} one by one", single.counts[1]));
+        }
         if ends {
-            let endless = with_runs(Runs::Endless, || drawn(host, record, if indirect { 2 } else { 1 }));
+            let endless = with_runs(Runs::Endless, || drawn_of(host, record, if indirect { 2 } else { 1 }));
             let differ = differ(&single.picture, &endless.picture);
             eprintln!("  in runs nothing ends: {differ} texels differ");
             if differ == 0 {
@@ -805,7 +920,7 @@ fn runs_of_mesh_draws_give_the_same_picture_as_draws_one_by_one() {
             }
         }
         if host.mesh_shaders() {
-            let native = emulating(false, || drawn(host, record, 1));
+            let native = emulating(false, || drawn_of(host, record, 1));
             let differ = differ(&single.picture, &native.picture);
             eprintln!("  with mesh shaders: {differ} texels differ, {} host lists", native.parts);
             assert_eq!(native.counts, [0; 5], "{scene}: nothing of the emulation runs where there are mesh shaders");
@@ -815,6 +930,21 @@ fn runs_of_mesh_draws_give_the_same_picture_as_draws_one_by_one() {
         }
     }
     assert!(wrong.is_empty(), "{wrong:#?}");
+}
+
+/// Every scene in runs, for a debug layer that listens (`crate::barriers`' tests): each picture is
+/// that of the draws one by one, and its name is said.
+pub(crate) fn draw_scenes() {
+    let host = crate::host::host().expect("a D3D12 host");
+    for Scene { name: scene, record, then, .. } in SCENES {
+        let single = with_runs(Runs::Single, || drawn_of(host, (record, then), 1));
+        // (In the first frame nothing is known of the indirect draws.)
+        let runs = with_runs(Runs::Whole, || drawn_of(host, (record, then), 2));
+        eprintln!("picture of {scene}: {}", name(&runs.picture));
+        assert!(runs.picture.iter().any(|t| *t != [0; 4]), "{scene}: draws nothing");
+        assert_eq!(differ(&single.picture, &runs.picture), 0, "{scene}");
+        assert_eq!((single.missing, runs.missing), (Vec::new(), Vec::new()), "{scene}");
+    }
 }
 
 /// Each wait of a run is needed: `order::missing` finds the place of any that is left out, and
@@ -858,11 +988,17 @@ fn a_wait_left_out_of_a_run_is_missed() {
             state::dispatch_mesh(this, 3, 1, 1);
         }
     };
-    let cases = [
+    let mut cases = [
         ("both kinds", record, &[At::Start, At::Written, At::FirstMade, At::AllMade, At::AllWritten][..]),
         ("indirect first", indirect_first, &[At::Made, At::Written, At::AllMade, At::AllWritten][..]),
         ("direct only", direct_only, &[At::Written, At::AllWritten][..]),
     ];
+    if legacy::on() {
+        // (No draw of these is recorded in its place.)
+        cases[0].2 = &[At::Start, At::FirstMade, At::AllMade, At::AllWritten];
+        cases[1].2 = &[At::FirstMade, At::AllMade, At::AllWritten];
+        cases[2].2 = &[At::AllWritten];
+    }
     for (name, record, needed) in cases {
         with_runs(Runs::Whole, || {
             let whole = drawn(host, record, 2);
@@ -877,6 +1013,16 @@ fn a_wait_left_out_of_a_run_is_missed() {
             }
         });
     }
+    // Draws recorded in their place, each a run of its own.
+    with_runs(Runs::Single, || {
+        for at in [At::Made, At::Written] {
+            order::SKIPPED.set(Some(at));
+            let without = drawn(host, indirect_first, 1);
+            order::SKIPPED.set(None);
+            eprintln!("one by one, without {at:?}: {} missed", without.missing.len());
+            assert!(!without.missing.is_empty(), "one by one: {at:?} is not missed");
+        }
+    });
 }
 
 /// Indirect draws of so many groups each, in a run where they fit one.
@@ -958,7 +1104,7 @@ fn what_is_lost_is_counted_and_not_lost_again() {
                 d.counts[1],
                 d.counts[3]
             );
-            assert_eq!(d.counts[1], 5, "one run");
+            assert_eq!(d.counts[1], if legacy::on() { 4 } else { 5 }, "one run");
             assert_eq!((d.lost, counted(What::Losing) - losing), (u64::from(over), u64::from(over != 0)));
             let whole = asked_one_by_one(host, &groups);
             // (A group lost behind others of its draw may lie under them: the count alone tells.)

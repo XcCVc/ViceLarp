@@ -1414,6 +1414,8 @@ pub(crate) struct HostTexture {
     /// layer records of its own on the texture at a submission brackets
     /// from it (`crate::barriers::bracket`).
     layouts: std::sync::Mutex<Layouts>,
+    /// [`HostTexture::left`]'s.
+    promoted: std::sync::Mutex<crate::barriers::legacy::Left>,
     /// Its mips, array slices (one for a volume) and planes.
     shape: [u32; 3],
     /// The bytes the host gives it.
@@ -2267,6 +2269,7 @@ impl HostTexture {
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
             layouts: std::sync::Mutex::new(Layouts::new(layout)),
+            promoted: Default::default(),
             shape: shape_of(&texture, &desc),
             pooled: crate::poolheap::pooled(&texture),
             texture,
@@ -2336,6 +2339,13 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
+    }
+
+    /// `f` of what the lists submitted so far left it promoted to in the
+    /// common layout (`crate::barriers::legacy::Common`), which nothing asks
+    /// with enhanced barriers.
+    pub(crate) fn left<T>(&self, f: impl FnOnce(&mut crate::barriers::legacy::Left) -> T) -> T {
+        f(&mut self.promoted.lock().unwrap_or_else(|e| e.into_inner()))
     }
 
     /// Its mips, array slices and planes.
@@ -2576,6 +2586,105 @@ fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
     clearable_desc_with(d, crate::barriers::clearable)
 }
 
+/// The calls that make a title texture's host copy in the layout the title
+/// creates it with.
+#[derive(Clone, Copy)]
+enum Maker<'a> {
+    /// In the layout itself.
+    Layout(&'a windows::Win32::Graphics::Direct3D12::ID3D12Device10),
+    /// In the state that stands for it, without enhanced barriers
+    /// (`crate::barriers::legacy::made_in`); castable to no other format.
+    State(&'a windows::Win32::Graphics::Direct3D12::ID3D12Device),
+}
+
+impl Maker<'_> {
+    /// A texture of `desc` placed at `(heap, offset)` in host layout
+    /// `layout`, castable to `formats`.
+    ///
+    /// # Safety
+    /// `ID3D12Device10::CreatePlacedResource2`'s: a live heap with room at
+    /// the offset, and a clear value that is one of the texture's format.
+    unsafe fn placed(
+        self,
+        (heap, offset): (&windows::Win32::Graphics::Direct3D12::ID3D12Heap, u64),
+        desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
+        layout: u32,
+        clear: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE>,
+        formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+        texture: &mut Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    ) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D12::D3D12_BARRIER_LAYOUT;
+        match self {
+            // SAFETY: the caller's.
+            Maker::Layout(device) => unsafe {
+                device.CreatePlacedResource2(
+                    heap,
+                    offset,
+                    desc,
+                    D3D12_BARRIER_LAYOUT(layout as i32),
+                    clear,
+                    (!formats.is_empty()).then_some(formats),
+                    texture,
+                )
+            },
+            Maker::State(device) => {
+                let state = crate::barriers::legacy::made_in(layout, desc.Flags.0 as u32, desc.SampleDesc.Count);
+                // SAFETY: the caller's.
+                unsafe { device.CreatePlacedResource(heap, offset, &crate::texheap::plain_desc(desc), state, clear, texture) }
+            }
+        }
+    }
+
+    /// A texture of `desc` with memory of its own of `heap`'s kind, as
+    /// [`Maker::placed`]'s.
+    ///
+    /// # Safety
+    /// `ID3D12Device10::CreateCommittedResource3`'s: a clear value that is
+    /// one of the texture's format.
+    unsafe fn committed(
+        self,
+        heap: &windows::Win32::Graphics::Direct3D12::D3D12_HEAP_PROPERTIES,
+        desc: &windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC1,
+        layout: u32,
+        clear: Option<*const windows::Win32::Graphics::Direct3D12::D3D12_CLEAR_VALUE>,
+        formats: &[windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT],
+        texture: &mut Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    ) -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D12::{
+            D3D12_BARRIER_LAYOUT, D3D12_HEAP_FLAG_NONE, ID3D12ProtectedResourceSession,
+        };
+        match self {
+            // SAFETY: the caller's.
+            Maker::Layout(device) => unsafe {
+                device.CreateCommittedResource3(
+                    heap,
+                    D3D12_HEAP_FLAG_NONE,
+                    desc,
+                    D3D12_BARRIER_LAYOUT(layout as i32),
+                    clear,
+                    None::<&ID3D12ProtectedResourceSession>,
+                    (!formats.is_empty()).then_some(formats),
+                    texture,
+                )
+            },
+            Maker::State(device) => {
+                let state = crate::barriers::legacy::made_in(layout, desc.Flags.0 as u32, desc.SampleDesc.Count);
+                // SAFETY: the caller's.
+                unsafe {
+                    device.CreateCommittedResource(
+                        heap,
+                        D3D12_HEAP_FLAG_NONE,
+                        &crate::texheap::plain_desc(desc),
+                        state,
+                        clear,
+                        texture,
+                    )
+                }
+            }
+        }
+    }
+}
+
 /// A host texture like the title's: same description, in GPU memory,
 /// without the console's layout and flags. With the formats outside its
 /// family it is castable to (`crate::formatviews::casts_for`; `title`: the
@@ -2588,6 +2697,8 @@ fn clearable_desc(d: ResourceDesc) -> ResourceDesc {
 /// `at`: the address of a title's object at an address (0: none): one in
 /// the alias pool is placed in the pool's heap where its host copies share
 /// memory (`crate::poolheap`), else and otherwise committed.
+/// A host without enhanced barriers takes the state that stands for the
+/// layout instead ([`Maker`]).
 fn host_texture(
     desc: &ResourceDesc,
     state: u32,
@@ -2649,10 +2760,19 @@ fn host_texture(
         crate::host::note_texture(what, &texture);
         return Some((texture, Box::default()));
     };
-    let device = host.device10()?;
+    let maker = if crate::barriers::legacy::on() {
+        Maker::State(&host.device)
+    } else {
+        Maker::Layout(host.device10()?)
+    };
     let mut casts = crate::formatviews::casts_for(d.format, d.flags, d.sample_count, title);
     if !casts.is_empty() && crate::formatviews::casting().is_none() {
         crate::formatviews::add(crate::formatviews::N::NoCap, 1);
+        if crate::barriers::legacy::on() {
+            for listed in title.iter().map(|&f| pc_format(f)).filter(|&f| family(f) != family(d.format)) {
+                crate::formatviews::say(crate::formatviews::Uncast::Listed, d.format, listed);
+            }
+        }
         casts.clear();
     }
     // SAFETY: the description has the host layout (checked size, same
@@ -2699,13 +2819,12 @@ fn host_texture(
             // SAFETY: as the committed creation below, in a live heap at
             // an offset of its layout's.
             let made = unsafe {
-                device.CreatePlacedResource2(
-                    pool_heap,
-                    *offset,
+                maker.placed(
+                    (pool_heap, *offset),
                     &pool_desc1,
-                    D3D12_BARRIER_LAYOUT(state as i32),
+                    state,
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &formats,
                     &mut texture,
                 )
             };
@@ -2729,7 +2848,10 @@ fn host_texture(
                 }
             }
         }
-        if crate::placedrt::enabled() && crate::placedrt::eligible(&plain) {
+        if let Maker::Layout(device) = maker
+            && crate::placedrt::enabled()
+            && crate::placedrt::eligible(&plain)
+        {
             let _zone = larp_tracy::zone!("host texture: placed in a heap of its own");
             let clear = clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast());
             if let Some(p) =
@@ -2748,13 +2870,12 @@ fn host_texture(
             // heap of the size and alignment the device gave for this
             // description and these formats.
             let made = unsafe {
-                device.CreatePlacedResource2(
-                    piece.heap(),
-                    piece.offset(),
+                maker.placed(
+                    (piece.heap(), piece.offset()),
                     &placed_desc,
-                    D3D12_BARRIER_LAYOUT(state as i32),
+                    state,
                     clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                    (!formats.is_empty()).then_some(formats.as_slice()),
+                    &formats,
                     &mut texture,
                 )
             };
@@ -2790,14 +2911,12 @@ fn host_texture(
         // same (format, then color or depth and stencil), the formats as
         // many as given; the out pointer is ours.
         let made = unsafe {
-            device.CreateCommittedResource3(
+            maker.committed(
                 &heap,
-                D3D12_HEAP_FLAG_NONE,
                 &desc1,
-                D3D12_BARRIER_LAYOUT(state as i32),
+                state,
                 clear_value.as_ref().map(|v| std::ptr::from_ref(v).cast()),
-                None::<&ID3D12ProtectedResourceSession>,
-                (!formats.is_empty()).then_some(formats.as_slice()),
+                &formats,
                 &mut texture,
             )
         };
@@ -4047,11 +4166,17 @@ pub(crate) mod copyback_tests {
     }
 
     pub(crate) fn host_texture() -> Arc<HostTexture> {
+        host_texture_of([1; 3])
+    }
+
+    /// One of `shape` mips, slices and planes.
+    pub(crate) fn host_texture_of(shape: [u32; 3]) -> Arc<HostTexture> {
         HOST_TEXTURES[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         Arc::new(HostTexture {
             texture: resource_interface(),
             layouts: std::sync::Mutex::new(Layouts::new(0)),
-            shape: [1; 3],
+            promoted: Default::default(),
+            shape,
             bytes: 0,
             flags: 0,
             filled: false,

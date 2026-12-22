@@ -133,7 +133,9 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             Some(through) => through.clone(),
             None => {
                 let parts = alias_parts(&of_from);
+                let formats = (of_from.Format.0 as u32, of_to.Format.0 as u32);
                 if parts == 0 || parts > ALIAS_PARTS || parts != alias_parts(&of_to) {
+                    crate::formatviews::say(crate::formatviews::Uncast::NotCopied, formats.0, formats.1);
                     return false;
                 }
                 let mut rows = [(); 2]
@@ -170,6 +172,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                             == (fb.Width, fb.Height, fb.Depth, fb.RowPitch)
                 });
                 if bytes[0] == 0 || bytes[0] != bytes[1] || !alike {
+                    crate::formatviews::say(crate::formatviews::Uncast::NotCopied, formats.0, formats.1);
                     return false;
                 }
                 let Some(buffer) = host.uav_buffer(crate::hostmem::Pool::Textures, bytes[0]) else {
@@ -191,6 +194,7 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
                     read_as = of_to.Format.0,
                     "alias copies: a view placed in the memory of a texture the host writes, in another format, is read from that texture by a copy on the host"
                 );
+                crate::formatviews::say(crate::formatviews::Uncast::Copied, formats.0, formats.1);
                 let [of_written, of_read] = rows;
                 let through = Arc::new(Through {
                     buffer,
@@ -221,6 +225,17 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     if !first && !written && !alias_dirty {
         return true;
     }
+    // Without enhanced barriers it is taken to the copy and back: what shaders
+    // read behind a copy's write in the common state is in the copy's.
+    let around = crate::barriers::legacy::on().then(|| {
+        use crate::barriers::{ACCESS_COPY_DEST, LAYOUT_COMMON, WHOLE, around, record_textures};
+        let [mut there, back] = around(to, WHOLE, list.layout_of_now(&to_copy, 0).unwrap_or(LAYOUT_COMMON), ACCESS_COPY_DEST);
+        let mut all = Vec::new();
+        list.leaves_common(&to_copy, &mut there, &mut all);
+        all.push(there);
+        record_textures(&list.list, &all);
+        back
+    });
     crate::list::uses(list, placed, COPY_DEST);
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -297,6 +312,10 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         }
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, read, common)]);
+    }
+    if let Some(back) = around {
+        crate::barriers::record_textures(&list.list, &[back]);
+        list.back_in_common(&to_copy, &back);
     }
     list.alias_refreshed(&to_copy, &from_copy, write_epoch);
     list.keep(buffer);

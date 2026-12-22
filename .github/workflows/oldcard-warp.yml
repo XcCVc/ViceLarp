@@ -1,5 +1,5 @@
-# The mesh emulation's draws through larp-gpu beside native mesh shaders, on Windows' own software
-# device. Not for the main branch.
+# The legacy barriers' pictures beside the enhanced ones', on Windows' own software device, with
+# the D3D12 debug layer judging the states. Not for the main branch.
 name: Old card on WARP
 on:
   push:
@@ -7,6 +7,71 @@ on:
 permissions:
   contents: read
 jobs:
+  barriers:
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: oldcard-warp-gpu
+      - name: The debug layer (Graphics Tools)
+        shell: pwsh
+        run: |
+          Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' | Out-String
+          if (-not (Test-Path C:\Windows\System32\d3d12SDKLayers.dll)) { throw 'no debug layer' }
+      - name: Unit tests of the legacy barriers
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --test-threads=1 barriers::legacy 2>&1 | tee barriers-unit.txt
+      - name: Both modes, the debug layer listening
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both.txt
+          tail -4 barriers-both.txt | grep -q "1 passed;"
+          [ "$(grep -c 'listening: yes' barriers-both.txt)" -eq 14 ]
+          [ "$(grep -c 'listened to the end' barriers-both.txt)" -eq 14 ]
+      - name: Both modes, with GPU-based validation
+        if: always()
+        shell: bash
+        env:
+          LARP_D3D12_GBV: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both-gbv.txt
+          tail -4 barriers-both-gbv.txt | grep -q "1 passed;"
+          [ "$(grep -c 'listening: yes' barriers-both-gbv.txt)" -eq 14 ]
+          [ "$(grep -c 'listened to the end' barriers-both-gbv.txt)" -eq 14 ]
+          if grep -q "NOT ON" barriers-both-gbv.txt; then echo "the card's states were not checked"; exit 1; fi
+          grep -q "GPU-based validation of states: on" barriers-both-gbv.txt
+      - name: Forty starts and ends in each mode
+        if: always()
+        shell: bash
+        run: |
+          exe=$(cargo test --locked -p larp-gpu --lib --no-run 2>&1 | sed -n 's/.*(\(target.*larp_gpu.*\.exe\)).*/\1/p' | tr '\\' '/')
+          test -x "$exe"
+          for mode in the_devices legacy; do
+            bad=0
+            for i in $(seq 40); do
+              code=0
+              "$exe" --exact barriers::frame_hardware_test::frames_with_${mode}_barriers --ignored --test-threads=1 > one.txt 2>&1 || code=$?
+              if [ $code -ne 0 ] || ! grep -q "1 passed;" one.txt; then bad=$((bad+1)); echo "$mode, start $i: exit $code"; tail -5 one.txt; fi
+            done
+            echo "$mode: $bad of 40 ended badly"
+          done 2>&1 | tee barriers-ends.txt
+          [ "$(grep -c ': 0 of 40 ended badly' barriers-ends.txt)" -eq 2 ]
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: barriers
+          path: barriers*.txt
   mesh-draws:
     runs-on: windows-latest
     timeout-minutes: 120

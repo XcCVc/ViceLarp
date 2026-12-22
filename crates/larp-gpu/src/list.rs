@@ -867,7 +867,8 @@ fn end_at_write_with(
 }
 
 /// On a card without mesh shaders, ahead of the mesh draw `asked` recorded into list `this`: where
-/// its dispatches go (`crate::draw::meshemu`). The second draw of a run cuts the list. The part
+/// its dispatches go (`crate::draw::meshemu`). The second draw of a run cuts the list (without
+/// enhanced barriers the first does). The part
 /// before the cut stays open and takes the dispatches of the run from there on; what the title
 /// records goes into the part after it. So all of them run ahead of all the run's draws, with one
 /// wait between. An indirect draw's dispatch runs by what a pass before it writes, so for the
@@ -886,9 +887,12 @@ fn mesh_draw(this: This, asked: crate::draw::meshemu::Asked) {
         return;
     };
     let state = list.state.get_mut().unwrap_or_else(|e| e.into_inner());
-    if !state.mesh_run_takes(current, asked) {
+    let begins = !state.mesh_run_takes(current, asked);
+    if begins {
         end_mesh_run(&mut list.ahead, &mut list.earlier);
-        return;
+        if !state.mesh_run_may_begin_ahead(current, asked) {
+            return;
+        }
     }
     let cut = if list.ahead.is_empty() {
         // (Without another host list the draw is recorded as the run's first is.)
@@ -904,6 +908,21 @@ fn mesh_draw(this: This, asked: crate::draw::meshemu::Asked) {
         Asked::Indirect { .. } if list.ahead.len() < 2 => fresh_list(),
         _ => None,
     };
+    if crate::barriers::legacy::on()
+        && between.is_none()
+        && list.ahead.len() < 2
+        && matches!(asked, Asked::Indirect { .. })
+    {
+        // (No pass there may follow a dispatch: the draw is recorded where it is.)
+        if !list.ahead.is_empty() {
+            end_mesh_run(&mut list.ahead, &mut list.earlier);
+            state.mesh_run_ends();
+        }
+        return;
+    }
+    if begins {
+        state.mesh_run_begins(current);
+    }
     if let Some(between) = &between {
         between.goes_on_from(list.ahead.first().map_or(current, |part| &part.host));
         state.mesh_run_writes_in(between);
@@ -935,9 +954,9 @@ fn mesh_draw(this: This, asked: crate::draw::meshemu::Asked) {
 /// Ends the run of mesh draws whose dispatches the parts `ahead` take: each is closed behind the
 /// wait that what comes after it rests on. Before anything else closes a part of the list.
 fn end_mesh_run(ahead: &mut Vec<Part>, earlier: &mut Vec<Part>) {
-    let last = ahead.len();
+    let parts = ahead.len();
     for (i, part) in ahead.drain(..).enumerate() {
-        crate::draw::meshemu::end_run(&part.host, i + 1 == last);
+        crate::draw::meshemu::end_run(&part.host, i, parts);
         part.host.close();
         earlier.push(part);
     }
@@ -1630,7 +1649,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for every shader write before it. Without
+        // enhanced barriers a transition of one is a wait of its own
+        // (`crate::barriers::sync_wait`): that barrier covers unordered
+        // access alone.
+        if crate::barriers::legacy::on()
+            && barriers.iter().any(|b| {
+                b.kind == 0 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            })
+        {
+            crate::barriers::sync_wait(list);
+        }
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
@@ -1667,6 +1696,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
         list.uses(resource, &copy, state);
+    }
+}
+
+/// [`uses`] of the one subresource a copy's side `location` names.
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn uses_part(list: &crate::host::HostList, location: &CopyLocation, state: u32) {
+    if let Some((copy, _)) = crate::resource::host_side(location.resource) {
+        list.uses_part(location.resource, &copy, copy_location_subresource(location), state);
     }
 }
 
@@ -2018,10 +2055,10 @@ extern "system" fn copy_texture_region(
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
         }
-        uses(list, src.resource, COPY_SOURCE);
+        uses_part(list, &src, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
     }
-    uses(list, dst.resource, COPY_DEST);
+    uses_part(list, &dst, COPY_DEST);
     crate::texture::host_written(dst.resource);
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
@@ -2174,7 +2211,7 @@ fn read_back(
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
         }
-        uses(list, src.resource, COPY_SOURCE);
+        uses_part(list, &src, COPY_SOURCE);
         let mut from = src;
         from.resource = texture.as_raw().cast_const().cast();
         let mut to = dst;
@@ -2198,7 +2235,7 @@ fn read_back(
     if crate::texture::title_written(texture) {
         crate::texture::used(src.resource);
     }
-    uses(list, src.resource, COPY_SOURCE);
+    uses_part(list, &src, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
@@ -2278,7 +2315,13 @@ pub(crate) fn copy_into_block(
             CopyBracket::Invalid => return false,
             CopyBracket::Unbracketed => None,
             CopyBracket::Around(l) => {
-                Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+                let mut around =
+                    crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE);
+                if crate::barriers::legacy::on() {
+                    // (One subresource, so nothing goes ahead.)
+                    list.leaves_common(&copy, &mut around[0], &mut Vec::new());
+                }
+                Some(around)
             }
         }
     } else {
@@ -2314,6 +2357,9 @@ pub(crate) fn copy_into_block(
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
+        if crate::barriers::legacy::on() {
+            list.back_in_common(&copy, &from_barrier);
+        }
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
@@ -3783,7 +3829,7 @@ static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
-mod mesh_run_tests;
+pub(crate) mod mesh_run_tests;
 #[cfg(test)]
 mod wait_tests;
 
@@ -3819,11 +3865,13 @@ mod copy_bracket_tests {
     #[test]
     fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
         assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
-        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+        // (The common layout holds a copy's read with enhanced barriers alone.)
+        let old = crate::barriers::legacy::on();
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON].into_iter().take(if old { 1 } else { 2 }) {
             assert!(holds(layout, ACCESS_COPY_SOURCE));
             assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Unbracketed));
         }
-        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON].into_iter().take(if old { 3 } else { 2 }) {
             assert!(!holds(layout, ACCESS_COPY_SOURCE));
             assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
         }

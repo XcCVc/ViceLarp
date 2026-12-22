@@ -9,7 +9,6 @@
 //! the host's answer the view has a texture of its own, copied into from
 //! the written one (`crate::texture::alias`).
 
-#[cfg(feature = "diagnostics")]
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 
@@ -70,6 +69,47 @@ pub(crate) fn casts_for(format: u32, flags: u32, samples: u32, title: &[u32]) ->
         }
     }
     casts
+}
+
+/// What becomes, on a card without enhanced barriers, of a texture and a
+/// format of another family it is to be read in ([`say`]).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum Uncast {
+    /// The view shows a copy ([`crate::texture::alias`]).
+    Copied,
+    /// It would, but the copy cannot be made.
+    NotCopied,
+    /// The view is not made (`crate::descriptor::host` `fits`).
+    NoView,
+    /// The title's own castable list names the format; no view yet.
+    Listed,
+}
+
+/// On a card without enhanced barriers, one line for each pair of formats:
+/// such a card casts to none, and which pairs the title asks for is known only
+/// from a run on one.
+pub(crate) fn say(what: Uncast, texture: u32, view: u32) {
+    static SAID: Mutex<Vec<(Uncast, u32, u32)>> = Mutex::new(Vec::new());
+    if !crate::barriers::legacy::on() || !first(&SAID, (what, texture, view)) {
+        return;
+    }
+    let what = match what {
+        Uncast::Copied => "views in it show a copy of the texture",
+        Uncast::NotCopied => "views in it should show a copy of the texture, which cannot be made: shaders do not see what was written",
+        Uncast::NoView => "a view in it is not made: shaders read nothing there",
+        Uncast::Listed => "the title lists it for the texture, which is made without the list",
+    };
+    tracing::info!(texture, view, "format views: this card reads a texture in no format of another family; {what} (said once a pair)");
+}
+
+/// Whether `entry` is not in `said`, where it is from now on.
+fn first(said: &Mutex<Vec<(Uncast, u32, u32)>>, entry: (Uncast, u32, u32)) -> bool {
+    let mut said = said.lock().unwrap_or_else(|e| e.into_inner());
+    let first = !said.contains(&entry);
+    if first {
+        said.push(entry);
+    }
+    first
 }
 
 /// Counts: since the start unless said.
@@ -196,4 +236,12 @@ pub(crate) fn report(frames: f64) {
         at(N::SameFamilyOther),
         at(N::TitleLists),
     );
+}
+
+#[test]
+fn a_pair_of_formats_is_said_once_for_each_thing_that_becomes_of_it() {
+    let said = Mutex::new(Vec::new());
+    let entries = [(Uncast::Copied, 42, 67), (Uncast::NoView, 42, 67), (Uncast::NoView, 42, 41), (Uncast::NoView, 41, 42)];
+    assert!(entries.iter().all(|&entry| first(&said, entry)));
+    assert!(!entries.iter().any(|&entry| first(&said, entry)));
 }

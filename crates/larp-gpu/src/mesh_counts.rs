@@ -20,7 +20,8 @@
 //! that one frame are still taken by what was seen before it.
 //!
 //! When groups are lost all the same, [`line`] says how many, and all draws that shared the memory
-//! are expected to ask for twice as much from then on.
+//! are expected to ask for twice as much from then on. The line also has the frames that forgot,
+//! and the most waits one frame had: the draws behind such a frame are recorded one by one.
 
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, OnceLock};
@@ -58,9 +59,13 @@ pub(crate) enum What {
     Second,
     Third,
     Tenth,
+    /// The most [`What::Waits`] between two presents, and the presents by which what was known was
+    /// forgotten.
+    MostWaits,
+    Forgot,
 }
 
-const KINDS: usize = What::Tenth as usize + 1;
+const KINDS: usize = What::Forgot as usize + 1;
 static COUNTS: [AtomicU64; KINDS] = [const { AtomicU64::new(0) }; KINDS];
 
 pub(crate) fn count(what: What, n: u64) {
@@ -72,9 +77,26 @@ pub(crate) fn counted(what: What) -> u64 {
     COUNTS[what as usize].load(Ordering::Relaxed)
 }
 
+/// [`What::Waits`] at the last present, less what [`line`] took since (wrapping).
+static WAITS_THEN: AtomicU64 = AtomicU64::new(0);
+
+/// A frame ends: whether it had the most waits.
+fn waits_of_a_frame() {
+    let now = COUNTS[What::Waits as usize].load(Ordering::Relaxed);
+    let then = WAITS_THEN.swap(now, Ordering::Relaxed);
+    COUNTS[What::MostWaits as usize].fetch_max(now.wrapping_sub(then), Ordering::Relaxed);
+}
+
+/// Every count, from zero again.
+fn taken() -> [u64; KINDS] {
+    let counts = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    WAITS_THEN.fetch_sub(counts[What::Waits as usize], Ordering::Relaxed);
+    counts
+}
+
 /// Logs what the mesh draws of the last `frames` frames were, beside the frame-rate line.
 pub(crate) fn line(frames: f64) {
-    let counts: [u64; KINDS] = std::array::from_fn(|i| COUNTS[i].swap(0, Ordering::Relaxed));
+    let counts = taken();
     if counts[What::Direct as usize] + counts[What::Indirect as usize] > 0 {
         tracing::info!("{}", line_of(&counts, frames));
     }
@@ -88,8 +110,8 @@ fn line_of(counts: &[u64; KINDS], frames: f64) -> String {
     format!(
         "mesh draws without mesh shaders, per frame: {:.1} direct ({:.0} groups), {:.1} indirect ({:.1} records, \
          {:.0} groups; {:.1} of them not known from before); {:.1} dispatches, {:.1} waits, {:.1} MB written, {:.1} \
-         host lists more; runs of 1 draw: {:.1}, of 2: {:.1}, of 3 to 9: {:.1}, of 10 and more: {:.1}; groups lost \
-         since the last line: {} of {} draws",
+         host lists more; runs of 1 draw: {:.1}, of 2: {:.1}, of 3 to 9: {:.1}, of 10 and more: {:.1}. Since the last \
+         line: at most {} waits in one frame, counts forgotten in {} frames, groups lost: {} of {} draws",
         each(What::Direct),
         each(What::DirectGroups),
         each(What::Indirect),
@@ -104,6 +126,8 @@ fn line_of(counts: &[u64; KINDS], frames: f64) -> String {
         runs(What::Second, What::Third),
         runs(What::Third, What::Tenth),
         each(What::Tenth),
+        n(What::MostWaits),
+        n(What::Forgot),
         n(What::Lost),
         n(What::Losing),
     )
@@ -168,6 +192,8 @@ struct Counts {
     last: u32,
     /// Moved by [`Counts::forget`]: notes of draws recorded before teach nothing after.
     epoch: u32,
+    /// Something was forgotten since the last frame ended.
+    forgot: bool,
     turned: Instant,
     /// [`Counts::last`] when it was last seen to move, and when.
     moved: (u32, Instant),
@@ -185,6 +211,7 @@ impl Counts {
             losing: Vec::new(),
             last: 0,
             epoch: 0,
+            forgot: false,
             turned: now,
             moved: (0, now),
         }
@@ -209,6 +236,7 @@ impl Counts {
     }
 
     fn forget(&mut self) {
+        self.forgot |= !self.draws.is_empty();
         self.draws.clear();
         self.epoch = self.epoch.wrapping_add(1);
     }
@@ -264,6 +292,9 @@ impl Counts {
             self.moved = (self.last, now);
         } else if !self.draws.is_empty() && now.saturating_duration_since(self.moved.1) >= IDLE {
             self.forget();
+        }
+        if std::mem::take(&mut self.forgot) {
+            count(What::Forgot, 1);
         }
         if now.saturating_duration_since(self.turned) >= WINDOW {
             self.turned = now;
@@ -331,6 +362,7 @@ pub(crate) fn record(draw: Draw, run: u32, group_bytes: u32) -> Option<(u32, u64
 /// A frame was presented at `now`: takes the notes of what has run since the last. Once a present;
 /// makes nothing.
 pub(crate) fn frame(now: Instant) {
+    waits_of_a_frame();
     let Some(Some(slots)) = MADE.get() else { return };
     let mut counts = counts();
     let lost = COUNTS[What::Lost as usize].load(Ordering::Relaxed);
@@ -542,6 +574,8 @@ mod tests {
             (What::Second, 6),
             (What::Third, 4),
             (What::Tenth, 2),
+            (What::MostWaits, 11),
+            (What::Forgot, 1),
         ];
         for (what, n) in two_frames {
             counts[what as usize] = n;
@@ -550,8 +584,50 @@ mod tests {
             line_of(&counts, 2.0),
             "mesh draws without mesh shaders, per frame: 10.0 direct (100 groups), 4.0 indirect (5.0 records, 450 \
              groups; 1.0 of them not known from before); 19.0 dispatches, 6.0 waits, 2.5 MB written, 3.0 host lists \
-             more; runs of 1 draw: 2.0, of 2: 1.0, of 3 to 9: 1.0, of 10 and more: 1.0; groups lost since the last \
-             line: 7 of 3 draws"
+             more; runs of 1 draw: 2.0, of 2: 1.0, of 3 to 9: 1.0, of 10 and more: 1.0. Since the last line: at most \
+             11 waits in one frame, counts forgotten in 1 frames, groups lost: 7 of 3 draws"
         );
+    }
+
+    /// (The counters are the process's: other tests may add to them meanwhile.)
+    #[test]
+    #[ignore = "reads the process's counters; run in isolation"]
+    fn the_most_waits_of_a_frame_are_told_over_the_lines_edge() {
+        taken();
+        let frame = |waits: u64| {
+            count(What::Waits, waits);
+            waits_of_a_frame();
+        };
+        frame(0);
+        taken();
+        frame(3);
+        frame(600);
+        frame(5);
+        // Two of a frame's waits are counted before the line is written, and four after.
+        count(What::Waits, 2);
+        let counts = taken();
+        assert_eq!((counts[What::Waits as usize], counts[What::MostWaits as usize]), (610, 600));
+        frame(4);
+        frame(1);
+        let counts = taken();
+        assert_eq!((counts[What::Waits as usize], counts[What::MostWaits as usize]), (5, 6));
+    }
+
+    #[test]
+    #[ignore = "reads the process's counters; run in isolation"]
+    fn a_frame_that_forgets_is_counted_once_and_only_if_something_was_known() {
+        let (start, a) = (Instant::now(), draw(1, 0x100));
+        let mut counts = Counts::new(start);
+        taken();
+        let frame = |counts: &mut Counts, forgets: usize| {
+            (0..forgets).for_each(|_| counts.forget());
+            counts.pass(start);
+            taken()[What::Forgot as usize]
+        };
+        assert_eq!(frame(&mut counts, 1), 0, "nothing was known");
+        ran(&mut counts, 0, &[(a, 5, 5)]);
+        assert_eq!(frame(&mut counts, 0), 0);
+        assert_eq!(frame(&mut counts, 2), 1, "a jump that two places saw");
+        assert_eq!(frame(&mut counts, 0), 0, "the frame after");
     }
 }

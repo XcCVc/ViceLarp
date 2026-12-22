@@ -3938,6 +3938,7 @@ fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordere
     }
     if family(view) != family(own) {
         crate::formatviews::add(crate::formatviews::N::OtherFamily, 1);
+        crate::formatviews::say(crate::formatviews::Uncast::NoView, own, view);
         once!(view, own, "texture view: its format is of another family than its texture's, not made");
         return false;
     }

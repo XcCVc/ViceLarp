@@ -43,6 +43,31 @@
 //! joins a run if what all of them may ask for (`crate::mesh_counts`, from what they did before)
 //! fits; one that nothing is known of has a run and the arena for itself. Groups that find no
 //! place are not drawn, and counted.
+//!
+//! # Without enhanced barriers
+//!
+//! Such a card (`crate::barriers::legacy`) has one state for a whole buffer. The first use in an
+//! `ExecuteCommandLists` call gives it one, and a use in another asks for a transition that names
+//! both. So the waits behind the run's first are the transitions of its two buffers there
+//! ([`transitions`]), and [`At::Start`] has them beside its own:
+//!
+//! | behind | the arena | the arguments |
+//! |---|---|---|
+//! | [`At::Start`] | UNORDERED_ACCESS | UNORDERED_ACCESS |
+//! | [`At::Made`], [`At::AllMade`] | UNORDERED_ACCESS | INDIRECT_ARGUMENT |
+//! | [`At::Written`], [`At::AllWritten`] | [`READ`] | INDIRECT_ARGUMENT |
+//!
+//! The last line holds between runs, so at both ends of every title list whatever was recorded in
+//! it, and lists may be recorded and run in any order. At the start of a call both buffers are in
+//! the common state, out of which a transition may name any state a use would promote it to.
+//!
+//! - No dispatch of a run may follow a draw of it, whose state it would have to leave again. So
+//!   the first draw is behind a cut as well ([`State::mesh_run_begins_ahead`]), and one recorded
+//!   where it is ends its run. That is a wait less for a run of direct draws and one or two for
+//!   one with indirect ones; a run of one draw costs a host list more, of an indirect one two.
+//! - The arguments are in a buffer of the process's, not in the list's own
+//!   ([`HostList::indirect_slot`]), which the clamp of the title's other indirect draws writes
+//!   and reads in its own time (`crate::indirect`).
 
 use std::sync::OnceLock;
 
@@ -55,7 +80,7 @@ use windows::core::s;
 use super::{
     Arg, InputKey, Root, SlotTable, State, UploadBlock, emit_topology, group_base, host_dword, host_signature, set,
 };
-use crate::barriers::{Wait, sync_wait, wait};
+use crate::barriers::{Wait, legacy, sync_wait, wait};
 use crate::host::{HostList, host};
 use crate::hostmem::Pool;
 use crate::mesh_counts::{self, What, count};
@@ -117,46 +142,103 @@ pub(crate) enum At {
     AllWritten,
 }
 
-fn waits(list: &HostList, at: At) {
+/// The wait of a run that stands `at`. `made`: one behind its passes, if it had any, stands before.
+fn waits(list: &HostList, at: At, made: bool) {
     #[cfg(test)]
     if order::SKIPPED.get() == Some(at) {
         return;
     }
     match at {
         At::Start => sync_wait(list),
+        _ if legacy::on() => {}
         _ => wait(list, Wait::WindowCull),
     }
     count(What::Waits, 1);
     noted!(list, order::Event::Wait { all: at == At::Start });
+    if legacy::on() {
+        transitions(list, at, made);
+    }
+}
+
+/// The state draws read the arena in: by the vertex stage, and as their index buffer.
+const READ: D3D12_RESOURCE_STATES =
+    D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_INDEX_BUFFER.0);
+
+/// [`waits`] without enhanced barriers: what the run's buffers are used as from here on (the
+/// module's notes), in one call.
+fn transitions(list: &HostList, at: At, made: bool) {
+    const WRITTEN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+    const FETCHED: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT;
+    let Some(Arena { buffer, arguments: Some(arguments), .. }) = arena() else { return };
+    let unordered = || D3D12_RESOURCE_BARRIER {
+        Type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        Anonymous: D3D12_RESOURCE_BARRIER_0 {
+            UAV: std::mem::ManuallyDrop::new(D3D12_RESOURCE_UAV_BARRIER {
+                // SAFETY: a borrowed pointer; the barrier never releases it.
+                pResource: unsafe { std::mem::transmute_copy(buffer) },
+            }),
+        },
+    };
+    let change = crate::host::transition;
+    let made_back = || change(arguments, WRITTEN, FETCHED);
+    list.noted_barrier();
+    let barriers: &[D3D12_RESOURCE_BARRIER] = match at {
+        At::Start => &[change(buffer, READ, WRITTEN), change(arguments, FETCHED, WRITTEN)],
+        // (What was taken of the arena, which the next pass adds to.)
+        At::FirstMade => &[unordered()],
+        // (The headers, which the programs read as they do what they write.)
+        At::Made | At::AllMade => &[made_back(), unordered()],
+        At::Written | At::AllWritten if made => &[change(buffer, WRITTEN, READ)],
+        At::Written | At::AllWritten => &[change(buffer, WRITTEN, READ), made_back()],
+    };
+    // SAFETY: an open list; the buffers live as long as the process.
+    unsafe { list.list.ResourceBarrier(barriers) };
+    #[cfg(test)]
+    order::transitions(list, barriers);
 }
 
 /// The card memory the dispatches write and the draws read, for the life of the process.
 struct Arena {
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     gpu: u64,
+    /// The arguments of a run's indirect draws, [`MADE_BYTES`] for each of [`RUN_RECORDS`]
+    /// records. Only without enhanced barriers.
+    arguments: Option<ID3D12Resource>,
 }
+
+/// The names of the two buffers in what the debug layer says (`crate::host::name`).
+pub(crate) const OUTPUT_NAME: &str = "mesh programs' output";
+pub(crate) const ARGUMENTS_NAME: &str = "mesh programs' arguments";
 
 fn arena() -> Option<&'static Arena> {
     static MADE: OnceLock<Option<Arena>> = OnceLock::new();
     MADE.get_or_init(|| {
         let host = host()?;
-        let made = crate::heaps::buffer(
-            &host.device,
-            crate::heaps::Kind::Card,
-            Pool::Bind,
-            ARENA,
-            D3D12_RESOURCE_STATE_COMMON,
-            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-        )
-        .or_else(|| host.uav_buffer(Pool::Bind, ARENA));
-        let Some(buffer) = made else {
+        let make = |bytes| {
+            crate::heaps::buffer(
+                &host.device,
+                crate::heaps::Kind::Card,
+                Pool::Bind,
+                bytes,
+                D3D12_RESOURCE_STATE_COMMON,
+                D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            )
+            .or_else(|| host.uav_buffer(Pool::Bind, bytes))
+        };
+        let arguments = legacy::on().then(|| make(MADE_BYTES * u64::from(RUN_RECORDS)));
+        let (Some(buffer), None | Some(Some(_))) = (make(ARENA), &arguments) else {
             tracing::error!(bytes = ARENA, "mesh draws: no memory for what their dispatches write, none is drawn");
             return None;
         };
-        crate::host::name(&buffer, || "mesh programs' output".to_owned());
+        crate::host::name(&buffer, || OUTPUT_NAME.to_owned());
+        let arguments = arguments.flatten();
+        if let Some(arguments) = &arguments {
+            crate::host::name(arguments, || ARGUMENTS_NAME.to_owned());
+        }
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
-        Some(Arena { _buffer: buffer, gpu })
+        Some(Arena { buffer, gpu, arguments })
     })
     .as_ref()
 }
@@ -247,6 +329,10 @@ struct Run {
     /// What its indirect draws share, once it has one.
     shared: Option<Shared>,
     draws: u64,
+    /// The arguments of the draw recorded in its place are waited for.
+    made: bool,
+    /// It takes no more draws ([`State::mesh_drawn_in_place`]).
+    over: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -263,6 +349,11 @@ struct Shared {
 }
 
 impl Run {
+    /// One whose draws are recorded into `list`.
+    fn new(list: &HostList) -> Run {
+        Run { at: (list.id(), list.mesh_breaks()), used: 0, shared: None, draws: 0, made: false, over: false }
+    }
+
     /// Whether a direct draw that writes `bytes` bytes fits.
     fn takes(&self, bytes: u64) -> bool {
         let room = match self.shared {
@@ -270,12 +361,12 @@ impl Run {
             Some(shared) if shared.alone => 0,
             Some(_) => SHARE,
         };
-        self.used + bytes <= room
+        !self.over && self.used + bytes <= room
     }
 
     /// Whether an indirect draw of `records` records that may write `expected` bytes fits.
     fn shares(&self, expected: Option<u64>, records: u32) -> bool {
-        let Some(bytes) = expected else { return false };
+        let Some(bytes) = expected.filter(|_| !self.over) else { return false };
         match self.shared {
             None => self.used <= SHARE && bytes <= ROOM - SHARE,
             Some(s) => {
@@ -337,8 +428,8 @@ impl Recording {
 
     /// Begins a run whose draws are recorded into `list`.
     fn begin(&mut self, list: &HostList) -> &mut Run {
-        waits(list, At::Start);
-        self.run.insert(Run { at: (list.id(), list.mesh_breaks()), used: 0, shared: None, draws: 0 })
+        waits(list, At::Start, false);
+        self.run.insert(Run::new(list))
     }
 
     /// A draw of the title's is in the run.
@@ -355,9 +446,9 @@ impl Recording {
     }
 }
 
-/// Ends `part`, one of those ahead of a run's draws: `last`, the one its dispatches are in.
-pub(crate) fn end_run(part: &HostList, last: bool) {
-    waits(part, if last { At::AllWritten } else { At::AllMade });
+/// Ends `part`, number `i` of the `parts` ahead of a run's draws: the last has its dispatches.
+pub(crate) fn end_run(part: &HostList, i: usize, parts: usize) {
+    waits(part, if i + 1 == parts { At::AllWritten } else { At::AllMade }, i > 0);
 }
 
 /// The [`InputKey`] of the arena as the index buffer of host list `list`: no title index
@@ -405,16 +496,19 @@ impl State {
     /// Whether the run in progress in `list` takes the mesh draw `asked` with the pipeline set now:
     /// nothing ended it, and what the draw writes fits beside the others'.
     pub(crate) fn mesh_run_takes(&mut self, list: &HostList, asked: Asked) -> bool {
+        let Some(m) = &mut self.mesh else { return false };
+        m.joins = None;
+        let run = m.run.filter(|run| run.at == (list.id(), list.mesh_breaks()));
+        run.is_some_and(|run| self.mesh_fits(&run, asked))
+    }
+
+    /// Whether `run` has room for the mesh draw `asked` with the pipeline set now.
+    fn mesh_fits(&mut self, run: &Run, asked: Asked) -> bool {
         #[cfg(test)]
         if RUNS.get() == Runs::Single {
             return false;
         }
         let pipeline = self.pipeline as crate::object::This;
-        let Some(m) = &mut self.mesh else { return false };
-        m.joins = None;
-        let Some(run) = m.run.filter(|run| run.at == (list.id(), list.mesh_breaks())) else {
-            return false;
-        };
         if crate::pipeline::is_skipped(pipeline) {
             return false;
         }
@@ -428,9 +522,28 @@ impl State {
                 if !run.shares(expected, records.min(RECORDS_MOST)) {
                     return false;
                 }
-                m.joins = expected;
+                self.mesh.get_or_insert_default().joins = expected;
                 true
             }
+        }
+    }
+
+    /// Without enhanced barriers, where no run takes the mesh draw `asked`: whether one is to begin
+    /// whose dispatches, this draw's too, all go ahead of its draws (the module's notes). Not for a
+    /// draw that has to have a run for itself.
+    pub(crate) fn mesh_run_may_begin_ahead(&mut self, list: &HostList, asked: Asked) -> bool {
+        legacy::on() && self.mesh_fits(&Run::new(list), asked)
+    }
+
+    /// Begins it in `list`, the part that is to be ahead of its draws.
+    pub(crate) fn mesh_run_begins(&mut self, list: &HostList) {
+        self.mesh.get_or_insert_default().begin(list);
+    }
+
+    /// The run in progress takes no more draws.
+    pub(crate) fn mesh_run_ends(&mut self) {
+        if let Some(run) = self.mesh.as_mut().and_then(|m| m.run.as_mut()) {
+            run.over = true;
         }
     }
 
@@ -470,6 +583,26 @@ impl State {
     pub(crate) fn mesh_run_goes_on_in(&mut self, list: &HostList) {
         if let Some(run) = self.mesh.as_mut().and_then(|m| m.run.as_mut()) {
             run.at = (list.id(), list.mesh_breaks());
+        }
+    }
+
+    /// A mesh draw's dispatches stand in `list` itself, behind them the wait for its draw. The run
+    /// goes on, but not without enhanced barriers (the module's notes).
+    fn mesh_drawn_in_place(&mut self, list: &HostList) {
+        if legacy::on() {
+            self.mesh_run_ends();
+        } else {
+            self.mesh_run_goes_on_in(list);
+        }
+    }
+
+    /// The dispatches of a mesh draw begun in `list` itself could not be recorded: a run begun for
+    /// it leaves its buffers, without enhanced barriers, as one that has its draw does.
+    fn mesh_left_in_place(&mut self, list: &HostList) {
+        let run = self.mesh.as_ref().and_then(|m| m.run).filter(|run| run.at.0 == list.id() && !run.over);
+        if let Some(run) = run.filter(|_| legacy::on()) {
+            waits(list, At::Written, run.made);
+            self.mesh_run_ends();
         }
     }
 
@@ -519,6 +652,9 @@ impl State {
                 self.mesh_indirect(list, ahead, e, arena, &asked)
             }
         };
+        if draws.is_none() && ahead.is_none() {
+            self.mesh_left_in_place(list);
+        }
         let Some(m) = self.mesh.as_mut() else { return false };
         if draws.as_ref().is_some_and(|draws| !matches!(draws, Draws::Direct { indices: 0, .. })) {
             m.drew();
@@ -581,8 +717,8 @@ impl State {
             if let Some((param, _)) = base {
                 self.sent.forget(true, param);
             }
-            waits(list, At::Written);
-            self.mesh_run_goes_on_in(list);
+            waits(list, At::Written, false);
+            self.mesh_drawn_in_place(list);
             first += n;
             // (At most 65,535 groups of 256 primitives: below 2^26.)
             let draws = Draws::Direct { place, indices: e.shape.indices_of(n) as u32 };
@@ -613,9 +749,6 @@ impl State {
         if records < asked.records {
             once!(asked.records, "mesh draws: an indirect one of more than 64 records, the rest are dropped");
         }
-        let made = list.indirect_slot(MADE_BYTES * u64::from(records))?;
-        // SAFETY: a live buffer.
-        let made_gpu = unsafe { made.0.GetGPUVirtualAddress() } + made.1;
         let draw = mesh_counts::Draw { program: e.program, arguments: asked.title };
         let m = self.mesh.get_or_insert_default();
         let expected = m.joins.take().or_else(|| expected(e, draw));
@@ -634,6 +767,12 @@ impl State {
             alone: !joins && expected.is_none_or(|bytes| bytes > ROOM - SHARE),
             fresh: false,
         });
+        let made = match &arena.arguments {
+            Some(arguments) => (arguments.clone(), MADE_BYTES * u64::from(shared.records)),
+            None => list.indirect_slot(MADE_BYTES * u64::from(records))?,
+        };
+        // SAFETY: a live buffer.
+        let made_gpu = unsafe { made.0.GetGPUVirtualAddress() } + made.1;
         let header = HEADERS + HEADER * shared.records;
         shared.records += records;
         shared.expected = shared.expected.saturating_add(expected.unwrap_or(0));
@@ -641,7 +780,7 @@ impl State {
         let (number, note) = mesh_counts::record(draw, shared.run, group_bytes(e) as u32)?;
         let (makes, writes) = ahead.map_or((list, list), |a| (a.made, a.written));
         if std::mem::take(&mut shared.fresh) {
-            waits(makes, At::FirstMade);
+            waits(makes, At::FirstMade, false);
         }
         let apart = !std::ptr::eq(makes, writes);
         shared.fresh = begins && apart;
@@ -681,7 +820,7 @@ impl State {
         noted!(makes, order::Event::write(arena.gpu + 4 * u64::from(header), 4 * u64::from(HEADER * records)));
         noted!(makes, order::Event::take(arena.gpu + 4 * u64::from(TAKEN), begins));
         if !apart {
-            waits(makes, At::Made);
+            waits(makes, At::Made, false);
         }
         // The header of record `i`.
         let output = |i: u32| (header + HEADER * i) << 1 | u32::from(e.corners);
@@ -697,6 +836,9 @@ impl State {
         } else {
             self.host_compute_lost();
             self.mesh_run_goes_on_in(list);
+            if let Some(run) = self.mesh.as_mut().and_then(|m| m.run.as_mut()) {
+                run.made = true;
+            }
             if !self.mesh_bind(list, e, output(0)) {
                 return None;
             }
@@ -722,8 +864,8 @@ impl State {
             state.sent.forget(true, param);
         }
         if ahead.is_none() {
-            waits(list, At::Written);
-            self.mesh_run_goes_on_in(list);
+            waits(list, At::Written, true);
+            self.mesh_drawn_in_place(list);
         }
         Some(Draws::Indirect {
             made,
@@ -999,12 +1141,15 @@ thread_local! {
 
 /// Whether waits stand where a card that runs work side by side needs them, which no picture of a
 /// software device shows: what each list was given that touches the arena or the arguments, in the
-/// order it was given it.
+/// order it was given it. Without enhanced barriers also whether each use finds the buffer in its
+/// state.
 #[cfg(test)]
 pub(crate) mod order {
     use std::cell::{Cell, RefCell};
 
-    use super::At;
+    use windows::Win32::Graphics::Direct3D12::*;
+
+    use super::{ARENA, At, READ, arena, legacy};
     use crate::host::HostList;
 
     thread_local! {
@@ -1038,6 +1183,12 @@ pub(crate) mod order {
             bytes: (u64, u64),
             shared: Option<(u32, u32)>,
         },
+        /// A transition of the whole buffer at this address.
+        State {
+            at: u64,
+            before: D3D12_RESOURCE_STATES,
+            after: D3D12_RESOURCE_STATES,
+        },
     }
 
     impl Event {
@@ -1069,21 +1220,85 @@ pub(crate) mod order {
         NOTED.with_borrow_mut(|noted| noted.push((list.id(), event)));
     }
 
+    /// Notes the transitions among `barriers`.
+    pub(super) fn transitions(list: &HostList, barriers: &[D3D12_RESOURCE_BARRIER]) {
+        for barrier in barriers.iter().filter(|b| b.Type == D3D12_RESOURCE_BARRIER_TYPE_TRANSITION) {
+            // SAFETY: the member its type names, of a live buffer.
+            unsafe {
+                let of = &barrier.Anonymous.Transition;
+                let at = of.pResource.as_ref().map_or(0, |buffer| buffer.GetGPUVirtualAddress());
+                note(list, Event::State { at, before: of.StateBefore, after: of.StateAfter });
+            }
+        }
+    }
+
+    /// The uses among `noted` that do not find the arena or the arguments in the state they need,
+    /// and the transitions out of another state than the buffer has, by D3D12's rules for buffers
+    /// in one `ExecuteCommandLists` call of `lists`: the common state at its start, which the first
+    /// use leaves for its own, and no other change without a transition. And whether a buffer is
+    /// left in another state than any list's first run names.
+    fn wrong_states(noted: &[(u64, Event)], lists: &[u64]) -> Vec<String> {
+        let mut wrong = Vec::new();
+        let Some(arena) = arena().filter(|_| legacy::on()) else { return wrong };
+        let made = arena.arguments.as_ref().expect("a buffer for the arguments");
+        // SAFETY: a live buffer.
+        let (from, bytes) = unsafe { (made.GetGPUVirtualAddress(), made.GetDesc().Width) };
+        const WRITTEN: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
+        for (name, (from, end), read, rests) in [
+            ("the arena", (arena.gpu, arena.gpu + ARENA), WRITTEN, READ),
+            (
+                "the arguments",
+                (from, from + bytes),
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+                D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            ),
+        ] {
+            let mut state = D3D12_RESOURCE_STATE_COMMON;
+            for (list, event) in lists.iter().flat_map(|list| noted.iter().filter(move |(at, _)| at == list)) {
+                let (needed, after) = match *event {
+                    Event::Touch { by, bytes, .. } if (from..end).contains(&bytes.0) => {
+                        let needed = match by {
+                            By::Write | By::Add => WRITTEN,
+                            // (The headers are read through the view that is written through.)
+                            By::Read => read,
+                            By::Draw => rests,
+                        };
+                        (needed, needed)
+                    }
+                    Event::State { at, before, after } if at == from => (before, after),
+                    _ => continue,
+                };
+                if state != D3D12_RESOURCE_STATE_COMMON && state != needed {
+                    wrong.push(format!("list {list}: {name} is in {:#x} at {event:x?}", state.0));
+                }
+                state = after;
+            }
+            if state != D3D12_RESOURCE_STATE_COMMON && state != rests {
+                wrong.push(format!("{name} is left in {:#x}", state.0));
+            }
+        }
+        wrong
+    }
+
     /// What this thread noted so far, by the host list's number.
     pub(crate) fn taken() -> Vec<(u64, Event)> {
         NOTED.take()
     }
 
-    /// What of `noted` a wait is missing for, the host lists run in the order of `lists`.
+    /// What of `noted` a wait is missing for, the host lists run in the order of `lists`, and what
+    /// a buffer is in the wrong state for.
     pub(crate) fn missing(noted: &[(u64, Event)], lists: &[u64]) -> Vec<String> {
-        let mut wrong = Vec::new();
+        let mut wrong = wrong_states(noted, lists);
         // What nothing waited for yet.
         let mut open: Vec<Event> = Vec::new();
         for (list, event) in lists.iter().flat_map(|list| noted.iter().filter(move |(at, _)| at == list)) {
-            let Event::Touch { by, bytes, shared } = *event else {
-                let all = matches!(event, Event::Wait { all: true });
-                open.retain(|e| !all && matches!(e, Event::Touch { by: By::Draw, .. }));
-                continue;
+            let (by, bytes, shared) = match *event {
+                Event::Touch { by, bytes, shared } => (by, bytes, shared),
+                Event::Wait { all } => {
+                    open.retain(|e| !all && matches!(e, Event::Touch { by: By::Draw, .. }));
+                    continue;
+                }
+                Event::State { .. } => continue,
             };
             for earlier in &open {
                 let Event::Touch { by: before, bytes: of, shared: with } = *earlier else { continue };
@@ -1140,6 +1355,10 @@ pub(crate) mod test_support {
             for (i, w) in words.iter().enumerate() {
                 self.storage[from + 4 * i..][..4].copy_from_slice(&w.to_le_bytes());
             }
+            self.at(at)
+        }
+
+        pub(crate) fn at(&self, at: usize) -> u64 {
             (self.start + at) as u64
         }
     }
@@ -1226,7 +1445,7 @@ pub(crate) mod test_support {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use larp_shader::emit::mesh_programs::{LANES, PRIMITIVES, Pixel, emulating};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC};
@@ -1384,6 +1603,17 @@ mod tests {
             assert!(s.execute_indirect(list, None, (10, 12, 2), at, None) == Prepare::Ready);
         }),
     ];
+
+    /// Every scene, for a debug layer that listens (`crate::barriers`' tests): says its picture's
+    /// name.
+    pub(crate) fn draw_scenes() {
+        let host = crate::host::host().expect("a D3D12 host");
+        for (scene, record) in SCENES {
+            let mut memory = Memory::new();
+            let drawn = emulating(true, || picture(host, |list, state| record(list, state, &mut memory)));
+            eprintln!("picture of {scene}: {}", name(&drawn));
+        }
+    }
 
     /// The layer's draws of mesh pipelines give the same picture with mesh shaders and without.
     /// Where the device has none, the pictures' names are printed beside those of a device that
