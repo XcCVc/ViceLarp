@@ -12,18 +12,24 @@ function Shot($name) {
 }
 function Rest($p, $secs) { $p.Refresh(); $a = $p.TotalProcessorTime.TotalSeconds; Start-Sleep $secs; $p.Refresh(); [math]::Round(($p.TotalProcessorTime.TotalSeconds - $a) * 100 / $secs, 1) }
 function Inis($tag) { Get-ChildItem C:\Larp -Recurse -Include settings.ini, launcher.ini, controls.ini -ErrorAction SilentlyContinue | ForEach-Object { "--- $tag $($_.FullName)"; Select-String -Path $_.FullName -Pattern 'motion_blur|^\[|f10_synced|frame_rate|upscaler' | ForEach-Object { $_.Line } } }
-New-Item -ItemType Directory -Force C:\Larp\game | Out-Null; Set-Content C:\Larp\game\game_scarlett_master.exe 'not a game'
+New-Item -ItemType Directory -Force C:\Larp\game, C:\Larp\data\1A2B3C4D\saves\slots | Out-Null
+Set-Content C:\Larp\game\game_scarlett_master.exe 'not a game'; Set-Content C:\Larp\game\MicrosoftGame.config 'x'
+Set-Content C:\Larp\data\1A2B3C4D\saves\slots\a.sav 'made up'
+Set-Content C:\Larp\data\1A2B3C4D\settings.ini "[picture]`nreflex = on"
+Copy-Item .github\winsmoke.ini C:\Larp\launcher.ini
+Set-Content C:\Larp\game-dir.txt 'C:\Larp\game'
 [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 1900, 1060
 $p = Start-Process C:\Larp\ViceLarp.exe -WorkingDirectory C:\Larp -PassThru
-Start-Sleep 40
+Start-Sleep 45
 if ($p.HasExited) { "the launcher closed: $($p.ExitCode)"; Shot 'closed'; exit 1 }
 "window: '$($p.MainWindowTitle)' $($p.MainWindowHandle)"
 $names = 'play', 'mods', 'runs', 'graphics', 'controls', 'language', 'tools', 'about'
 for ($i = 1; $i -le 8; $i++) {
   $null = $ws.AppActivate($p.Id); Start-Sleep -Milliseconds 400
-  [System.Windows.Forms.SendKeys]::SendWait("^$i"); Start-Sleep 6
+  [System.Windows.Forms.SendKeys]::SendWait("^$i"); Start-Sleep 3
   Shot "$i-$($names[$i-1])"
-  "$($names[$i-1]): $(Rest $p 10)% of one core at rest"
+  $moving = Rest $p 5; Start-Sleep 25
+  "$($names[$i-1]): $moving% just used, $(Rest $p 10)% of one core at rest"
 }
 $p.Refresh(); "memory: $([math]::Round($p.WorkingSet64/1MB)) MB, handles $($p.HandleCount), threads $($p.Threads.Count)"
 foreach ($blur in 'as shipped', 'on') {

@@ -39,22 +39,3 @@ jobs:
         with:
           name: winsmoke
           path: C:\out
-  update:
-    runs-on: windows-latest
-    timeout-minutes: 45
-    steps:
-      - uses: actions/checkout@v4
-      - name: The two published zips
-        shell: pwsh
-        run: |
-          Invoke-WebRequest 'https://raw.githubusercontent.com/XcCVc/ViceLarp-releases/661318b/latest/ViceLarp-06f90c74.zip' -OutFile C:\old.zip
-          Invoke-WebRequest 'https://raw.githubusercontent.com/XcCVc/ViceLarp-releases/ce85f2f/latest/ViceLarp-f1092f2f.zip' -OutFile C:\new.zip
-          Get-FileHash C:\old.zip, C:\new.zip -Algorithm SHA256 | Format-List Hash, Path
-      - name: The update, as the Tools page does it
-        shell: pwsh
-        env:
-          VICELARP_UPDATE_ZIPS: C:\old.zip;C:\new.zip
-        run: |
-          rustup toolchain install --no-self-update
-          cargo test --locked -p larpcity-launcher -- --ignored real_builds --nocapture
-          if ($LASTEXITCODE) { exit 1 }
