@@ -520,11 +520,6 @@ fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
     let (size, render) = sizes(ROWS);
     let generator = Generator::new(&card, shared, size, render);
     let all = 1..=MOST as usize;
-<<<<<<< HEAD
-    for (name, how, floor, multipliers) in
-        [("driving, turn", Interface::InPicture, 33.5, all), ("interface", Interface::PutBack, 35.0, 3..=3)]
-    {
-=======
     for (name, how, floor, multipliers) in [
         ("driving, turn", Interface::InPicture, 35.4, all),
         ("interface", Interface::PutBack, 35.0, 3..=3),
@@ -532,20 +527,15 @@ fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
         // (35.3 while the wall past the picture's edge and what stands still were guessed from one place alone.)
         ("on foot, turn", Interface::InPicture, 36.0, 2..=2),
     ] {
->>>>>>> 0e74f520
         let scene = super::scenes::all().into_iter().find(|s| s.name == name).expect(name);
         let drawn = Drawn::new(&scene, how, ROWS, &multipliers.clone().collect::<Vec<_>>(), 2);
         let inputs = [0, 1].map(|i| Inputs::new(&card, &drawn.given[i], size, render));
         for (each, cut) in multipliers.flat_map(|each| [(each, false), (each, true)]) {
             let m = measure(&generator, &drawn, &inputs, each, cut);
             let what = format!("{name} at {}x{}", each + 1, if cut { ", behind a cut" } else { "" });
-<<<<<<< HEAD
-            println!("{what}: {:.2?} dB, late {:.2?}, moved {:.2}", m.whole, m.late, m.moved);
-=======
             println!("{what}: {:.2?} dB, late {:.2?}, moved {:.2}, middle {:.2?}", m.whole, m.late, m.moved, m.middle);
             // (Shared by four groups of the pass that finds what stands still, the dot was off by 4.9.)
             assert!(name != "small dot" || most(&m.middle) < 3.0, "{what}: the dot at the middle: {:?}", m.middle);
->>>>>>> 0e74f520
             for (k, &made) in m.whole.iter().enumerate() {
                 let at = sixtieth(k + 1, each + 1);
                 let (truth, t) = (&drawn.truth[&at].picture, at as f32 / 60.0);

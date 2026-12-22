@@ -386,12 +386,6 @@ float4 out_of(float3 c, float a)
         return float4(pq_decode(c / 255.0), a);
     return float4(saturate(c / 255.0), saturate(a / 255.0));
 }
-<<<<<<< HEAD
-float off(float3 a, float3 b)
-{
-    const float3 d = abs(a - b);
-    return max(d.r, max(d.g, d.b));
-}
 #if PASS == 8 // ---------------- what stands still on the screen: once a generation, for all its frames ----------------
 // The interface in the picture, subtitles, a sight: the title's motion is that of what is behind them. Such a place is
 // about the same in both real frames, and followed with the motion the two are not the same, though what the motion
@@ -403,19 +397,6 @@ bool same_thing(float4 there, float2 m, float rz, float2 mine)
 {
     return meters(max(there.z, there.w)) > meters(rz) * 0.8 - 0.1 && length(m - mine) < 0.25 * length(mine) + 2.0;
 }
-=======
-#if PASS == 8 // ---------------- what stands still on the screen: once a generation, for all its frames ----------------
-// The interface in the picture, subtitles, a sight: the title's motion is that of what is behind them. Such a place is
-// about the same in both real frames, and followed with the motion the two are not the same, though what the motion
-// leads to is there to be seen (nothing nearer covers it). Where both hold (one color, a pattern that repeats) the 8 by
-// 8 pixels around decide: a wall or the sky is also unchanged at most places while its windows go by.
-groupshared uint stand, go;
-// Is what `there` holds, moving by `m` as it does, the thing at `rz` followed by `mine`, with nothing nearer beside it?
-bool same_thing(float4 there, float2 m, float rz, float2 mine)
-{
-    return meters(max(there.z, there.w)) > meters(rz) * 0.8 - 0.1 && length(m - mine) < 0.25 * length(mine) + 2.0;
-}
->>>>>>> 0e74f520
 // `want` against what is at `q`, a pixel of play each way: an edge that comes a little beside its place is the same.
 float differs(Texture2D<float4> tex, float2 q, float3 want)
 {
@@ -562,25 +543,6 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
         // (nor does A show it there: between two legs, both frames have a leg where it leads)
         if (!seenB && (!inside(qA) || meters(al.z) < zP * 0.97 - 0.05 || meters(al.z) > zP * 1.3 + 1.0))
         {
-<<<<<<< HEAD
-            const float2 q = c + (1.0 - u) * cm * sc;
-            const int2 iq = texelA(q);
-            const float4 a = ownA[iq];
-            const float2 am = a.xy;
-            const float rr = length(am - cm);
-            if (inside(q) && rr < near_r)
-            {
-                near_r = rr;
-                near_ = float3(cm, a.z);
-            }
-            if (inside(q) && rr < max(2.0, 0.25 * length(cm)) && meters(a.z) > best_z)
-            {
-                best_z = meters(a.z);
-                best = float3(cm, a.z);
-            }
-            cm = am;
-            u = share(ratio(c / lim, a.z));
-=======
             const float4 w = behind(c, v, u);
             // (Without a proof only where it is behind the thing: a crossing car came out worse otherwise.)
             if (w.w > 0.0 || meters(w.z) > thing_z * 1.05)
@@ -594,32 +556,8 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
                 al = ownA[texelA(qA)];
                 bl = ownB[texelB(qB)];
             }
->>>>>>> 0e74f520
         }
     }
-<<<<<<< HEAD
-    if (hole)
-        u = share(ratio(c / lim, v.z));
-    float2 m = v.xy * sc;
-    float2 qA = c + (1.0 - u) * m, qB = c - u * m;
-    float zP = meters(v.z);
-    float4 al = ownA[texelA(qA)], bl = ownB[texelB(qB)];
-    bool seenB = !hole;
-    // The rim: B's motion was dilated, so what is right beside something nearer came here with that thing's motion, a
-    // line of standing background round everything that moves otherwise. Where neither frame has the thing itself, this
-    // is the background: its own motion.
-    if (!hole && inside(qA) && inside(qB) && meters(al.z) > zP * 1.2 + 0.3 && meters(bl.z) > zP * 1.2 + 0.3)
-    {
-        v = float4(bl.xyz, FILLED);
-        u = share(ratio(c / lim, v.z));
-        m = v.xy * sc;
-        qA = c + (1.0 - u) * m;
-        qB = c - u * m;
-        zP = meters(v.z);
-        al = ownA[texelA(qA)];
-        bl = ownB[texelB(qB)];
-        seenB = meters(bl.z) > zP * 0.8 - 0.1;
-=======
     // The same where what is beside is hardly farther (the road under a car, from above), told by its motion, alike in
     // both frames and not the thing's: only past the thing's soft edge (`w`), and only where a frame is seen to have
     // it, moving so. (By the depth alone, or by one frame's word, a car's side went with the road.)
@@ -646,7 +584,6 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
             seenB = okB;
             onlyB = !okA;
         }
->>>>>>> 0e74f520
     }
     const float4 cA = bilinear(frameA, qA);
     const float4 cB = bilinear(frameB, qB);
@@ -654,11 +591,7 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
     // A sample that lands on what stands still over the scene is not of the scene.
     const bool apart = off(cA.rgb, cB.rgb) > 48.0;
     const bool overA = apart && inA && still[int2(qA)] != 0u, overB = apart && inB && still[int2(qB)] != 0u;
-<<<<<<< HEAD
-    bool visA = inA && !overA, visB = seenB && inB && !overB;
-=======
     bool visA = inA && !overA && !onlyB, visB = seenB && inB && !overB;
->>>>>>> 0e74f520
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     const float2 mA_land = inA ? al.xy : float2(1e4, 1e4); // how A's sample moves (unknown: huge)
     if (visA)
@@ -729,20 +662,6 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
                     want = !inside(c - u * bl.xy * sc);
             }
         }
-<<<<<<< HEAD
-        if (want && off(o.rgb, here.rgb) > 2.0)
-        {
-            const float3 A0 = lp5(frameA, float2(p)), B0 = lp5(frameB, float2(p));
-            float kst = kdis * (1.0 - saturate((off(A0, B0) - 6.0) / 6.0));
-            // only what the title's motion does not describe: followed with it, this place is not the same
-            if (kst > 0.0)
-            {
-                const float2 pA = c + mbh, pB = c - mah;
-                float moves = 1e4;
-                if (inside(pA))
-                    moves = off(B0, lp5(frameA, pA));
-                if (inside(pB))
-=======
         // (Two frames this far apart at the pixel itself are not the same place: see `unlike` below.)
         if (want && du < 24.0 && off(o.rgb, here.rgb) > 2.0)
         {
@@ -774,7 +693,6 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
                 if (all(pA >= 8.0) && all(pA < lim - 8.0))
                     moves = off(B0, lp5(frameA, pA));
                 if (all(pB >= 8.0) && all(pB < lim - 8.0))
->>>>>>> 0e74f520
                     moves = min(moves, off(A0, lp5(frameB, pB)));
                 kst *= moves < 1e4 ? saturate((moves - off(A0, B0) - 3.0) / 6.0) : 0.0;
             }
