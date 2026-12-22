@@ -15,12 +15,19 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: vicelarp-*
-          run-id: 51056470171
+          run-id: 51104181237
           github-token: ${{ github.token }}
           merge-multiple: true
           path: C:\Larp
       - shell: pwsh
         run: Get-Content C:\Larp\build.txt
+      - name: The card check of the shipped exe
+        shell: pwsh
+        run: |
+          $p = Start-Process C:\Larp\ViceLarp.exe -ArgumentList '--card-check' -RedirectStandardOutput C:\card.txt -PassThru -Wait -NoNewWindow
+          "--- card check: exit $($p.ExitCode)"
+          Get-Content C:\card.txt | ForEach-Object { "--- card check: $_" }
+          if ($p.ExitCode -ne 0 -or (Get-Content C:\card.txt)[-1] -ne 'done') { if ((Get-Content C:\card.txt) -ne 'done') { throw 'the card check gave no answer' } }
       - name: A software OpenGL (this runner has no card)
         shell: pwsh
         run: |
