@@ -1,519 +1,12 @@
-// Loads GG-Police.asi with a fake Kerosene, a fake ViceHook (../gg-extras/test/fakehook.cpp) and a fake GG Engine
-// table, and plays the Police rows through a small made-up world: `test/run.sh` and `build.bat test` run it.
+// Loads GG-Police.asi with a fake Kerosene, a fake ViceHook (../gg-extras/test/fakehook.cpp) and a fake
+// GG Engine table, and plays the Police rows through a small made-up world (world.h): `test/run.sh` and
+// `build.bat test` run it. The stops' own checks are in stops_test.h.
 //   host.exe <work folder> <GG-Police.asi> [bridge]
 //     bridge: a Kerosene with the LarpCity bridge (../gg-extras/test/fakekerosene.cpp, loaded as Kerosene.asi);
 //     without it, stock Kerosene: the rows that need the bridge must be greyed out and never call it.
-#include <windows.h>
+#include "world.h"
 
-#include <cmath>
-#include <cstdio>
-#include <cstring>
-#include <map>
-#include <set>
-#include <string>
-#include <utility>
-#include <vector>
-
-#include "gg_engine.h"
-#include "kerosene_addon.h"
-#include "larp_bridge.h"
-
-namespace {
-int g_fails = 0, g_checks = 0;
-void ck(bool pass, const char* what) {
-    ++g_checks;
-    if (!pass) ++g_fails;
-    std::printf("%s  %s\n", pass ? "ok  " : "FAIL", what);
-}
-
-// ---- the native ids the world answers ---------------------------------------------------------------------------
-enum : uint64_t {
-    PLAYER_PED_ID = 0x6471F11FF69D8A77ull, DOES_ENTITY_EXIST = 0xD1F0E9882BD42914ull, IS_ENTITY_A_PED = 0xD225B15A307E896Eull,
-    IS_ENTITY_DEAD = 0x18AFB44582A4E077ull, GET_ENTITY_COORDS = 0x6C660BB25792A0F9ull, GET_VEHICLE_PED_IS_USING = 0xE5D157829F6B52FEull,
-    IS_SCREEN_FADED_IN = 0x0430B50DC8065BD9ull, GET_IS_LOADING_SCREEN_ACTIVE = 0x6F9A64F38E2B40A7ull,
-    IS_PLAYER_SWITCH_IN_PROGRESS = 0xAD6886E212DF34E0ull, GET_PLAYER_INDEX = 0x26A8372BB81C7A4Full,
-    IS_PED_A_PLAYER = 0x73934974EDACB3CBull, GET_PED_NEARBY_PEDS = 0x8173B594DC070A03ull,
-    SET_MAX_WANTED_LEVEL = 0x11DC91E6D75B42D3ull, GET_MAX_WANTED_LEVEL = 0x1D4867B52FB3052Eull,
-    CLEAR_PLAYER_WANTED_LEVEL = 0x6D738559B1B46693ull, GET_PLAYER_WANTED_LEVEL = 0xF6740262543ACD06ull,
-    SET_DISABLE_PLAYER_WANTED_LEVEL = 0xC6E004E4798B2EC7ull, SET_POLICE_IGNORE_PLAYER = 0x3CDC5451252F7504ull,
-    BLIP_ADD_FOR_COORDS = 0x09692FFDAAB262ACull, DOES_BLIP_EXIST = 0xBF7F4C4E327D05E8ull, SET_BLIP_COORDS = 0x1DC2B631B0098B0Aull,
-    REMOVE_BLIP = 0xB8555AB50D3C3625ull, SET_PED_INTO_VEHICLE = 0x61E3F9C208A4F29Dull, IS_VEHICLE_SEAT_FREE = 0x355B131B1FAD3E4Eull,
-    SET_VEHICLE_FIXED = 0x562E51A9867EED7Dull, CLEAR_PED_TASKS = 0xE9500D321E10C3EDull,
-    SET_BLOCKING_OF_NON_TEMPORARY_EVENTS = 0x9268240B607556B2ull, SET_PED_KEEP_TASK = 0xF043FD1068E2C789ull,
-    TASK_HANDS_UP = 0x865806EF0D154CE6ull, TASK_FLEE_PED = 0x9202831602BAE8A5ull,
-    GET_ENTITY_PLAYER_IS_FREE_AIMING_AT = 0xF47CF152597E83EEull, GET_ENTITY_POPULATION_TYPE = 0x492847A4521D779Dull,
-    IS_PED_IN_ANY_VEHICLE = 0xE2DA35F466854298ull, IS_ENTITY_A_VEHICLE = 0xA03313B33C26950Bull,
-    GET_ENTITY_MODEL = 0x6DEF2C9A2589560Cull, IS_PED_HUMAN = 0x566D8862467FF9E2ull,
-    GET_CLOSEST_VEHICLE = 0xC9BAE7E4AD0BA2FCull, GET_CLOSEST_PED = 0x58807E9B3CC54789ull,
-};
-// What the addon changes in the game: none of these may run while there is no player, it is dead or loading.
-const uint64_t kActions[] = {SET_MAX_WANTED_LEVEL, CLEAR_PLAYER_WANTED_LEVEL, SET_DISABLE_PLAYER_WANTED_LEVEL,
-                             SET_POLICE_IGNORE_PLAYER, BLIP_ADD_FOR_COORDS, SET_BLIP_COORDS, REMOVE_BLIP,
-                             SET_PED_INTO_VEHICLE, SET_VEHICLE_FIXED, CLEAR_PED_TASKS, SET_BLOCKING_OF_NON_TEMPORARY_EVENTS,
-                             SET_PED_KEEP_TASK, TASK_HANDS_UP, TASK_FLEE_PED, GET_PED_NEARBY_PEDS,
-                             GET_ENTITY_PLAYER_IS_FREE_AIMING_AT};
-constexpr uint64_t kStanier = 0xBF0A70C52349C98Full, kBuzzard = 0x964E35F77D2E6F77ull;
-uint32_t joaat(const char* s) {
-    uint32_t h = 0;
-    for (; *s; ++s) {
-        const char c = (*s >= 'A' && *s <= 'Z') ? char(*s - 'A' + 'a') : *s;
-        h += uint8_t(c);
-        h += h << 10;
-        h ^= h >> 6;
-    }
-    h += h << 3;
-    h ^= h >> 11;
-    h += h << 15;
-    return h;
-}
-
-// ---- the world ------------------------------------------------------------------------------------------------
-struct Ped {
-    float x = 0, y = 0, z = 1;
-    bool exists = true, dead = false, player = false, inCar = false;
-    bool human = true;  // false: a dog, a bird
-    bool ped = true;  // false: the game reused the handle for something that isn't a person
-    uint32_t pop = 4;  // the street's own people
-    bool blocking = false, keep = false;
-    int handsUp = 0, flee = 0, cleared = 0, handsMs = 0;
-};
-struct Blip {
-    uint32_t style;
-    float x, y;
-};
-constexpr uint64_t kJason = 0x5EED00000000ABCDull, kLucia = 0x5EED00000000DCBAull;  // made up: two characters
-constexpr uint64_t kPlayer = 0x10, kCar = 0x20, kOtherCar = 0x30, kPedBase = 0x100;
-struct World {
-    bool player = true, dead = false, faded = true, loading = false, switching = false;
-    float x = 0.f, y = 0.f, z = 1.f;
-    bool inCar = false, carExists = false, carDead = false, driverFree = true;
-    uint64_t who = kJason;  // the character played
-    uint64_t carModel = 0;  // the model of the vehicle behind the handle kCar
-    float cx = 10.f, cy = 0.f;
-    int wanted = 0, maxWanted = 5, seat = 99;
-    bool wantedOff = false, ignored = false;
-    uint64_t aimed = 0;
-    std::vector<Ped> peds;
-    int nearbyMode = 0;  // 0 the game's array, 1 a null pointer, 2 a pointer to nowhere, 3 a count too large to be true
-    uint64_t arr[5 + 2 * 80] = {};
-    std::map<int, Blip> blips;
-    int nextBlip = 100, blipRemoves = 0, badRemoves = 0, badMoves = 0, fixed = 0;
-    std::map<uint64_t, int> calls;
-} W;
-
-float fl(uint64_t cell) {
-    float f;
-    std::memcpy(&f, &cell, 4);
-    return f;
-}
-float hi(uint64_t cell) { return fl(cell >> 32); }
-void retV(uint64_t* ret, float x, float y, float z) {
-    float v[4] = {x, y, z, 0.f};
-    std::memcpy(ret, v, 16);
-}
-Ped* pedOf(uint64_t a) {
-    const uint64_t i = a - kPedBase;
-    return a >= kPedBase && i < W.peds.size() ? &W.peds[size_t(i)] : nullptr;
-}
-
-int g_closest = 0;  // GET_CLOSEST_VEHICLE / GET_CLOSEST_PED, over the whole run
-void native(uint64_t id, const uint64_t* a, int count, uint64_t* ret) {
-    ++W.calls[id];
-    (void)count;
-    if (id == GET_CLOSEST_VEHICLE || id == GET_CLOSEST_PED) ++g_closest;
-    Ped* p = pedOf(a[0]);
-    switch (id) {
-    case PLAYER_PED_ID:
-        if (W.player) {
-            ret[0] = kPlayer;
-            ret[1] = 1;
-        }
-        break;
-    case DOES_ENTITY_EXIST: ret[0] = (a[0] == kPlayer && W.player) || (a[0] == kCar && W.carExists) || (p && p->exists); break;
-    case IS_ENTITY_A_PED: ret[0] = a[0] == kPlayer || (p && p->ped); break;
-    case IS_ENTITY_A_VEHICLE: ret[0] = a[0] == kCar && W.carExists; break;
-    case GET_ENTITY_MODEL: ret[0] = a[0] == kPlayer ? W.who : a[0] == kCar && W.carExists ? W.carModel : 0; break;
-    case IS_PED_HUMAN: ret[0] = a[0] == kPlayer || (p && p->human); break;
-    case IS_ENTITY_DEAD: ret[0] = a[0] == kPlayer ? W.dead : a[0] == kCar ? W.carDead : (p && p->dead); break;
-    case IS_PED_A_PLAYER: ret[0] = a[0] == kPlayer || (p && p->player); break;
-    case GET_ENTITY_COORDS:
-        if (p) retV(ret, p->x, p->y, p->z);
-        else if (a[0] == kCar || (a[0] == kPlayer && W.inCar)) retV(ret, W.cx, W.cy, 1.f);
-        else retV(ret, W.x, W.y, W.z);
-        break;
-    case GET_VEHICLE_PED_IS_USING:
-        if ((a[0] == kPlayer && W.inCar) || (p && p->inCar)) {
-            ret[0] = a[0] == kPlayer ? kCar : kOtherCar;
-            ret[1] = 1;
-        }
-        break;
-    case IS_PED_IN_ANY_VEHICLE: ret[0] = a[0] == kPlayer ? W.inCar : (p && p->inCar); break;
-    case IS_SCREEN_FADED_IN: ret[0] = W.faded; break;
-    case GET_IS_LOADING_SCREEN_ACTIVE: ret[0] = W.loading; break;
-    case IS_PLAYER_SWITCH_IN_PROGRESS: ret[0] = W.switching; break;
-    case GET_PLAYER_INDEX: ret[0] = 0; break;
-    case GET_ENTITY_PLAYER_IS_FREE_AIMING_AT: {
-        uint64_t* out = reinterpret_cast<uint64_t*>(a[1]);
-        out[0] = W.aimed;
-        out[1] = W.aimed ? 1 : 0;
-        ret[0] = W.aimed != 0;
-        break;
-    }
-    case GET_ENTITY_POPULATION_TYPE: ret[0] = p ? p->pop : 0; break;
-    case GET_PED_NEARBY_PEDS: {
-        uint64_t* buf = reinterpret_cast<uint64_t*>(a[2]);
-        const size_t n = W.peds.size() < 80 ? W.peds.size() : 80;
-        W.arr[2] = W.nearbyMode == 3 ? 0xFFFFFFFFFFull : n;
-        for (size_t i = 0; i < n; ++i) {
-            W.arr[5 + i * 2] = kPedBase + i;
-            W.arr[6 + i * 2] = 1;
-        }
-        buf[0] = W.nearbyMode == 1 ? 0 : (W.nearbyMode == 2 ? 0x00007FFE12345000ull : reinterpret_cast<uint64_t>(W.arr));
-        break;
-    }
-    case SET_MAX_WANTED_LEVEL: W.maxWanted = int(uint32_t(a[0])); break;
-    case GET_MAX_WANTED_LEVEL: ret[0] = uint32_t(W.maxWanted); break;
-    case CLEAR_PLAYER_WANTED_LEVEL: W.wanted = 0; break;
-    case GET_PLAYER_WANTED_LEVEL: ret[0] = uint32_t(W.wanted); break;
-    case SET_DISABLE_PLAYER_WANTED_LEVEL: W.wantedOff = (a[2] & 0xFF) != 0; break;
-    case SET_POLICE_IGNORE_PLAYER: W.ignored = (a[2] & 0xFF) != 0; break;
-    case BLIP_ADD_FOR_COORDS: {
-        const int b = W.nextBlip++;
-        W.blips[b] = Blip{uint32_t(a[0]), fl(a[1]), hi(a[1])};
-        ret[0] = uint32_t(b);
-        break;
-    }
-    case DOES_BLIP_EXIST: ret[0] = W.blips.count(int(uint32_t(a[0]))) ? 1 : 0; break;
-    case SET_BLIP_COORDS: {
-        auto it = W.blips.find(int(uint32_t(a[0])));
-        if (it != W.blips.end()) {
-            it->second.x = fl(a[1]);
-            it->second.y = hi(a[1]);
-            ret[0] = 1;
-        } else {
-            ++W.badMoves;  // a marker the game no longer has
-        }
-        break;
-    }
-    case REMOVE_BLIP:  // the address of a 16-byte cell with the id: a bare id read as an address would crash the game
-        if (a[0] < 0x10000) {
-            ++W.badRemoves;
-        } else {
-            W.blips.erase(int(uint32_t(*reinterpret_cast<const uint64_t*>(a[0]))));
-            ++W.blipRemoves;
-        }
-        break;
-    case SET_PED_INTO_VEHICLE:
-        if (a[0] == kPlayer && a[2] == kCar) {
-            W.inCar = true;
-            W.seat = int(int32_t(uint32_t(a[4])));
-        }
-        break;
-    case IS_VEHICLE_SEAT_FREE: ret[0] = int32_t(uint32_t(a[2])) == -1 ? W.driverFree : 1; break;
-    case SET_VEHICLE_FIXED: ++W.fixed; break;
-    case SET_BLOCKING_OF_NON_TEMPORARY_EVENTS:
-        if (p) p->blocking = (a[2] & 0xFF) != 0;
-        break;
-    case SET_PED_KEEP_TASK:
-        if (p) p->keep = (a[2] & 0xFF) != 0;
-        break;
-    case TASK_HANDS_UP:
-        if (p) {
-            ++p->handsUp;
-            p->handsMs = int(uint32_t(a[2]));
-        }
-        break;
-    case TASK_FLEE_PED:
-        if (p) ++p->flee;
-        break;
-    case CLEAR_PED_TASKS:
-        if (p) ++p->cleared;
-        break;
-    default: break;  // every other native: zeros
-    }
-}
-std::set<uint64_t> g_missing;  // natives this "game build" lacks (nativeExists says no)
-int nativeThere(uint64_t id) { return g_missing.count(id) ? 0 : 1; }
-int callsOf(uint64_t id) {
-    auto it = W.calls.find(id);
-    return it == W.calls.end() ? 0 : it->second;
-}
-int totalCalls() {
-    int n = 0;
-    for (const auto& c : W.calls) n += c.second;
-    return n;
-}
-
-// ---- the bridge (bridge mode only) ------------------------------------------------------------------------------
-struct BridgeLog {
-    int spawns = 0, loadouts = 0, carried = 0;
-    int32_t spawnR = KEROSENE_OK, loadoutR = KEROSENE_OK, carriedR = KEROSENE_OK;
-    uint64_t key = 0;
-    std::string setup, label, name;
-    std::vector<uint32_t> weapons, carrying;
-} B;
-int32_t KEROSENE_CALL bSpawn(uint64_t key, const char* setup, const char* label) {
-    ++B.spawns;
-    B.key = key;
-    B.setup = setup ? setup : "";
-    B.label = label ? label : "";
-    return B.spawnR;
-}
-int32_t KEROSENE_CALL bLoadout(const uint32_t* w, uint32_t count, const char* name) {
-    ++B.loadouts;
-    B.weapons.assign(w, w + count);
-    B.name = name ? name : "";
-    return B.loadoutR;
-}
-int32_t KEROSENE_CALL bCarried(uint32_t* out, uint32_t cap, uint32_t* count) {
-    ++B.carried;
-    *count = 0;
-    if (B.carriedR != KEROSENE_OK) return B.carriedR;
-    for (uint32_t h : B.carrying)
-        if (*count < cap) out[(*count)++] = h;
-    return KEROSENE_OK;
-}
-int bridgeCalls() { return B.spawns + B.loadouts + B.carried; }
-int actions() {
-    int n = bridgeCalls();
-    for (uint64_t id : kActions) n += callsOf(id);
-    return n;
-}
-
-// ---- the fake GG Engine table -----------------------------------------------------------------------------------
-struct Control {
-    std::string page, label, about, why, text;
-    GgOnInt onInt = nullptr;
-    GgOnPress onPress = nullptr;
-    void* user = nullptr;
-    float value = 0.f, initial = 0.f;
-    int kind = 0;  // 0 toggle, 1 choice, 2 button, 3 label
-};
-std::vector<Control> g_controls;
-std::string g_page, g_note;
-bool g_menuOpen = false;
-std::map<std::string, float> g_kept;   // the values larp kept from the last run (by label), as larp's settings hold them
-std::map<std::string, float> g_saved;  // what set_value and the menu kept for the next run
-std::vector<std::pair<int, float>> g_later;  // kept values larp hands back later, on its own thread, menu closed
-
-int32_t addControl(const char* label, const char* about, float initial, int kind) {
-    for (size_t i = 0; i < g_controls.size(); ++i)
-        if (g_controls[i].label == label) {  // the mod started again: the same row, usable until it says otherwise (as larp)
-            g_controls[i].why.clear();
-            return int32_t(i);
-        }
-    Control c;
-    c.page = g_page;
-    c.label = label;
-    c.about = about ? about : "";
-    c.value = c.initial = initial;
-    c.kind = kind;
-    g_controls.push_back(c);
-    const int32_t id = int32_t(g_controls.size() - 1);
-    auto k = g_kept.find(label);
-    if (k != g_kept.end() && kind < 2 && k->second != initial) {  // as larp's restore(): the value now, the call later
-        g_controls.back().value = k->second;
-        g_later.emplace_back(id, k->second);
-    }
-    return id;
-}
-GgApi g_table;
-void makeTable() {
-    GgApi& t = g_table;
-    t.version = 4;
-    t.size = uint32_t(sizeof(GgApi));
-    t.register_mod = [](const char*, const char*, const char*, const char*) -> int32_t { return 0; };
-    t.add_toggle = [](int32_t, const char* l, const char* about, int32_t initial, GgOnInt f, void* u) -> int32_t {
-        const int32_t i = addControl(l, about, float(initial), 0);
-        g_controls[size_t(i)].onInt = f;
-        g_controls[size_t(i)].user = u;
-        return i;
-    };
-    t.add_slider = [](int32_t, const char* l, const char* about, float, float, float, float initial, GgOnFloat, void*) -> int32_t {
-        return addControl(l, about, initial, 1);
-    };
-    t.add_choice = [](int32_t, const char* l, const char* about, const char* const*, int32_t, int32_t initial, GgOnInt f, void* u) -> int32_t {
-        const int32_t i = addControl(l, about, float(initial), 1);
-        g_controls[size_t(i)].onInt = f;
-        g_controls[size_t(i)].user = u;
-        return i;
-    };
-    t.add_button = [](int32_t, const char* l, const char* about, GgOnPress f, void* u) -> int32_t {
-        const int32_t i = addControl(l, about, 0.f, 2);
-        g_controls[size_t(i)].onPress = f;
-        g_controls[size_t(i)].user = u;
-        return i;
-    };
-    t.add_label = [](int32_t, const char* l, const char* text) -> int32_t {
-        const int32_t i = addControl(l, "", 0.f, 3);
-        g_controls[size_t(i)].text = text ? text : "";
-        return i;
-    };
-    t.set_label = [](int32_t c, const char* text) -> int32_t {
-        if (c < 0 || size_t(c) >= g_controls.size()) return 0;
-        g_controls[size_t(c)].text = text ? text : "";
-        return 1;
-    };
-    t.get_value = [](int32_t c) -> float { return c >= 0 && size_t(c) < g_controls.size() ? g_controls[size_t(c)].value : 0.f; };
-    t.set_value = [](int32_t c, float v) -> int32_t {
-        if (c < 0 || size_t(c) >= g_controls.size()) return 0;
-        g_controls[size_t(c)].value = v;
-        g_saved[g_controls[size_t(c)].label] = v;
-        return 1;
-    };
-    t.notify = [](const char* text) { g_note = text ? text : ""; };
-    t.menu_open = []() -> int32_t { return g_menuOpen ? 1 : 0; };
-    t.fps = []() -> float { return 60.f; };
-    t.log = [](const char*) {};
-    t.set_page = [](int32_t, const char* p) -> int32_t {
-        g_page = p ? p : "";
-        return 1;
-    };
-    t.bench_begin = [](float, const char*) -> int32_t { return 0; };
-    t.bench_end = []() -> int32_t { return 0; };
-    t.bench_left = []() -> float { return -1.f; };
-    t.bench_say = [](const char*) {};
-    t.overlay_hidden = [](int32_t) {};
-    t.photo = []() -> int32_t { return 0; };
-    t.photo_filter = [](int32_t) {};
-    t.set_disabled = [](int32_t c, const char* why) -> int32_t {
-        if (c < 0 || size_t(c) >= g_controls.size()) return 0;
-        g_controls[size_t(c)].why = why ? why : "";
-        return 1;
-    };
-    t.look_assist = [](float, float, float) -> int32_t { return 0; };
-}
-Control* control(const char* label) {
-    for (Control& c : g_controls)
-        if (c.label == label) return &c;
-    return nullptr;
-}
-void missing(const char* label) {
-    std::printf("FAIL  no row %s\n", label);
-    ++g_fails;
-}
-// The kept values larp hands back on its own thread a moment later (menu closed).
-void deliverLater() {
-    for (auto& d : g_later) {
-        Control& c = g_controls[size_t(d.first)];
-        if (c.onInt) c.onInt(int32_t(d.second), c.user);
-    }
-    g_later.clear();
-}
-// You change a row in the open menu: kept for the next run, the mod called.
-void set(const char* label, float v) {
-    Control* c = control(label);
-    if (!c) return missing(label);
-    if (!c->why.empty()) return;  // larp refuses a greyed-out row
-    const bool was = g_menuOpen;
-    g_menuOpen = true;
-    c->value = v;
-    g_saved[c->label] = v;
-    if (c->onInt) c->onInt(int32_t(v), c->user);
-    g_menuOpen = was;
-}
-// You press a button in the open menu (larp refuses a greyed-out one).
-void press(const char* label) {
-    Control* c = control(label);
-    if (!c) return missing(label);
-    if (!c->why.empty() || !c->onPress) return;
-    const bool was = g_menuOpen;
-    g_menuOpen = true;
-    c->onPress(c->user);
-    g_menuOpen = was;
-}
-// The mod's own callback, greyed out or not: the mod must still not do it.
-void pressAnyway(const char* label) {
-    Control* c = control(label);
-    if (!c) return missing(label);
-    if (c->onPress) c->onPress(c->user);
-}
-// A switch reached anyway (an older larp that can't grey rows, or a value handed back): menu open, value set.
-void setAnyway(const char* label, float v) {
-    Control* c = control(label);
-    if (!c) return missing(label);
-    const bool was = g_menuOpen;
-    g_menuOpen = true;
-    c->value = v;
-    if (c->onInt) c->onInt(int32_t(v), c->user);
-    g_menuOpen = was;
-}
-std::string whyOf(const char* label) {
-    const Control* c = control(label);
-    return c ? c->why : std::string("(no row)");
-}
-std::string textOf(const char* label) {
-    const Control* c = control(label);
-    return c ? c->text : std::string();
-}
-float valueOf(const char* label) {
-    const Control* c = control(label);
-    return c ? c->value : -1.f;
-}
-bool said(const char* part) { return g_note.find(part) != std::string::npos; }
-
-// ---- the fake Kerosene ----------------------------------------------------------------------------------------
-KeroTickFn g_tick = nullptr;
-KeroEventFn g_effectsOff = nullptr, g_spawned = nullptr;
-std::map<std::string, std::pair<KeroActionFn, void*>> g_f3Actions;
-std::map<std::string, std::pair<KeroTextFn, void*>> g_f3Infos;
-void ticks(int count, double dt = 1.0 / 60.0) {
-    for (int i = 0; i < count; ++i) g_tick(nullptr, dt);
-}
-void seconds(double s) { ticks(int(s * 60.0 + 0.5)); }
-void effectsOff() {
-    KeroEventV1 e{};
-    e.type = KEROSENE_EVENT_EFFECTS_OFF;
-    g_effectsOff(nullptr, &e);
-}
-void spawned(uint64_t model, uint64_t entity) {
-    if (entity == kCar) W.carModel = model;
-    KeroEntitySpawnedV1 d{};
-    d.kind = KEROSENE_ENTITY_VEHICLE;
-    d.model = model;
-    d.entity[0] = entity;
-    d.entity[1] = 1;
-    KeroEventV1 e{};
-    e.type = KEROSENE_EVENT_ENTITY_SPAWNED;
-    e.data = &d;
-    if (g_spawned) g_spawned(nullptr, &e);
-}
-std::string f3Info(const char* label) {
-    auto it = g_f3Infos.find(label);
-    if (it == g_f3Infos.end()) return "(none)";
-    char buf[128] = {};
-    it->second.first(it->second.second, buf, sizeof buf);
-    return buf;
-}
-
-Ped pedAt(float x, float y) {
-    Ped p;
-    p.x = x;
-    p.y = y;
-    return p;
-}
-// Plain play on foot at the origin, nobody around, nothing pressed.
-void calm() {
-    W.player = W.faded = true;
-    W.dead = W.loading = W.switching = W.inCar = false;
-    W.x = W.y = 0.f;
-    W.aimed = 0;
-    W.peds.clear();
-    W.nearbyMode = 0;
-    W.wanted = 0;
-    g_menuOpen = false;
-    g_note.clear();
-}
-void resetCalls() {
-    W.calls.clear();
-    B.spawns = B.loadouts = B.carried = 0;
-}
-const char* const kButtons[] = {"Clear wanted level", "Spawn patrol vehicle", "Get in patrol vehicle", "Repair patrol vehicle",
-                                "Police loadout", "Put back my weapons", "Detain", "Order away", "Release", "Request a callout"};
-void pressAll() {
-    for (const char* b : kButtons) pressAnyway(b);
-}
-}  // namespace
+#include "stops_test.h"
 
 extern "C" __declspec(dllexport) const GgApi* gg_get_api(void) { return &g_table; }
 
@@ -523,6 +16,10 @@ int main(int argc, char** argv) {
     const std::string dir = std::string(argv[1]) + "\\";
     makeTable();
     const HMODULE hook = LoadLibraryA((dir + "ViceHook.dll").c_str());
+    if (!openFakeSound()) {
+        std::printf("FAIL  no winmm to keep the sounds of\n");
+        return 2;
+    }
     if (bridge) {
         const HMODULE kero = LoadLibraryA((dir + "Kerosene.asi").c_str());
         if (!kero) {
@@ -633,10 +130,10 @@ int main(int argc, char** argv) {
         if (c.about.size() > 60) shortAbout = false;
         if (c.why.size() > 60) shortWhy = false;
     }
-    ck(onPage && g_controls.size() == 17, "17 rows, all on the Police page (F9 > Addons > Police)");
+    ck(onPage && g_controls.size() == 32, "32 rows, all on the Police page (F9 > Addons > Police)");
     ck(shortAbout && shortWhy, "helper texts and reasons are 60 characters or fewer");
     bool allOff = true;
-    for (const char* t : {"On duty", "No wanted level on duty", "Police ignore you on duty", "Patrol vehicle on map"})
+    for (const char* t : {"On duty", "No wanted level on duty", "Police ignore you on duty", "Patrol vehicle on map", "Handcuffs"})
         if (!control(t) || control(t)->initial != 0.f) allOff = false;
     ck(allOff, "every switch starts off");
     const char* const kBridgeRows[] = {"Spawn patrol vehicle", "Police loadout", "Put back my weapons"};
@@ -654,7 +151,7 @@ int main(int argc, char** argv) {
     resetCalls();
     ticks(600);
     ck(totalCalls() == 0, "off duty, 10 s of frames call no native at all");
-    for (const char* b : {"Spawn patrol vehicle", "Police loadout", "Detain", "Order away", "Request a callout"}) {
+    for (const char* b : {"Spawn patrol vehicle", "Police loadout", "Stop", "Search", "Cuff and arrest", "Send off", "Request a callout"}) {
         g_note.clear();
         pressAnyway(b);
         ticks(2);
@@ -664,7 +161,7 @@ int main(int argc, char** argv) {
             ++g_fails;
         }
     }
-    ck(actions() == 0, "off duty, Spawn, Police loadout, Detain, Order away and callout only say \"go on duty first\" (or need the bridge)");
+    ck(actions() == 0, "off duty, Spawn, Police loadout, the stops' rows and callout only say \"go on duty first\" (or need the bridge)");
 
     // ---- on duty
     calm();
@@ -675,12 +172,13 @@ int main(int argc, char** argv) {
     ck(textOf("Duty").rfind("On duty", 0) == 0 && f3Info("Duty").rfind("On duty", 0) == 0, "On duty, and the status says so");
     ck(W.ignored, "Police ignore you on duty (kept on) is applied with duty");
     {
+        seconds(1);  // the weapons this game has are asked once, as duty starts
         resetCalls();
         ticks(60);
         char what[160];
-        std::snprintf(what, sizeof what, "on duty with nothing to do each frame: %d natives in 1 s (the checks run twice a second)",
+        std::snprintf(what, sizeof what, "on duty with no one near: %d natives in 1 s (the checks run twice a second, the prompt's look four times)",
                       totalCalls());
-        ck(totalCalls() < 40, what);
+        ck(totalCalls() < 90, what);
     }
     set("No wanted level on duty", 1.f);
     W.wanted = 3;
@@ -695,7 +193,7 @@ int main(int argc, char** argv) {
         char what[160];
         std::snprintf(what, sizeof what, "No wanted level on duty: stars cleared the same frame; %d natives in 1 s (a few a frame)",
                       totalCalls());
-        ck(sameFrame && totalCalls() <= 5 * 60, what);
+        ck(sameFrame && totalCalls() <= 6 * 60, what);
     }
     {
         W.loading = true;
@@ -716,118 +214,7 @@ int main(int argc, char** argv) {
     ticks(1);
     ck(W.wanted == 0, "Clear wanted level clears the stars");
 
-    // ---- Detain refuses who it must
-    calm();
-    W.peds = {pedAt(3, 0), pedAt(0, 3), pedAt(-3, 0), pedAt(0, -3), pedAt(6, 0)};
-    W.peds[0].player = true;
-    W.peds[1].dead = true;
-    W.peds[2].pop = 7;  // a story mission's cast
-    W.peds[3].inCar = true;
-    W.peds[4].pop = 8;  // a scene the game runs
-    const char* const kWhy[] = {"a player", "dead", "a mission", "in a vehicle", "a mission"};
-    bool refused = true;
-    for (int i = 0; i < 5; ++i) {
-        W.aimed = kPedBase + uint64_t(i);
-        g_note.clear();
-        press("Detain");
-        ticks(1);
-        if (W.peds[size_t(i)].handsUp || W.peds[size_t(i)].blocking || !said(kWhy[i])) {
-            std::printf("FAIL  aimed at ped %d: \"%s\"\n", i, g_note.c_str());
-            refused = false;
-        }
-    }
-    ck(refused, "Detain refuses players, the dead, mission or scene people and people in a vehicle, and says why");
-    W.aimed = 0;
-    g_note.clear();
-    press("Detain");
-    ticks(1);
-    bool none = true;
-    for (const Ped& p : W.peds) none = none && !p.handsUp && !p.blocking;
-    ck(none && said("no one"), "nobody near who can be detained: nothing done, \"no one\" said");
-    for (int mode = 1; mode <= 3; ++mode) {
-        W.nearbyMode = mode;
-        W.peds.push_back(pedAt(2, 2));
-        g_note.clear();
-        press("Detain");
-        ticks(1);
-        const bool ok = W.peds.back().handsUp == 0 && said("no one");
-        W.peds.back().handsUp = 0;
-        press("Release");
-        ticks(1);
-        W.peds.pop_back();
-        ck(ok, mode == 1   ? "a null nearby-peds array: no crash, no one"
-               : mode == 2 ? "a nearby-peds array that can't be read: no crash, no one"
-                           : "a count far too large to be true: not the array, nothing read from it");
-    }
-    W.nearbyMode = 0;
-    {
-        // Animals are peds too: never detained, never a callout's suspect.
-        Ped dog = pedAt(2, 2), bird = pedAt(40, 0);
-        dog.human = bird.human = false;
-        W.peds.push_back(dog);
-        W.peds.push_back(bird);
-        g_note.clear();
-        press("Detain");
-        ticks(1);
-        const bool left = said("no one");
-        g_note.clear();
-        press("Request a callout");
-        ticks(1);
-        const size_t n = W.peds.size();
-        ck(left && said("no one around") && W.blips.empty() && !W.peds[n - 1].handsUp && !W.peds[n - 2].handsUp && !W.peds[n - 2].blocking,
-           "a dog and a bird near: neither detained nor called a suspect");
-        W.peds.pop_back();
-        W.peds.pop_back();
-    }
-
-    // ---- Detain, hold, Order away, Release
-    calm();
-    W.peds = {pedAt(5, 0), pedAt(3, 3)};
-    press("Detain");  // the nearest within 8 m: (3,3), 4.2 m
-    ticks(1);
-    ck(W.peds[1].handsUp == 1 && W.peds[1].handsMs == 10000 && W.peds[1].blocking && W.peds[1].keep && W.peds[0].handsUp == 0,
-       "Detain takes the nearest person within 8 m: hands up for 10 s, ignoring other events");
-    seconds(10);
-    ck(W.peds[1].handsUp == 2, "the hold is renewed before it runs out");
-    press("Order away");
-    ticks(1);
-    ck(W.peds[1].flee == 1 && !W.peds[1].blocking && !W.peds[1].keep, "Order away: they run off and react normally again");
-    g_note.clear();
-    press("Order away");
-    ticks(1);
-    ck(said("detain someone first"), "Order away with nobody held says so");
-    W.aimed = kPedBase + 0;
-    press("Detain");  // the one aimed at, even though another is nearer
-    ticks(1);
-    ck(W.peds[0].handsUp == 1, "Detain takes the person you aim at first");
-    press("Release");
-    ticks(1);
-    ck(!W.peds[0].blocking && !W.peds[0].keep && W.peds[0].cleared == 1, "Release lets them go");
-    W.aimed = 0;
-    press("Detain");
-    ticks(1);
-    W.x = 40.f;  // walk away
-    seconds(1);
-    ck(!W.peds[1].blocking && W.peds[1].cleared >= 1, "walk more than 30 m away: they are let go");
-    W.x = 0.f;
-    W.peds[1].cleared = 0;
-    press("Detain");
-    ticks(1);
-    seconds(125);
-    ck(!W.peds[1].blocking && W.peds[1].cleared == 1, "a hold ends by itself after two minutes");
-    calm();
-    W.peds = {pedAt(3, 0)};
-    press("Detain");
-    ticks(1);
-    const bool held = W.peds[0].handsUp == 1;
-    W.peds[0].ped = false;  // the game now uses that handle for something that isn't a person
-    resetCalls();
-    seconds(1);
-    press("Release");
-    ticks(1);
-    ck(held && callsOf(CLEAR_PED_TASKS) == 0 && callsOf(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS) == 0 &&
-           callsOf(SET_PED_KEEP_TASK) == 0 && callsOf(TASK_HANDS_UP) == 0,
-       "a held handle that no longer names a person is dropped and never touched");
+    testStops(bridge);
 
     // ---- a callout
     calm();
@@ -862,10 +249,10 @@ int main(int argc, char** argv) {
     W.x = 45.f;  // 5 m from the suspect
     W.aimed = kPedBase + 0;
     g_note.clear();
-    press("Detain");
+    press("Stop");
     ticks(1);
-    ck(said("Suspect detained") && !W.blips.count(heat) && W.peds[0].handsUp == 1, "detained within 6 m: \"Suspect detained\", marker gone");
-    press("Release");
+    ck(said("the suspect is stopped") && !W.blips.count(heat) && W.peds[0].handsUp == 1, "stopped within 6 m: said so, marker gone");
+    press("Let go");
     ticks(1);
     W.aimed = 0;
     calm();
@@ -892,9 +279,29 @@ int main(int argc, char** argv) {
     W.peds = {pedAt(30, 0)};
     press("Request a callout");
     ticks(1);
-    press("Release");
+    W.x = 20.f;
+    seconds(1);
+    const bool ran = ped(0).flee == 1 && ped(0).blocking;
+    ped(0) = pedAt(30, 0);  // the game gave the handle to someone else, who walks there
+    resetCalls();
+    seconds(1);
+    ck(ran && W.blips.empty() && said("gone") && callsOf(SET_BLOCKING_OF_NON_TEMPORARY_EVENTS) == 0 && !ped(0).flee,
+       "the running suspect's handle now names someone else: the callout ends, and nothing is done to them");
+    calm();
+    W.peds = {pedAt(30, 0)};
+    press("Request a callout");
     ticks(1);
-    ck(W.blips.empty() && said("ended"), "Release ends a callout");
+    ped(0).pop = 7;  // a mission took them over
+    W.x = 20.f;
+    seconds(1);
+    ck(W.blips.empty() && said("gone") && !ped(0).flee && !ped(0).blocking, "a mission takes the suspect over: the callout ends, and nothing is done to them");
+    calm();
+    W.peds = {pedAt(30, 0)};
+    press("Request a callout");
+    ticks(1);
+    press("Let go");
+    ticks(1);
+    ck(W.blips.empty() && said("ended"), "Let go ends a callout");
     calm();
     g_note.clear();
     press("Request a callout");
@@ -1088,7 +495,7 @@ int main(int argc, char** argv) {
         W.carExists = true;
         spawned(kBuzzard, kCar);
     }
-    press("Detain");
+    press("Stop");
     press("Request a callout");
     seconds(1);
     const size_t marks = W.blips.size();
@@ -1096,8 +503,7 @@ int main(int argc, char** argv) {
     ticks(2);
     ck(marks == (bridge ? 2u : 1u) && W.blips.empty(), "duty off: the markers go");
     ck(!W.wantedOff && W.maxWanted == 3 && !W.ignored, "duty off: wanted limit (3) and police back as the game had them");
-    ck(!W.peds[0].blocking && !W.peds[0].keep && W.peds[0].cleared >= 1 && !W.peds[1].blocking,
-       "duty off: the detained person and the suspect are let go");
+    ck(W.peds[0].untouched() && W.peds[0].cleared >= 1 && !W.peds[1].blocking, "duty off: the person stopped and the suspect are let go");
     ck(textOf("Duty") == "Off duty", "duty off: the status says so");
     resetCalls();
     ticks(600);
@@ -1112,11 +518,15 @@ int main(int argc, char** argv) {
         press("Request a callout");
         ticks(1);
         const bool on = W.ignored && !W.blips.empty();
+        W.loading = true;  // as the README says: these don't wait for the end of a loading screen
+        ticks(2);
+        const bool holds = W.ignored && !W.blips.empty();
         if (way == 0) effectsOff();
         else g_f3Actions["End Duty"].first(g_f3Actions["End Duty"].second);
-        ck(on && !W.ignored && W.blips.empty() && valueOf("On duty") == 0.f && g_saved["On duty"] == 0.f,
-           way == 0 ? "Kerosene's Turn Everything Off: duty off at once, everything undone"
+        ck(on && holds && !W.ignored && W.blips.empty() && valueOf("On duty") == 0.f && g_saved["On duty"] == 0.f,
+           way == 0 ? "Kerosene's Turn Everything Off: duty off at once, everything undone, in a loading screen too"
                     : "F3 > Addons > GG Police > End Duty: the same");
+        W.loading = false;
         ticks(2);
     }
 
@@ -1182,7 +592,24 @@ int main(int argc, char** argv) {
         resetCalls();
         ticks(60);
         ck(totalCalls() == 0, "once, and never again");
-        if (shutdown2) shutdown2();
+        // The same in the middle of each step of a stop: they are let go, cuffs and all, and your animation ends.
+        std::string bad;
+        set("Police ignore you on duty", 0.f);
+        set("No wanted level on duty", 0.f);
+        HMODULE last = fresh;
+        auto shutdownLast = shutdown2;
+        for (int st = 0; up && st < kStages; ++st) {
+            const std::string next = dir + "GG-Police-reloaded-" + std::to_string(st) + ".asi";
+            CopyFileA(argv[2], next.c_str(), FALSE);
+            last = LoadLibraryA(next.c_str());
+            if (!last) break;
+            set("On duty", 1.f);
+            ticks(2);
+            testReloadAt(Stage(st), reinterpret_cast<KeroseneAddonInitFn>(reinterpret_cast<void*>(GetProcAddress(last, "kerosene_addon_init"))), &a, &bad);
+            shutdownLast = reinterpret_cast<KeroseneAddonShutdownFn>(reinterpret_cast<void*>(GetProcAddress(last, "kerosene_addon_shutdown")));
+        }
+        ckf(up && last && bad.empty(), "a reload in the middle of each of %d steps: everyone is let go and you stand up%s", int(kStages), bad.c_str());
+        if (shutdownLast) shutdownLast();
         // The first copy stays in memory, so a row larp still holds from it runs code that is there.
         FreeLibrary(addon);
         FreeLibrary(addon);
@@ -1198,12 +625,13 @@ int main(int argc, char** argv) {
     ck(init(&a) == 0, "loads in a game build that lacks a few natives");
     {
         bool greyed = true, open = true;
-        for (const char* r : {"Detain", "Order away", "Request a callout", "Police ignore you on duty", "Patrol vehicle on map"})
+        for (const char* r : {"Stop", "Search", "Cuff and arrest", "Send off", "Request a callout", "Prompt", "Prompt keys", "How people react",
+                              "Sound volume", "Police ignore you on duty", "Patrol vehicle on map"})
             if (whyOf(r).rfind("Not in this game build", 0) != 0) {
                 std::printf("FAIL  %s: \"%s\"\n", r, whyOf(r).c_str());
                 greyed = false;
             }
-        for (const char* r : {"On duty", "No wanted level on duty", "Clear wanted level", "Release", "Get in patrol vehicle",
+        for (const char* r : {"On duty", "No wanted level on duty", "Clear wanted level", "Let go", "Get in patrol vehicle",
                               "Repair patrol vehicle"})
             if (!whyOf(r).empty()) {
                 std::printf("FAIL  %s greyed: \"%s\"\n", r, whyOf(r).c_str());
@@ -1219,7 +647,7 @@ int main(int argc, char** argv) {
     setAnyway("Patrol vehicle on map", 1.f);
     set("On duty", 1.f);
     ticks(2);
-    pressAnyway("Detain");
+    pressAnyway("Stop");
     pressAnyway("Request a callout");
     seconds(2);
     ck(textOf("Duty").rfind("On duty", 0) == 0 && callsOf(SET_POLICE_IGNORE_PLAYER) == 0 && callsOf(TASK_HANDS_UP) == 0 &&
@@ -1242,11 +670,27 @@ int main(int argc, char** argv) {
     ck(totalCalls() == 0 && bridgeCalls() == 0, "and nothing is called, even when the rows are reached");
     shutdown();
     g_missing.clear();
-    ck(init(&a) == 0 && whyOf("Detain").empty() && whyOf("On duty").empty(), "back in a full game build: the rows are usable again");
+    ck(init(&a) == 0 && whyOf("Stop").empty() && whyOf("On duty").empty(), "back in a full game build: the rows are usable again");
+    shutdown();
+
+    testMissingNatives(init, shutdown, &a);
+    testRandom(init, shutdown, &a);
+    calm();
+    W.maxWanted = 5;
+    ck(init(&a) == 0, "once more");
+    set("On duty", 1.f);
+    testFaults(bridge, init, &a);
     shutdown();
 
     ck(g_closest == 0, "GET_CLOSEST_VEHICLE and GET_CLOSEST_PED are never called");
 
+    ckf(W.badCells == 0, "every native called with as many cells as natives.h has for it (%d weren't)", W.badCells);
+    ckf(W.badAsks == 0, "the whole run: nothing asked of anyone who isn't there (%d)", W.badAsks);
+    ckf(W.badTouches == 0, "and nothing done to anyone who is to be left alone, dead or gone (%d)", W.badTouches);
+    ckf(W.badRemoves == 0 && W.badMoves == 0, "and no marker moved by a stale id or removed by a bare one");
+
     std::printf("%d checks, %d failed\n", g_checks, g_fails);
-    return g_fails ? 1 : 0;
+    // Without taking the test's own lists down first: the addon's sound thread may still be adding to them.
+    std::fflush(stdout);
+    std::_Exit(g_fails ? 1 : 0);
 }

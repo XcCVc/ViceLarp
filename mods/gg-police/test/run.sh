@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# The GG Police tests without Windows: GG-Police.asi in a made-up world (host.cpp, with GG Extras' fakehook.cpp as its
-# ViceHook), run under Wine twice: against stock Kerosene (no bridge) and against a Kerosene with the LarpCity bridge
+# The GG Police tests without Windows: GG-Police.asi in a made-up world (host.cpp, world.h, stops_test.h, with GG Extras'
+# fakehook.cpp as its ViceHook), run under Wine twice: against stock Kerosene (no bridge) and against a Kerosene with the LarpCity bridge
 # (GG Extras' fakekerosene.cpp, loaded as Kerosene.asi).
 #   bash mods/gg-police/test/run.sh [build folder]
 set -euo pipefail

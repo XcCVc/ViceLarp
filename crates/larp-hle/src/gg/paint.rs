@@ -2850,6 +2850,11 @@ mod tests {
         // The notices while the menu is closed.
         let (w, h, px) = paint_toasts(&mods.toasts, 1.0, mods.accent, &mut g).unwrap();
         std::fs::write(dir.join("notice-1080.png"), png_on_output((1920, 1080), ((1920 - w) / 2, 40), w, h, &px)).unwrap();
+        // A mod's prompt under one.
+        let mut strip = mods.toasts.clone();
+        strip.extend(super::super::prompt::sample());
+        let (w, h, px) = paint_toasts(&strip, 1.0, mods.accent, &mut g).unwrap();
+        std::fs::write(dir.join("prompt-1080.png"), png_on_output((1920, 1080), ((1920 - w) / 2, 40), w, h, &px)).unwrap();
     }
 
     #[test]

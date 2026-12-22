@@ -108,6 +108,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
+use crate::bvh::read;
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
@@ -991,13 +992,12 @@ struct Structure {
     /// Stable signature of the geometry/instance layout used when this structure was built,
     /// checked before permitting an in-place `PERFORM_UPDATE`.
     geom_sig: u64,
-    /// A top level: the bottom levels alive when it was built (what its instances may name).
+    /// A top level: the bottom levels alive when it was built (what its instances may name),
+    /// and their copies.
     holds: Option<Arc<Holds>>,
     /// A bottom level's copy of its positions, a top level's instance
     /// array (none for a bottom level whose copy was refused, or with no triangles).
     range: Option<Arc<Range>>,
-    /// A top level: the copies of the bottom levels alive when it was built.
-    ranges: Option<Arc<Vec<Arc<Range>>>>,
     /// Built with `ALLOW_COMPACTION` (a clone keeps the flag; a compacted structure is not
     /// compacted again).
     compactable: bool,
@@ -1163,7 +1163,7 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
     with(&ENDED, |e| e.remove(&at));
     let old = m.insert(at, s);
     if new != old.as_ref().and_then(bottom) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        changed(at);
     }
 }
 
@@ -1171,9 +1171,42 @@ fn put(m: &mut BTreeMap<u64, Structure>, at: u64, s: Structure) {
 fn gone(m: &mut BTreeMap<u64, Structure>, at: u64) -> Option<Structure> {
     let old = m.remove(&at);
     if old.as_ref().is_some_and(|s| !s.top) {
-        BOTTOMS.fetch_add(1, Ordering::Relaxed);
+        changed(at);
     }
     old
+}
+
+/// The names whose bottom level changed since [`live`] last took them ([`Changed`]).
+static CHANGED: Mutex<Changed> = Mutex::new(Changed { names: Vec::new(), all: false });
+
+/// Names, or word that there were too many to list.
+struct Changed {
+    names: Vec<u64>,
+    all: bool,
+}
+
+/// The most names listed: with more (no top level built for that long) every part is made anew.
+const CHANGED_MOST: usize = 1 << 16;
+
+impl Changed {
+    fn add(&mut self, at: u64) {
+        if self.all || self.names.last() == Some(&at) {
+            return;
+        }
+        if self.names.len() == CHANGED_MOST {
+            self.names.clear();
+            self.all = true;
+            return;
+        }
+        self.names.push(at);
+    }
+}
+
+/// The bottom level at `at` changed: called with [`MAP`] held for writing, so that a reader of
+/// the map finds every change of it noted. (Lock order: [`LIVE`], [`MAP`], [`CHANGED`].)
+fn changed(at: u64) {
+    CHANGED.lock().unwrap_or_else(|e| e.into_inner()).add(at);
+    BOTTOMS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// Appends bottom-level entries and their optional holds. The table and offsets have one
@@ -1232,92 +1265,187 @@ where
     (table, offsets, buffers, leases, spans, ranges)
 }
 
-/// The bottom levels alive, as a top level's instance pass reads them: the table of (name,
-/// card address) in the order of the names (the two equal for a structure the title
-/// allocates; the pass puts a prebuilt one's card address in place of its title address),
-/// beside each entry the pool offset of its copy, what a top level built from the table holds
-/// ([`Holds`]), and the copies' ranges.
-struct Live {
+/// A run of the bottom levels alive, in the order of their names: what a top level's instance
+/// pass reads of them and what a top level built over them holds.
+///
+/// The pass reads the table of (name, card address) (the two equal for a structure the title
+/// allocates; the pass puts a prebuilt one's card address in place of its title address) and,
+/// beside each entry, the pool offset of its copy. Held: the buffers the bottom levels lie in,
+/// each once in a part (the arena's [`Block`], the [`Slab`]s), the prebuilt ones' ranges
+/// ([`Lease`]), the spans of the others' bytes in a reserved block ([`Span`]) and the copies'
+/// ranges. (A range of the arena is the title's to hand out again, by its own order.)
+struct Part {
     table: Vec<u64>,
     offsets: Vec<u32>,
-    holds: Arc<Holds>,
-    ranges: Arc<Vec<Arc<Range>>>,
-}
-// SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Live {}
-// SAFETY: as above.
-unsafe impl Sync for Live {}
-
-/// [`Live`]s made, for the report.
-static TABLES: AtomicU64 = AtomicU64::new(0);
-
-/// The last [`Live`] made and the count of [`BOTTOMS`] it was made at.
-static LIVE: Mutex<Option<(u64, Arc<Live>)>> = Mutex::new(None);
-
-/// The bottom levels alive now ([`Live`]): the one made last while no bottom level changed
-/// since, else made here (the map is locked for the reading of its entries only).
-fn live() -> Arc<Live> {
-    let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, table, offsets, buffers, leases, spans, ranges) = {
-        let m = map_read();
-        let at = BOTTOMS.load(Ordering::Relaxed);
-        if let Some((made_at, live)) = kept.as_ref()
-            && *made_at == at
-        {
-            return live.clone();
-        }
-        // Build the persistent arrays directly, in the order of title addresses.
-        let count = m.as_ref().map_or(0, |m| m.values().filter(|s| !s.top).count());
-        let items = m
-            .as_ref()
-            .into_iter()
-            .flat_map(|m| m.iter())
-            .map(|(&address, s)| {
-                (
-                    s.top,
-                    address,
-                    s.gpu,
-                    s.range.as_ref().map_or(NONE, |r| r.at as u32),
-                    &s.resource,
-                    s.lease.as_ref(),
-                    s.span.as_ref(),
-                    s.range.as_ref(),
-                )
-            });
-        let (table, offsets, buffers, leases, spans, ranges) =
-            live_parts(items, count, |r| r.as_raw() as usize);
-        (at, table, offsets, buffers, leases, spans, ranges)
-    };
-    let live = Arc::new(Live {
-        table,
-        offsets,
-        ranges: Arc::new(ranges),
-        holds: Arc::new(Holds { buffers, leases, spans }),
-    });
-    TABLES.fetch_add(1, Ordering::Relaxed);
-    *kept = Some((at, live.clone()));
-    live
-}
-
-/// What a top level holds of the bottom levels alive when it was built ([`Live`]): the buffers
-/// they lie in, each once (the arena's [`Block`], the [`Slab`]s), the prebuilt ones'
-/// ranges ([`Lease`]) and the spans of the others' bytes in a reserved block ([`Span`]), so
-/// that no buffer a top level's instances may name is released, no slab range is another
-/// structure's, and no chunk of a bottom level's memory is unmapped, while the top level stands
-/// or a list that built or used it is not reset (a top-level build may read its bottom levels).
-/// (A range of the arena is the title's to hand out again, by its own order.)
-struct Holds {
     #[allow(dead_code)]
     buffers: Vec<ID3D12Resource>,
     #[allow(dead_code)]
     leases: Vec<Arc<Lease>>,
     #[allow(dead_code)]
     spans: Vec<Arc<Span>>,
+    #[allow(dead_code)]
+    ranges: Vec<Arc<Range>>,
 }
 // SAFETY: D3D12 objects are free-threaded.
-unsafe impl Send for Holds {}
+unsafe impl Send for Part {}
 // SAFETY: as above.
-unsafe impl Sync for Holds {}
+unsafe impl Sync for Part {}
+
+impl Part {
+    fn of(bottoms: &[(u64, &Structure)]) -> Part {
+        let items = bottoms.iter().map(|&(address, s)| {
+            (
+                s.top,
+                address,
+                s.gpu,
+                s.range.as_ref().map_or(NONE, |r| r.at as u32),
+                &s.resource,
+                s.lease.as_ref(),
+                s.span.as_ref(),
+                s.range.as_ref(),
+            )
+        });
+        let (table, offsets, buffers, leases, spans, ranges) =
+            live_parts(items, bottoms.len(), |r| r.as_raw() as usize);
+        Part { table, offsets, buffers, leases, spans, ranges }
+    }
+}
+
+/// A part has at most [`PART_MOST`] entries; one made again with fewer than [`PART_LEAST`] takes
+/// in the part behind it.
+const PART_LEAST: usize = 8;
+const PART_MOST: usize = 32;
+
+/// Brings `parts` up to date with `entries` at the names `changed`. `parts` cover every name:
+/// each those from its own first one (0 for the first part) to the next part's, and holds what
+/// `make` gives for the entries there that are `alive`. Only the parts with a changed name are
+/// made again, with the part behind one left too small, and cut in two or more where one has
+/// grown too large: the cost follows what changed, not what is alive. The parts replaced, for
+/// the caller to let go with no lock held.
+fn refresh_parts<E, P>(
+    parts: &mut Vec<(u64, Arc<P>)>,
+    changed: &mut Vec<u64>,
+    entries: &BTreeMap<u64, E>,
+    alive: impl Fn(&E) -> bool,
+    make: impl Fn(&[(u64, &E)]) -> P,
+) -> Vec<(u64, Arc<P>)> {
+    use std::ops::Bound::{Excluded, Included, Unbounded};
+    if parts.is_empty() {
+        parts.push((0, Arc::new(make(&[]))));
+        *changed = vec![0];
+    }
+    changed.sort_unstable();
+    let mut again: Vec<usize> = changed.iter().map(|&at| parts.partition_point(|p| p.0 <= at) - 1).collect();
+    again.dedup();
+    let mut found: Vec<(u64, &E)> = Vec::new();
+    let mut replaced = Vec::new();
+    // Last first: the places of those before stay as they are.
+    for i in again.into_iter().rev() {
+        let from = parts[i].0;
+        let mut end = i + 1;
+        loop {
+            found.clear();
+            let to = parts.get(end).map_or(Unbounded, |p| Excluded(p.0));
+            found.extend(entries.range((Included(from), to)).filter(|e| alive(e.1)).map(|(&at, e)| (at, e)));
+            if found.len() >= PART_LEAST || end == parts.len() {
+                break;
+            }
+            end += 1;
+        }
+        let pieces = if found.len() > PART_MOST { found.len().div_ceil(PART_MOST / 2) } else { 1 };
+        let each = found.len().div_ceil(pieces).max(1);
+        let mut made: Vec<(u64, Arc<P>)> = found.chunks(each).map(|c| (c[0].0, Arc::new(make(c)))).collect();
+        match made.first_mut() {
+            Some(first) => first.0 = from,
+            None => made.push((from, Arc::new(make(&[])))),
+        }
+        replaced.extend(parts.splice(i..end, made));
+    }
+    replaced
+}
+
+/// Tables of the bottom levels alive made ([`live`]), for the report.
+static TABLES: AtomicU64 = AtomicU64::new(0);
+
+/// The bottom levels alive as [`live`] last found them.
+struct Live {
+    /// The count of [`BOTTOMS`] they were read at.
+    at: u64,
+    /// By the first name each covers ([`refresh_parts`]).
+    parts: Vec<(u64, Arc<Part>)>,
+    holds: Arc<Holds>,
+}
+
+static LIVE: Mutex<Option<Live>> = Mutex::new(None);
+
+/// The bottom levels alive now: those found last while none changed since, else with the parts
+/// that changed made again (the map is locked for the reading of their entries only).
+fn live() -> Arc<Holds> {
+    let mut kept = LIVE.lock().unwrap_or_else(|e| e.into_inner());
+    let mut parts = match kept.take() {
+        Some(live) if live.at == BOTTOMS.load(Ordering::Relaxed) => {
+            let holds = live.holds.clone();
+            *kept = Some(live);
+            return holds;
+        }
+        Some(live) => live.parts,
+        None => Vec::new(),
+    };
+    let (at, replaced, before) = {
+        let m = map_read();
+        // Under the map's lock: each change noted is in the map, and none is to come.
+        let (all, mut names) = {
+            let mut changed = CHANGED.lock().unwrap_or_else(|e| e.into_inner());
+            (std::mem::take(&mut changed.all), std::mem::take(&mut changed.names))
+        };
+        let before = if all { std::mem::take(&mut parts) } else { Vec::new() };
+        let none = BTreeMap::new();
+        let replaced = refresh_parts(&mut parts, &mut names, m.as_ref().unwrap_or(&none), |s| !s.top, Part::of);
+        (BOTTOMS.load(Ordering::Relaxed), replaced, before)
+    };
+    let holds = Arc::new(Holds {
+        entries: parts.iter().map(|p| p.1.offsets.len()).sum(),
+        parts: parts.iter().map(|p| p.1.clone()).collect(),
+    });
+    TABLES.fetch_add(1, Ordering::Relaxed);
+    *kept = Some(Live { at, parts, holds: holds.clone() });
+    drop(kept);
+    // With no lock held: the last hold of a buffer or span may go with them.
+    drop((replaced, before));
+    holds
+}
+
+/// The bottom levels alive when a top level was built, in the order of their names ([`Part`]):
+/// what the top level's instances may name. The top level holds them, and with them the buffers,
+/// ranges and spans they lie in and their copies, so that no buffer a top level's instances may
+/// name is released, no slab range is another structure's, and no chunk of a bottom level's
+/// memory is unmapped, while the top level stands or a list that built or used it is not reset
+/// (a top-level build may read its bottom levels).
+struct Holds {
+    parts: Vec<Arc<Part>>,
+    /// The bottom levels in them.
+    entries: usize,
+}
+
+impl Holds {
+    /// The instance pass's table and offsets ([`Part`]), one after the other in `l`'s upload
+    /// memory: their card addresses.
+    fn upload(&self, l: &HostList) -> Option<(u64, u64)> {
+        let (table_gpu, mut table) = l.scratch((self.entries as u64 * 16).max(16))?;
+        let (offsets_gpu, mut offsets) = l.scratch((self.entries as u64 * 4).max(16))?;
+        for part in &self.parts {
+            let (bytes, beside) = (part.table.len() * 8, part.offsets.len() * 4);
+            // SAFETY: upload memory the list holds, 16 and 4 bytes an entry; the parts' entries
+            // add up to `entries`.
+            unsafe {
+                std::ptr::copy_nonoverlapping(part.table.as_ptr().cast::<u8>(), table, bytes);
+                std::ptr::copy_nonoverlapping(part.offsets.as_ptr().cast::<u8>(), offsets, beside);
+                (table, offsets) = (table.add(bytes), offsets.add(beside));
+            }
+        }
+        Some((table_gpu, offsets_gpu))
+    }
+}
 
 /// What a top level holds, held by a list as one thing.
 struct Held(#[allow(dead_code)] Arc<Holds>);
@@ -1436,9 +1564,6 @@ pub(crate) fn structure(list: &HostList, title: Option<u64>, hash: &str, view: u
         keep_span(list, &s.span);
         if let Some(holds) = &s.holds {
             keep_holds(list, holds);
-        }
-        if let Some(r) = &s.ranges {
-            list.hold(Box::new(r.clone()));
         }
         let array = match &s.range {
             Some(r) => {
@@ -2221,17 +2346,6 @@ static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
 
-/// Reads a `T` of title memory.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
-        return None;
-    }
-    let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
-}
-
 /// One structure of a call, as the host builds it.
 #[derive(Default)]
 struct Job {
@@ -2597,7 +2711,7 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
         }
         let (from_resource, from_span) = (from.resource.clone(), from.span.clone());
         let from_indices = from.indices.clone();
-        let (from_range, ranges) = (from.range.clone(), from.ranges.clone());
+        let from_range = from.range.clone();
         let Ok(l4) = l.list.cast::<ID3D12GraphicsCommandList4>() else {
             gone(m, dest);
             return;
@@ -2681,7 +2795,6 @@ pub(crate) fn copied(list: usize, dest: u64, source: u64, mode: u32) {
                 geom_sig,
                 holds,
                 range,
-                ranges,
                 compactable,
                 compacted,
                 updated,
@@ -3504,8 +3617,13 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     written.extend(out.into_iter().chain(kept_out));
     // Top levels: the instances with host addresses, and each instance's copy in the top
     // level's instance array. Entries stay in job-index order for the cursor below.
-    type InstanceTable = (ID3D12Resource, Arc<Holds>, Arc<Vec<Arc<Range>>>);
+    type InstanceTable = (ID3D12Resource, Arc<Holds>);
     let mut tables: Vec<(usize, InstanceTable)> = Vec::new();
+    // The bottom levels alive and where their table and offsets are for the pass: every top level
+    // of the call reads the same ones (its bottom levels are recorded before, [`build_runs`]).
+    let mut placed: Option<(Arc<Holds>, u64, u64)> = None;
+    // The instance arrays written since the last barrier of these passes.
+    let mut arrays_written: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3521,25 +3639,27 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         else {
             continue;
         };
-        let live = live();
-        let (table, offsets, holds) = (&live.table, &live.offsets, live.holds.clone());
-        let ranges = live.ranges.clone();
-        let bytes = (table.len() as u64 * 8).max(16);
-        let Some((table_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the table fits.
-        unsafe { std::ptr::copy_nonoverlapping(table.as_ptr().cast::<u8>(), data, table.len() * 8) };
-        let bytes = (offsets.len() as u64 * 4).max(16);
-        let Some((offsets_gpu, data)) = l.scratch(bytes) else { continue };
-        // SAFETY: `bytes` of upload memory the list holds; the offsets fit.
-        unsafe { std::ptr::copy_nonoverlapping(offsets.as_ptr().cast::<u8>(), data, offsets.len() * 4) };
+        let holds = live();
+        let (table_gpu, offsets_gpu) = match &placed {
+            Some((of, table, offsets)) if Arc::ptr_eq(of, &holds) => (*table, *offsets),
+            _ => {
+                let Some((table, offsets)) = holds.upload(l) else { continue };
+                placed = Some((holds.clone(), table, offsets));
+                (table, offsets)
+            }
+        };
         ready.copies.instances.bind(l);
         l.hold(Box::new(array.clone()));
         #[cfg(feature = "diagnostics")]
-        count_instances(&job.described, table, offsets);
+        {
+            let table: Vec<u64> = holds.parts.iter().flat_map(|p| p.table.iter().copied()).collect();
+            let offsets: Vec<u32> = holds.parts.iter().flat_map(|p| p.offsets.iter().copied()).collect();
+            count_instances(&job.described, &table, &offsets);
+        }
         let array_gpu = ready.copies.gpu + array.at;
         // SAFETY: an open list, live buffers.
         unsafe {
-            let constants = [job.count, (table.len() / 2) as u32, bias, 0];
+            let constants = [job.count, holds.entries as u32, bias, 0];
             l.list.SetComputeRoot32BitConstants(0, 4, constants.as_ptr().cast(), 0);
             l.list.SetComputeRootShaderResourceView(1, source - u64::from(bias));
             l.list.SetComputeRootShaderResourceView(2, table_gpu);
@@ -3551,29 +3671,38 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array and counts may be written again in place: order writes into
-            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            // `ready.copies.pool` and `ready.counts` without a global UAV barrier, once for the
+            // call's passes, which write arrays of their own (the counts are added to atomically).
+            if orders_arrays(&mut arrays_written, array.at) {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
         POS[X_ARRAYS].fetch_add(1, Ordering::Relaxed);
         passes = true;
-        tables.push((k, (out.clone(), holds, ranges)));
+        tables.push((k, (out.clone(), holds)));
         written.push(out);
     }
-    if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.copies.pool));
-        barriers.push(uav_barrier_for(&ready.counts));
+    for w in &written {
+        l.keep(w);
+    }
+    // What the passes wrote becomes what the builds read in the one barrier before the builds:
+    // nothing recorded until then reads it.
+    let inputs = |barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
+    };
+    // With no build to come, the arrays written are ordered before what reads them.
+    let no_builds = || {
+        if !written.is_empty() {
+            let mut barriers = vec![uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)];
+            inputs(&mut barriers);
+            // SAFETY: an open list, live buffers in unordered access.
+            unsafe { l.list.ResourceBarrier(&barriers) };
         }
-    }
+    };
     // The builds.
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
@@ -3766,10 +3895,6 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             if let Some(h) = &holds {
                 keep_holds(l, h);
             }
-            let ranges = instances.map(|t| t.2.clone());
-            if let Some(r) = &ranges {
-                l.hold(Box::new(r.clone()));
-            }
             // A bottom level's copy: in its own range again where its structure is built in
             // place (an update always is) and the range is large enough, else in a new one. A
             // top level built before keeps the range it was built with, so a structure built
@@ -3836,7 +3961,6 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                     geom_sig: job.geom_sig,
                     holds,
                     range,
-                    ranges,
                     compactable,
                     compacted,
                     updated,
@@ -3901,6 +4025,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         }
     }
     if descs.is_empty() {
+        no_builds();
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -3914,6 +4039,8 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             for (_, k, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
+            drop(m);
+            no_builds();
             return passes;
         };
         Some(scratch)
@@ -3924,10 +4051,12 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
     let mut before = vec![uav_barrier()];
+    inputs(&mut before);
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
+    // SAFETY: an open list; the passes' outputs are in unordered access, the post-build buffer
+    // is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
     l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
@@ -3977,7 +4106,12 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 );
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // The structures for whatever reads them, and the sizes for [`give_sizes`]' copies.
+        let mut after = vec![uav_barrier()];
+        after.extend(post.as_ref().map(|p| {
+            transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)
+        }));
+        l4.ResourceBarrier(&after);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -4137,7 +4271,7 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
-/// written into `post`, in unordered access), each title ask for a compacted size of a
+/// written into `post`, a copy source since), each title ask for a compacted size of a
 /// structure built here is answered: the qword copied from `post` into the host copy of the
 /// title's destination, declared written, so that the layer puts it back into title memory
 /// after the submission, where the title reads it (`gbuf_readback_size_qword_then_alloc_q`,
@@ -4151,16 +4285,6 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; `record_jobs` already ended the build passes
-        // on this list with a UAV barrier, so only the post-build resource transition
-        // to copy source is needed here.
-        unsafe {
-            l.list.ResourceBarrier(&[transition(
-                &post.resource,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-        }
         l.keep(&post.resource);
     }
     let mut post_barriers = PostCopyBarriers::new(uav_barrier);
@@ -4447,6 +4571,18 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
     }
+}
+
+/// Whether an instance pass that writes the array at `at` needs a barrier before it: the first
+/// of a call (`written` is empty: anything before it on the list may have read or written the
+/// arrays), and one that writes an array again.
+fn orders_arrays(written: &mut Vec<u64>, at: u64) -> bool {
+    let orders = written.is_empty() || written.contains(&at);
+    if orders {
+        written.clear();
+    }
+    written.push(at);
+    orders
 }
 
 #[inline]
@@ -6907,6 +7043,126 @@ mod live_parts_tests {
         assert_eq!(ranges, [10, 20]);
     }
 
+    type TestParts = Vec<(u64, std::sync::Arc<Vec<(u64, u32)>>)>;
+
+    /// The parts brought up to date with `m` at `changed`, checked against the map itself.
+    fn refresh(parts: &mut TestParts, changed: &[u64], m: &std::collections::BTreeMap<u64, u32>) {
+        let make = |found: &[(u64, &u32)]| found.iter().map(|&(at, &v)| (at, v)).collect::<Vec<_>>();
+        // (an odd value stands for a top level, which no part has)
+        super::refresh_parts(parts, &mut changed.to_vec(), m, |v| v % 2 == 0, make);
+        let all: Vec<(u64, u32)> = parts.iter().flat_map(|p| p.1.iter().copied()).collect();
+        let alive: Vec<(u64, u32)> = m.iter().filter(|e| e.1 % 2 == 0).map(|(&at, &v)| (at, v)).collect();
+        assert_eq!(all, alive);
+        assert_eq!(parts[0].0, 0);
+        assert!(parts.windows(2).all(|w| w[0].0 < w[1].0), "the parts cover the names in order");
+        for (i, part) in parts.iter().enumerate() {
+            let to = parts.get(i + 1).map_or(u64::MAX, |p| p.0);
+            assert!(part.1.iter().all(|e| (part.0..to).contains(&e.0)));
+            assert!(part.1.len() <= super::PART_MOST);
+        }
+    }
+
+    #[test]
+    fn parts_follow_every_change_of_the_map() {
+        let mut m = std::collections::BTreeMap::new();
+        let mut parts = TestParts::new();
+        refresh(&mut parts, &[], &m);
+        // A repeatable walk of adds, changes and removals over a small and a large range of names.
+        let mut x = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        for round in 0..600u32 {
+            let mut changed = Vec::new();
+            // Growing, then shrinking to nothing.
+            let removes = if round < 300 { 3 } else { 9 };
+            for _ in 0..next() % 60 {
+                let at = if next() % 2 == 0 { next() % 5_000 * 256 } else { (1 << 40) + next() % 5_000 * 256 };
+                if next() % 10 < removes {
+                    if m.remove(&at).is_none() {
+                        continue;
+                    }
+                } else {
+                    m.insert(at, (next() % 1_000) as u32);
+                }
+                changed.push(at);
+            }
+            refresh(&mut parts, &changed, &m);
+        }
+        let names: Vec<u64> = m.keys().copied().collect();
+        m.clear();
+        refresh(&mut parts, &names, &m);
+        assert_eq!(parts.len(), 1);
+    }
+
+    #[test]
+    fn a_change_makes_only_its_own_part_again() {
+        let mut m: std::collections::BTreeMap<u64, u32> = (0..6_000u64).map(|i| (i * 256, 2)).collect();
+        let mut parts = TestParts::new();
+        refresh(&mut parts, &[], &m);
+        let before = parts.clone();
+        m.insert(3_000 * 256, 4);
+        m.insert(3_001 * 256, 4);
+        refresh(&mut parts, &[3_000 * 256, 3_001 * 256], &m);
+        let kept = before.iter().filter(|b| parts.iter().any(|p| std::sync::Arc::ptr_eq(&p.1, &b.1))).count();
+        assert!(before.len() - kept <= 2, "{} of {} parts made again", before.len() - kept, before.len());
+    }
+
+    #[test]
+    fn more_changes_than_are_listed_ask_for_every_part() {
+        let mut changed = super::Changed { names: Vec::new(), all: false };
+        (0..super::CHANGED_MOST as u64).for_each(|at| changed.add(at));
+        changed.add(super::CHANGED_MOST as u64 - 1);
+        assert_eq!((changed.names.len(), changed.all), (super::CHANGED_MOST, false));
+        changed.add(7);
+        changed.add(8);
+        assert_eq!((changed.names.len(), changed.all), (0, true));
+    }
+
+    /// `cargo test --release -p larp-gpu --lib live_parts_tests -- --ignored --nocapture`: the
+    /// table of 6000 bottom levels after 24 of them changed, made whole and in parts.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn benchmark_the_live_table_after_a_few_changes() {
+        use std::hint::black_box;
+        use std::sync::Arc;
+        const ALIVE: u64 = 6_000;
+        type Entry = (u64, Arc<[u8; 96]>, Arc<[u8; 96]>, Arc<[u8; 96]>);
+        let entry = |gpu: u64| -> Entry { (gpu, Arc::new([0; 96]), Arc::new([0; 96]), Arc::new([0; 96])) };
+        let mut m: std::collections::BTreeMap<u64, Entry> = (0..ALIVE).map(|i| (i * 4096, entry(i))).collect();
+        type Made = (Vec<u64>, Vec<u32>, Vec<u64>, Vec<Arc<[u8; 96]>>, Vec<Arc<[u8; 96]>>, Vec<Arc<[u8; 96]>>);
+        fn of<'a>(found: impl Iterator<Item = (u64, &'a Entry)>, count: usize) -> Made {
+            let items = found.map(|(at, e)| (false, at, e.0, 0u32, &e.0, Some(&e.1), Some(&e.2), Some(&e.3)));
+            live_parts(items, count, |b| (*b >> 7) as usize)
+        }
+        let mut parts: Vec<(u64, Arc<Made>)> = Vec::new();
+        let make = |found: &[(u64, &Entry)]| of(found.iter().copied(), found.len());
+        super::refresh_parts(&mut parts, &mut Vec::new(), &m, |_| true, make);
+        let (mut whole, mut in_parts) = (Vec::new(), Vec::new());
+        let mut kept: Option<Made> = None;
+        for round in 0..400u64 {
+            let mut names: Vec<u64> = (0..24).map(|i| (round * 7 + i * 251) % ALIVE * 4096).collect();
+            for &at in &names {
+                m.insert(at, entry(round));
+            }
+            let began = std::time::Instant::now();
+            let made = of(m.iter().map(|(&at, e)| (at, e)), m.len());
+            let before = kept.replace(black_box(made));
+            drop(before);
+            whole.push(began.elapsed());
+            let began = std::time::Instant::now();
+            drop(super::refresh_parts(&mut parts, &mut names, &m, |_| true, make));
+            black_box(parts.iter().map(|p| p.1.clone()).collect::<Vec<_>>());
+            in_parts.push(began.elapsed());
+        }
+        whole.sort_unstable();
+        in_parts.sort_unstable();
+        println!("the live table of {ALIVE}, 24 changed: {:?} whole, {:?} in parts (medians)", whole[200], in_parts[200]);
+    }
+
     fn compile_cs_5_1(name: &str, source: &str) {
         use super::{D3DCompile, ID3DBlob, PCSTR, s};
 
@@ -7011,6 +7267,17 @@ mod live_parts_tests {
         assert!(!same_decodes(&kept, &[(0, (0xa000, 12), 63, false, 384), (2, (0xb000, 12), 9, true, 384)]));
         assert!(!same_decodes(&kept, &[(0, (0xa000, 12), 64, true, 384), (2, (0xb000, 12), 9, true, 384)]));
         assert!(!same_decodes(&kept, &decodes[..1]));
+    }
+
+    #[test]
+    fn a_calls_instance_passes_share_a_barrier_until_an_array_is_written_again() {
+        let mut written = Vec::new();
+        assert!(super::orders_arrays(&mut written, 0x1000), "work before the call");
+        assert!(!super::orders_arrays(&mut written, 0x2000));
+        assert!(!super::orders_arrays(&mut written, 0x3000));
+        assert!(super::orders_arrays(&mut written, 0x2000), "written again");
+        assert!(!super::orders_arrays(&mut written, 0x1000), "ordered by that barrier");
+        assert!(super::orders_arrays(&mut written, 0x2000));
     }
 
     #[test]
@@ -7756,5 +8023,92 @@ mod give_sizes_barrier_tests {
         assert_eq!(calls, 256);
         let expected: Vec<usize> = (0..256).map(|k| k * 10).collect();
         assert_eq!(barriers.as_slice(), expected.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod title_read_tests {
+    use super::{Header, describe, header, post_asks, read};
+    use crate::host::KERNEL_READS;
+
+    /// The 80-byte build description at `d` (destination, inputs, source, scratch, its list of
+    /// post-build asks) with one triangle geometry, as the title lays them out.
+    struct Call {
+        build: [u64; 10],
+        geometry: [u64; 7],
+        post: [u64; 2],
+    }
+
+    fn call() -> Box<Call> {
+        let mut c = Box::new(Call { build: [0; 10], geometry: [0; 7], post: [0x7000, 0] });
+        // type 0, flags 0; transform; index format 57 and vertex format 6; 36 indices, 24
+        // vertices; index buffer, vertex buffer, stride
+        c.geometry = [1 << 32, 0, 57 | 6 << 32, 36 | 24 << 32, 0x2000, 0x3000, 12];
+        let geometry = c.geometry.as_ptr() as u64;
+        let post = c.post.as_ptr() as u64;
+        // dest; type 1, flags 5; count 1, layout 0; pointer; source; scratch; one ask at post
+        c.build = [0x1000, 1 | 5 << 32, 1, geometry, 0, 0x4000, 1, post, 0, 0];
+        c
+    }
+
+    fn read_call(c: &Call) -> (Header, Vec<u64>, u32) {
+        let d = c.build.as_ptr() as u64;
+        let posts = post_asks(d);
+        let h = header(d + 8).ok().expect("a readable header");
+        let g = describe(h.descs, 0x8000).ok().expect("a readable geometry");
+        (h, posts, g.indices + g.vertices)
+    }
+
+    #[test]
+    fn a_build_call_is_read_without_the_kernel() {
+        let c = call();
+        let before = KERNEL_READS.get();
+        let (h, posts, counts) = read_call(&c);
+        assert_eq!((h.top, h.flags, h.count, h.descs), (false, 5, 1, c.geometry.as_ptr() as u64));
+        assert_eq!((posts, counts), (vec![0x7000], 60));
+        assert_eq!(KERNEL_READS.get(), before, "a description went through the kernel");
+    }
+
+    /// What cannot be read is asked of the kernel, whose answer stands.
+    #[test]
+    fn an_address_that_is_no_memory_reads_as_none() {
+        let before = KERNEL_READS.get();
+        assert!(read::<u64>(0).is_none());
+        assert_eq!(KERNEL_READS.get(), before);
+        assert!(read::<u64>(0x10).is_none());
+        assert!(read::<[u32; 12]>(0x7FFF_FFFF_0000).is_none());
+        assert!(KERNEL_READS.get() > before);
+    }
+
+    /// `cargo test --release -p larp-gpu --lib title_read_tests -- --ignored --nocapture`: a
+    /// build call's descriptions read in place and through the kernel.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn benchmark_a_build_calls_reads() {
+        const CALLS: u32 = 20_000;
+        let c = call();
+        let began = std::time::Instant::now();
+        for _ in 0..CALLS {
+            std::hint::black_box(read_call(std::hint::black_box(&c)));
+        }
+        let in_place = began.elapsed();
+        // The same fields, each read as before: 2 and 2 of the asks, 5 of the header, 10 of
+        // the geometry.
+        let d = c.build.as_ptr() as *const u8;
+        let began = std::time::Instant::now();
+        for _ in 0..CALLS {
+            for field in 0..19 {
+                let mut v = [0u8; 4];
+                let at = d.wrapping_add(field * 4);
+                assert!(crate::host::read_into(std::hint::black_box(at), &mut v));
+                std::hint::black_box(v);
+            }
+        }
+        let kernel = began.elapsed();
+        println!(
+            "a build call's 19 fields: {:.0} ns in place, {:.0} ns through the kernel",
+            in_place.as_nanos() as f64 / f64::from(CALLS),
+            kernel.as_nanos() as f64 / f64::from(CALLS)
+        );
     }
 }

@@ -853,7 +853,7 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
     };
     // SAFETY: the upload memory cut for these `len` bytes.
     let into = unsafe { std::slice::from_raw_parts_mut(data, len) };
-    if !crate::host::read_title(system as *const u8, into) {
+    if !read_system(system, into) {
         add(UNREADABLE, 1);
     }
     let mut g = state();
@@ -878,6 +878,41 @@ fn go_up(address: u64, id: u64, system: usize, len: usize, at: u64) {
         len: len as u64,
     });
     HAS_COPIES.store(true, Ordering::Release);
+}
+
+/// The bytes of a piece's system copy at `system` into `into` (upload
+/// memory: written, never read); false if not all of them could be read,
+/// and then `into` is zeros and not a part beside what an upload before
+/// left there.
+///
+/// The copy lies in the streaming allocator's arena, which is no heap
+/// committed at its reservation and no view of the runtime's, so the reader
+/// that asks first ([`crate::host::read_title`]) sent every piece through
+/// the kernel. The arena is the pager's own reservation: a page of it is
+/// readable or not committed, never a guard page, so the bytes are copied
+/// where they are. A block the pager takes back meanwhile faults into a
+/// failed copy ([`crate::safecopy::copy_known`]), and the reader that asks
+/// is asked, as before.
+fn read_system(system: usize, into: &mut [u8]) -> bool {
+    read_system_with(crate::pager::in_arena(system, into.len()), system, into, crate::host::read_title)
+}
+
+/// [`read_system`] with whether the copy lies in the arena, and the reader
+/// that asks first.
+fn read_system_with(in_arena: bool, system: usize, into: &mut [u8], asks: fn(*const u8, &mut [u8]) -> bool) -> bool {
+    if in_arena {
+        #[cfg(feature = "diagnostics")]
+        crate::regions::read_any(system, into.len());
+        if crate::safecopy::copy_known(system as *const u8, into.as_mut_ptr(), into.len()) {
+            return true;
+        }
+        add(ARENA_ASKED, 1);
+    }
+    let read = asks(system as *const u8, into);
+    if !read {
+        into.fill(0);
+    }
+    read
 }
 
 /// Waits, if upload bytes over the bound wait for a submission, until one
@@ -1300,7 +1335,8 @@ mod at {
     pub(super) const ENDED_NO_PIECE: usize = 53;
     // 54: the copy queue's waits for tile mappings, which it no longer has.
     pub(super) const RECTS_GONE: usize = 55;
-    pub(super) const COUNTS: usize = 56;
+    pub(super) const ARENA_ASKED: usize = 56;
+    pub(super) const COUNTS: usize = 57;
 }
 use at::*;
 
@@ -1499,7 +1535,7 @@ pub(crate) fn report(frames: f64) {
          buffers made {:.3}, own buffers made {:.3}; now \
          {live} pieces ({} MB), {large} large buffers, {own} own buffers, {resting} spaces waiting, {:.1} MB up \
          waiting; refused (served from title memory) {}: no slot {}, no buffer {}; upload memory refused {}, reads \
-         not all there {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
+         not all there {}, copies in the arena that failed and were asked for {}, waits for upload memory {:.2} ({:.2} gave up after 1 s)",
         per(MADE),
         per(MADE + 1),
         per(MADE + 2),
@@ -1526,6 +1562,7 @@ pub(crate) fn report(frames: f64) {
         c[NO_BUFFER],
         c[NO_UPLOAD],
         c[UNREADABLE],
+        c[ARENA_ASKED],
         per(WAITS),
         per(WAIT_TIMEOUTS),
     );
@@ -1640,6 +1677,70 @@ pub(crate) fn report(frames: f64) {
         );
         for line in std::mem::take(&mut *OVER_NAMED.lock().unwrap_or_else(|e| e.into_inner())).iter() {
             tracing::debug!("  pieces, a buffer object made over bytes of a live piece: {line}");
+        }
+    }
+}
+
+#[cfg(all(test, target_arch = "x86_64"))]
+mod system_read_tests {
+    use super::read_system_with;
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_DECOMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+    };
+
+    const PAGE: usize = 4096;
+
+    /// A reader that stops after part of the range.
+    fn stops(_: *const u8, into: &mut [u8]) -> bool {
+        let part = into.len() / 4;
+        into[..part].fill(0xee);
+        false
+    }
+
+    fn never(_: *const u8, _: &mut [u8]) -> bool {
+        panic!("the reader that asks was asked for a piece that is there")
+    }
+
+    /// As the pager leaves an arena: committed pages, one taken back, and
+    /// committed again.
+    #[test]
+    fn a_piece_is_read_where_it_is_and_a_page_taken_back_is_no_crash_and_no_part() {
+        // SAFETY: three pages of the test's own.
+        let base = unsafe { VirtualAlloc(std::ptr::null(), 3 * PAGE, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!base.is_null());
+        let bytes: Vec<u8> = (0..3 * PAGE).map(|i| (i ^ (i >> 8) ^ 0x5a) as u8).collect();
+        // SAFETY: the pages just committed.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), base, bytes.len()) };
+        for (in_arena, asks) in [(true, never as fn(_, &mut [u8]) -> bool), (false, crate::host::read_title)] {
+            for (at, len) in [(0, 3 * PAGE), (1000, PAGE + 123), (5, 1)] {
+                let mut into = vec![0xcc; len + 1];
+                assert!(read_system_with(in_arena, base as usize + at, &mut into[..len], asks));
+                assert_eq!(into[..len], bytes[at..at + len]);
+                assert_eq!(into[len], 0xcc);
+            }
+        }
+        // SAFETY: a page of the test's allocation.
+        assert_ne!(unsafe { VirtualFree(base.add(PAGE).cast(), PAGE, MEM_DECOMMIT) }, 0);
+        for in_arena in [true, false] {
+            // (Wine's own read of a page taken back gives zeros and no error.)
+            for asks in [Some(stops as fn(_, &mut [u8]) -> bool), (!crate::host::on_wine()).then_some(crate::host::read_title)] {
+                let Some(asks) = asks else { continue };
+                let mut into = vec![0xcc; 3 * PAGE];
+                assert!(!read_system_with(in_arena, base as usize, &mut into, asks));
+                assert!(into.iter().all(|&b| b == 0), "a part of the piece beside older bytes would go up");
+            }
+        }
+        // What lies before the page is there.
+        let mut into = vec![0xcc; PAGE];
+        assert!(read_system_with(true, base as usize, &mut into, never));
+        assert_eq!(into, bytes[..PAGE]);
+        // SAFETY: the same page, then the whole allocation.
+        unsafe {
+            assert!(!VirtualAlloc(base.add(PAGE).cast(), PAGE, MEM_COMMIT, PAGE_READWRITE).is_null());
+            let mut into = vec![0xcc; 3 * PAGE];
+            assert!(read_system_with(true, base as usize, &mut into, never));
+            assert_eq!(into[2 * PAGE..], bytes[2 * PAGE..]);
+            assert_ne!(VirtualFree(base.cast(), 0, MEM_RELEASE), 0);
         }
     }
 }

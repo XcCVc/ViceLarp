@@ -41,7 +41,7 @@
 extern "C" {
 #endif
 
-#define GG_API_VERSION 4
+#define GG_API_VERSION 5
 
 /* Whether `api` (a const GgApi *) has `entry`: its size covers it. */
 #define GG_HAS(api, entry) ((api)->size >= offsetof(GgApi, entry) + sizeof((api)->entry))
@@ -152,6 +152,27 @@ typedef struct GgApi {
      * the mouse set to the right stick). Call it on the game's script thread
      * or any other. */
     int32_t (*look_assist)(float scale, float yaw, float pitch);
+
+    /* Version 5 (check GG_HAS before calling it). */
+
+    /* A prompt: two lines at the top of the screen while no menu is open, what
+     * they are `about` (NULL or "": that line is left out) and what each of
+     * two presses does, and the presses themselves. The `first` is key_first
+     * (a virtual-key code, 0 for none) or RB + D-pad right on a controller,
+     * the `second` (NULL or "": there is none) key_second or RB + X; the line
+     * names the ones of the device used last. on_press is called
+     * with 0 or 1, as every callback, and the game never gets the press.
+     * Say it again while it should last, a few times a second: a second
+     * after the last call it is over. NULL or "" as `first` takes it away at
+     * once. There is one prompt: the last one said. 1 while it is there, 0
+     * without one (or with the GG menus off).
+     * It neither shows nor takes a press while the game is paused, in a shop's
+     * menu or on its map, where larp can tell (game build 1.0.2.1, not under
+     * LARP_CONTROLS=pad); larp can't tell the phone. A key that
+     * plays the controller (LARP_CONTROLS=pad) stays the game's: the line
+     * names the controller's press for it. */
+    int32_t (*prompt)(const char *about, const char *first, const char *second, int32_t key_first, int32_t key_second,
+                      GgOnInt on_press, void *user);
 } GgApi;
 
 #ifdef __cplusplus

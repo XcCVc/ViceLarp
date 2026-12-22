@@ -142,25 +142,20 @@ fn session(t: u32) -> u32 {
     t / 3
 }
 
-/// Frame generation now: frames shown for each of the title's (0: off), its name, whether it is
-/// AMD's (one added to each), and whether AMD's swap chain presents the generated frames (our
-/// presents then count only the title's). Streamline's generated presents are counted with
-/// ours ([`presented_more`]).
-pub(crate) fn generation() -> (u32, &'static str, bool, bool) {
+/// Frame generation now: frames shown for each of the title's (0: off), its name, and whether it is
+/// AMD's (one added to each).
+pub(crate) fn generation() -> (u32, &'static str, bool) {
     if crate::slfg::live() {
         let n = crate::slfg::shown_per_frame();
-        return if n > 1 { (n, "DLSS", false, false) } else { (0, "", false, false) };
+        return if n > 1 { (n, "DLSS", false) } else { (0, "", false) };
     }
     match crate::dlssfg::running() {
         Some(g) => (
             crate::dlssfg::generated_each() + 1,
             g.name(),
             matches!(g, crate::dlssfg::Generator::Fsr | crate::dlssfg::Generator::Ditto),
-            // Under AMD's swap chain FSR's generated pictures are its own
-            // (`crate::fsrfg::proxy`).
-            g == crate::dlssfg::Generator::Fsr && crate::fsrfg::proxy_generates(),
         ),
-        None => (0, "", false, false),
+        None => (0, "", false),
     }
 }
 
@@ -259,7 +254,7 @@ mod sampler {
 
     use super::super::{Band, Panel, Row, Span, Tone};
     use crate::hostmem::{Place, Pool};
-    use super::{BUSY, COPIED, Ordering, PRESENTS, Size, TOGGLES, session, toggles};
+    use super::{BUSY, COPIED, Ordering, Size, TOGGLES, session, toggles};
 
     /// The panel's width in characters with English labels: its values are
     /// laid against it, and [`Panel::fit`] widens the panel when a
@@ -316,7 +311,7 @@ mod sampler {
         }
         if size == Size::Small {
             // (The small panel is painted: its record is `painted`'s.)
-            super::super::painted::frame(PRESENTS.load(Ordering::Relaxed));
+            super::super::painted::frame(super::shown());
             return;
         }
         let mut held = lock();
@@ -355,7 +350,7 @@ mod sampler {
             return;
         }
         s.refreshed = Some(now);
-        s.presents.push_back((now, PRESENTS.load(Ordering::Relaxed)));
+        s.presents.push_back((now, super::shown()));
         if s.presents.len() > PRESENT_SAMPLES {
             s.presents.pop_front();
         }
@@ -541,17 +536,12 @@ mod sampler {
                 }
                 (n, sum) = (n + 1, sum + ms);
             }
-            let (each, _, _, own_presents) = super::generation();
-            let shown = if own_presents {
-                // (AMD's swap chain presents the generated frames itself: the title's rate times them.)
-                (each > 1 && n > 0).then(|| f64::from(n) * 1000.0 / f64::from(sum) * f64::from(each))
-            } else {
-                match (self.presents.front(), self.presents.back()) {
-                    (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
-                        Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
-                    }
-                    _ => None,
+            let (each, ..) = super::generation();
+            let shown = match (self.presents.front(), self.presents.back()) {
+                (Some(&(t0, c0)), Some(&(t1, c1))) if each > 1 && t1 > t0 => {
+                    Some((c1 - c0) as f64 / t1.duration_since(t0).as_secs_f64())
                 }
+                _ => None,
             };
             let longest = self.times.iter().copied().fold(0.0f32, f32::max);
             let mut head = Vec::new();

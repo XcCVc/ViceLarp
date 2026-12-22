@@ -32,11 +32,25 @@ pub(crate) fn hooked() -> bool {
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
 /// not readable.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
+///
+/// What a structure call reads is what the title hands it: its descriptions
+/// and lists (on the calling thread's stack or in a heap of the title's), the
+/// arena object and its functions' table. They are read in place
+/// ([`crate::safecopy::copy_known`], a fault gives the kernel's answer): a
+/// read of 4 or 8 bytes through the kernel is a system call, and a build of
+/// one geometry reads 25 such values, each geometry more another 10. A range the card owns goes through
+/// [`crate::host::read_into`], which counts it.
+#[track_caller]
+pub(crate) fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
     let mut v = T::default();
+    if !crate::regions::touches_taken(at as usize, size_of::<T>())
+        && crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>())
+    {
+        return Some(v);
+    }
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)
@@ -156,11 +170,21 @@ pub extern "system" fn prebuild(this: usize, inputs: *const u8, stream: *const u
     }
 }
 
+/// Runs a structure `call` of the title's for `count` structures, counted for the run's
+/// hitches (`larp_core::hitches`).
+fn counted(count: u32, call: impl FnOnce()) {
+    use larp_core::hitches::{Counter, add};
+    let began = std::time::Instant::now();
+    call();
+    add(Counter::Structures, u64::from(count));
+    add(Counter::StructureUs, began.elapsed().as_micros() as u64);
+}
+
 /// In place of `XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X(
 /// list, count, descs)`: the host structures alone.
 pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *const u8) {
     let _zone = larp_tracy::zone!("ray tracing: the title builds structures");
-    crate::rt::built(list, count, descs);
+    counted(count, || crate::rt::built(list, count, descs));
 }
 
 /// In place of `XboxBvhBuilder::RehydrateRaytracingAccelerationStructureBatched2X(
@@ -169,7 +193,7 @@ pub extern "system" fn build(_this: usize, list: usize, count: u32, descs: *cons
 /// build does not read the source, and answers S_OK.
 pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *const u8, cpu: *const u64) -> i32 {
     let _zone = larp_tracy::zone!("ray tracing: the title rehydrates structures");
-    crate::rt::rehydrated(list, count, descs, cpu);
+    counted(count, || crate::rt::rehydrated(list, count, descs, cpu));
     0
 }
 
@@ -178,7 +202,7 @@ pub extern "system" fn rehydrate(_this: usize, list: usize, count: u32, descs: *
 /// compacts the host's).
 pub extern "system" fn copy(_this: usize, list: usize, dest: u64, source: u64, mode: u32) {
     let _zone = larp_tracy::zone!("ray tracing: the title copies a structure");
-    crate::rt::copied(list, dest, source, mode);
+    counted(1, || crate::rt::copied(list, dest, source, mode));
 }
 
 /// In place of `xmem_alloc_wc_256_or_break(size)`: a block of structure memory of `size`

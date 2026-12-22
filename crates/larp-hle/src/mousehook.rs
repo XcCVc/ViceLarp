@@ -171,6 +171,11 @@ impl HudMenuState {
     }
 }
 
+/// Whether the title is paused or shows its pause or shop menu, asked now.
+pub fn hud_menu() -> HudMenuState {
+    query_hud_state().1
+}
+
 /// Refreshes the cached HUD state `(radial_wheel, hud_menu)` from the 8 ms input poll thread.
 pub fn refresh_hud_state_cache() -> (bool, HudMenuState) {
     let (wheel, hud_menu) = query_hud_state();

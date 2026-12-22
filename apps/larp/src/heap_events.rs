@@ -7,7 +7,7 @@
 
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering, fence};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering, fence};
 use std::sync::{Condvar, Mutex, OnceLock, PoisonError};
 
 use larp_game::hooks::{Function, HeapEvents, ViewItems};
@@ -122,7 +122,65 @@ impl Pool {
 
 #[cfg(test)]
 mod tests {
-    use super::{AtomicUsize, Ordering, Pool};
+    use super::{AtomicUsize, Ordering, Pool, WRITEBACK_BYTES, left_out, only_writes_back};
+
+    /// `parts`, then what follows a function in an image.
+    fn code(parts: &[&[u8]]) -> Vec<u8> {
+        let mut code = parts.concat();
+        code.resize(WRITEBACK_BYTES, 0xCC);
+        code
+    }
+
+    const LEA: &[u8] = &[0x48, 0x8D, 0x44, 0x0A, 0xFF];
+    const AND: &[u8] = &[0x48, 0x83, 0xE1, 0xC0];
+    const CLWB: &[u8] = &[0x66, 0x0F, 0xAE, 0x31];
+    const ADD: &[u8] = &[0x48, 0x83, 0xC1, 0x40];
+    const CMP: &[u8] = &[0x48, 0x39, 0xC1];
+    const JBE: &[u8] = &[0x76, 0xF3];
+    const RET: &[u8] = &[0xC3];
+
+    #[test]
+    fn the_write_back_loop_is_known_with_and_without_padding() {
+        assert!(only_writes_back(&code(&[LEA, AND, CLWB, ADD, CMP, JBE, RET])));
+        assert!(only_writes_back(&code(&[LEA, AND, &[0x0F, 0x1F, 0x80, 0, 0, 0, 0], CLWB, ADD, &[0x48, 0x3B, 0xC8], JBE, RET])));
+    }
+
+    #[test]
+    fn a_function_that_does_anything_else_runs_as_it_was() {
+        let fence: &[u8] = &[0x0F, 0xAE, 0xF8];
+        for parts in [
+            // A fence after the loop, or in it.
+            &[LEA, AND, CLWB, ADD, CMP, JBE, fence, RET][..],
+            &[LEA, AND, CLWB, fence, ADD, CMP, &[0x76, 0xF0], RET],
+            // `clflushopt`, another line size, another jump, another result.
+            &[LEA, AND, &[0x66, 0x0F, 0xAE, 0x39], ADD, CMP, JBE, RET],
+            &[LEA, AND, CLWB, &[0x48, 0x83, 0xC1, 0x20], CMP, JBE, RET],
+            &[LEA, AND, CLWB, ADD, CMP, &[0x76, 0xF2], RET],
+            &[LEA, AND, CLWB, ADD, CMP, &[0x72, 0xF3], RET],
+            &[LEA, AND, CLWB, ADD, CMP, JBE, &[0x31, 0xC0], RET],
+            &[AND, CLWB, ADD, CMP, JBE, RET],
+        ] {
+            assert!(!only_writes_back(&code(parts)), "{parts:x?}");
+        }
+        // Cut short anywhere: not known, and no read past the end.
+        let whole = [LEA, AND, CLWB, ADD, CMP, JBE, RET].concat();
+        for len in 0..whole.len() {
+            assert!(!only_writes_back(&whole[..len]), "{len}");
+        }
+        assert!(only_writes_back(&whole));
+    }
+
+    #[test]
+    fn the_loop_is_left_out_only_where_known_and_fed_and_answers_as_it_did() {
+        for (known, on) in [(false, false), (false, true), (true, false)] {
+            assert_eq!(left_out(known, on, 0x1000, 0x100), None);
+        }
+        // `lea rax, [rdx+rcx-1]`, from the range as given and not its first line.
+        assert_eq!(left_out(true, true, 0x1000, 0x100), Some(0x10FF));
+        assert_eq!(left_out(true, true, 0x1023, 1), Some(0x1023));
+        assert_eq!(left_out(true, true, 0x1000, 0), Some(0xFFF));
+        assert_eq!(left_out(true, true, 0, 0), Some(u64::MAX));
+    }
 
     #[test]
     fn mark_selects_only_aligned_pages_inside_the_pool() {
@@ -195,10 +253,62 @@ impl Marks {
     }
 }
 
+/// Whether `xmem_cache_writeback_range` of this image is only the loop
+/// [`only_writes_back`] knows: read from the image before its detour goes in.
+static ONLY_WRITES_BACK: AtomicBool = AtomicBool::new(false);
+
+/// How many bytes of the function [`only_writes_back`] looks at, at most.
+const WRITEBACK_BYTES: usize = 64;
+
+/// Whether `code`, a function that begins with `lea rax, [rdx+rcx-1]`, does
+/// nothing else than write the cache lines of `[rcx, rcx + rdx)` back and
+/// return that `rax`: `and rcx, -64`; `clwb [rcx]`, `add rcx, 64`,
+/// `cmp rcx, rax` and a jump back to the `clwb` while not above; `ret`; and
+/// the compiler's padding between them. Anything else in it: false.
+fn only_writes_back(code: &[u8]) -> bool {
+    /// The padding compilers put before a loop, the longest first.
+    const PADDING: [&[u8]; 9] = [
+        &[0x66, 0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0],
+        &[0x0F, 0x1F, 0x84, 0, 0, 0, 0, 0],
+        &[0x0F, 0x1F, 0x80, 0, 0, 0, 0],
+        &[0x66, 0x0F, 0x1F, 0x44, 0, 0],
+        &[0x0F, 0x1F, 0x44, 0, 0],
+        &[0x0F, 0x1F, 0x40, 0],
+        &[0x0F, 0x1F, 0],
+        &[0x66, 0x90],
+        &[0x90],
+    ];
+    let mut at = 0;
+    let mut is = |forms: &[&[u8]]| {
+        while let Some(pad) = PADDING.iter().find(|p| code[at..].starts_with(p)) {
+            at += pad.len();
+        }
+        let form = forms.iter().find(|f| code[at..].starts_with(f))?;
+        let began = at;
+        at += form.len();
+        Some(began)
+    };
+    let mut known = || {
+        is(&[&[0x48, 0x8D, 0x44, 0x0A, 0xFF], &[0x48, 0x8D, 0x44, 0x11, 0xFF]])?;
+        is(&[&[0x48, 0x83, 0xE1, 0xC0]])?;
+        let line = is(&[&[0x66, 0x0F, 0xAE, 0x31]])?;
+        is(&[&[0x48, 0x83, 0xC1, 0x40]])?;
+        is(&[&[0x48, 0x39, 0xC1], &[0x48, 0x3B, 0xC8]])?;
+        let jump = is(&[&[0x76]])?;
+        let back = *code.get(jump + 1)? as i8;
+        (jump as isize + 2 + isize::from(back) == line as isize && code.get(jump + 2) == Some(&0xC3)).then_some(())
+    };
+    known().is_some()
+}
+
 /// In place of `xmem_cache_writeback_range(address, len)`: the range is
 /// final; a range from the current base of a heap the job writes back is
 /// the job's (no other writer starts there), and its end is that heap's
-/// mark. Then the function.
+/// mark. Then the function, unless it is only the loop that writes the
+/// range's cache lines back ([`ONLY_WRITES_BACK`]): the console's card did
+/// not see the processor's cache, a PC's does, and the bytes have just been
+/// told to the feed. The loop is a pass over frame heaps 1 to 3 and the gpu
+/// pool every frame.
 extern "system" fn written_back(address: usize, len: usize) -> u64 {
     // SAFETY: the function as it was.
     let original: extern "system" fn(usize, usize) -> u64 = unsafe { original(WRITEBACK) };
@@ -218,7 +328,16 @@ extern "system" fn written_back(address: usize, len: usize) -> u64 {
             }
         }
     }
-    original(address, len)
+    // Asked again: a range the feed cannot take turns it off for good.
+    // Relaxed: stored before any title code runs.
+    left_out(ONLY_WRITES_BACK.load(Ordering::Relaxed), heapfeed::on(), address, len).unwrap_or_else(|| original(address, len))
+}
+
+/// What the write-back loop returns for `[address, address + len)` where it
+/// is left out: the function is the `known` loop and the feed is `on`. None:
+/// it runs.
+fn left_out(known: bool, on: bool, address: usize, len: usize) -> Option<u64> {
+    (known && on).then(|| address.wrapping_add(len).wrapping_sub(1) as u64)
 }
 
 /// In place of `frameheap_flip()`: before the function, the bottom-up
@@ -1563,6 +1682,15 @@ pub fn heap_events(blake3_hex: &str, base: usize) {
         ("drawpacket_build", &e.drawpacket_build, drawpacket_built as *const () as usize, DRAWPACKET_BUILD),
         ("frameheap_view_finish_fill_items", &e.view_finish, view_finished as *const () as usize, VIEW_FINISH),
     ];
+    // SAFETY: the table is for this exact image, mapped at `base`; the
+    // function lies in its code, far from the section's end.
+    let writeback = unsafe { std::slice::from_raw_parts((base + e.writeback.rva) as *const u8, WRITEBACK_BYTES) };
+    let only = only_writes_back(writeback);
+    ONLY_WRITES_BACK.store(only, Ordering::Relaxed);
+    tracing::info!(
+        "hook: the title's cache write-back loop {}",
+        if only { "is left out while the heap is fed" } else { "is not the one known: it runs as it was" }
+    );
     for (name, f, hook, row) in detours {
         // SAFETY: the table is for this exact image (its hash), mapped at
         // `base`, and no title code runs yet.

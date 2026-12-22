@@ -102,7 +102,7 @@ pub const VETTED: &[Vetted] = &[
         repo: "",
         github_id: 0,
         name: "GG Police",
-        what: "ViceLarp's own police addon: go on duty, patrol vehicle, police loadout, detain and callouts. Off by default.",
+        what: "ViceLarp's own police addon: go on duty, stop and search anyone, check IDs, arrest, fine or warn; patrol vehicle, police loadout and callouts. Off by default.",
         commit: "this repository (mods/gg-police)",
         source: Source::Extras(&[GG_POLICE]),
         needs: Needs::Kerosene,

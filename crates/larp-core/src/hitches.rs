@@ -138,6 +138,14 @@ pub enum Counter {
     /// Streamed textures' host textures made, and the time making them (µs).
     TexturesMade,
     TextureMakeUs,
+    /// Ray-tracing structures the title built, rehydrated or copied, and the
+    /// time in its calls (µs, summed over its threads).
+    Structures,
+    StructureUs,
+    /// Calls that map card memory into a buffer in use or out of it, and
+    /// their time (µs).
+    TileMaps,
+    TileMapUs,
     /// Draws run on the host.
     Draws,
 }
@@ -175,6 +183,10 @@ impl Counter {
         Counter::HostCopyUs,
         Counter::TexturesMade,
         Counter::TextureMakeUs,
+        Counter::Structures,
+        Counter::StructureUs,
+        Counter::TileMaps,
+        Counter::TileMapUs,
         Counter::Draws,
     ];
 
@@ -209,6 +221,10 @@ impl Counter {
             Counter::HostCopyUs => "host_copy_us",
             Counter::TexturesMade => "textures_made",
             Counter::TextureMakeUs => "texture_make_us",
+            Counter::Structures => "structures",
+            Counter::StructureUs => "structure_us",
+            Counter::TileMaps => "tile_maps",
+            Counter::TileMapUs => "tile_map_us",
             Counter::Draws => "draws",
         }
     }
@@ -646,6 +662,15 @@ pub fn evidence(r: &Record) -> String {
             let _ = write!(streaming, "; {} textures made in {} ms", of(Counter::TexturesMade), ms(of(Counter::TextureMakeUs)));
         }
         parts.push(streaming);
+    }
+    if of(Counter::Structures) + of(Counter::TileMaps) > 0 {
+        parts.push(format!(
+            "ray tracing: {} structures built or copied in {} ms; {} mappings of card memory in {} ms",
+            of(Counter::Structures),
+            ms(of(Counter::StructureUs)),
+            of(Counter::TileMaps),
+            ms(of(Counter::TileMapUs)),
+        ));
     }
     if of(Counter::SaveWrites) > 0 {
         parts.push(format!("saves: {} written in {} ms", of(Counter::SaveWrites), ms(of(Counter::SaveWriteUs))));

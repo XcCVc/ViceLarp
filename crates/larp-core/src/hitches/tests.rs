@@ -728,3 +728,15 @@ fn a_thread_seen_at_the_card_is_not_the_cause_of_a_frame_the_card_idled_through(
     r.delta[Counter::CardIdleUs as usize] = 1_900_000;
     assert_eq!(cause(&r), Cause::UnknownCpu);
 }
+
+/// Structure calls and memory mappings are said where there were any.
+#[test]
+fn ray_tracings_work_is_said_where_there_was_any() {
+    assert!(!evidence(&record(60_000)).contains("ray tracing"));
+    let r = with(
+        record(60_000),
+        &[(Counter::Structures, 212), (Counter::StructureUs, 9_400), (Counter::TileMaps, 3), (Counter::TileMapUs, 1_250)],
+    );
+    let said = "ray tracing: 212 structures built or copied in 9.4 ms; 3 mappings of card memory in 1.2 ms";
+    assert!(evidence(&r).contains(said), "{}", evidence(&r));
+}

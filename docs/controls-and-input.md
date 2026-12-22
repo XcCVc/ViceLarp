@@ -44,6 +44,7 @@ Stock `larp` only supported keyboard-as-gamepad buttons with no mouse input. Our
 | **Larp Performance Overlay** | **`F2`** | — |
 | **GG Engine menu** (performance, settings, mod rows) | **`F11`** | `RB` + D-Pad Up *(L3 + R3 is the game's Focus, so it is only an option)* |
 | **GG Mod menu** (game mods: player, vehicle, weapons, teleport, world, fun) | **`F9`** *(or `Delete` / `F1`, set in its Settings page)* | `RB` + D-Pad Down |
+| **A mod's prompt** (GG Police on duty: what it says, and the other choice; only while it shows) | `Y` and `N` *(set by the mod; with `LARP_CONTROLS=pad` a key that plays the controller, as `Y` does, stays the game's)* | `RB` + D-Pad Right and `RB` + `X` |
 | **Analog Trigger Keys (minigames)** | **`F11`** when neither GG menu has it (the GG Engine menu does by default); else the GG Engine menu's *Controller → Analog trigger keys* row | — |
 | **Borderless Window Toggle** | **`Alt + Enter`** | — |
 

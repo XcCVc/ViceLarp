@@ -16,8 +16,9 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use crate::settings::gg_bridge;
 
 /// The table's version; a mod checks `version >= 1` and `size` before using an
-/// entry (`set_page` came with 2; the benchmark and photo entries with 3).
-pub const VERSION: u32 = 4;
+/// entry (`set_page` came with 2; the benchmark and photo entries with 3;
+/// `look_assist` with 4; `prompt` with 5).
+pub const VERSION: u32 = 5;
 
 /// The GG Mod menu's pages a mod can put its controls on, as `set_page` names
 /// them (any case). A name not among them puts them on the Addons page.
@@ -133,6 +134,19 @@ pub struct GgApi {
     /// and `pitch` (up) radians (0.03 at most each); over when the mod stops
     /// calling. 1 if taken; 0 while the mouse does not turn the camera.
     pub look_assist: unsafe extern "C" fn(scale: f32, yaw: f32, pitch: f32) -> i32,
+    /// Version 5: two lines at the top of the screen, what they are `about`
+    /// and what each of two presses does, and the presses (`super::prompt`):
+    /// `on_press` 0 or 1. Said again while it lasts (a second at most);
+    /// no `first` takes it away. 1 while it is there.
+    pub prompt: unsafe extern "C" fn(
+        about: *const c_char,
+        first: *const c_char,
+        second: *const c_char,
+        key_first: i32,
+        key_second: i32,
+        on_press: OnInt,
+        user: *mut c_void,
+    ) -> i32,
 }
 
 static API: GgApi = GgApi {
@@ -161,6 +175,7 @@ static API: GgApi = GgApi {
     photo_filter: super::shots::c_photo_filter,
     set_disabled: c_set_disabled,
     look_assist: c_look_assist,
+    prompt: super::prompt::c_prompt,
 };
 
 /// The table, for a mod that asks larp.exe for it by name.
@@ -186,7 +201,7 @@ pub(super) enum Kind {
 
 /// A function of the mod and the pointer it is given back.
 #[derive(Clone, Copy)]
-enum Call {
+pub(super) enum Call {
     Int(unsafe extern "C" fn(i32, *mut c_void), usize),
     Float(unsafe extern "C" fn(f32, *mut c_void), usize),
     Press(unsafe extern "C" fn(*mut c_void), usize),
@@ -349,7 +364,7 @@ fn flush_saves() {
 }
 
 /// Runs a mod's function on the "gg-mods" thread.
-fn call_later(call: Call, value: f32) {
+pub(super) fn call_later(call: Call, value: f32) {
     static TX: OnceLock<Mutex<Sender<(Call, f32)>>> = OnceLock::new();
     let tx = TX.get_or_init(|| {
         let (tx, rx) = channel::<(Call, f32)>();
@@ -385,7 +400,7 @@ fn call_later(call: Call, value: f32) {
 ///
 /// # Safety
 /// `p` is null or a NUL-terminated string.
-unsafe fn text(p: *const c_char) -> Option<String> {
+pub(super) unsafe fn text(p: *const c_char) -> Option<String> {
     if p.is_null() {
         return None;
     }
@@ -941,8 +956,8 @@ mod tests {
         assert_eq!(api.version, VERSION);
         assert_eq!(api.size as usize, size_of::<GgApi>());
         assert!(std::ptr::eq(gg_get_api(), api));
-        // As include/gg_engine.h lays it out: two u32, then twenty-three pointers.
-        assert_eq!(size_of::<GgApi>(), 8 + 23 * size_of::<usize>());
+        // As include/gg_engine.h lays it out: two u32, then twenty-four pointers.
+        assert_eq!(size_of::<GgApi>(), 8 + 24 * size_of::<usize>());
         assert_eq!(
             std::mem::offset_of!(GgApi, log),
             8 + 12 * size_of::<usize>()
@@ -963,6 +978,8 @@ mod tests {
         assert_eq!(std::mem::offset_of!(GgApi, set_disabled), 8 + 21 * size_of::<usize>());
         // Version 4's entry after version 3's.
         assert_eq!(std::mem::offset_of!(GgApi, look_assist), 8 + 22 * size_of::<usize>());
+        // Version 5's after that.
+        assert_eq!(std::mem::offset_of!(GgApi, prompt), 8 + 23 * size_of::<usize>());
     }
 
     #[test]

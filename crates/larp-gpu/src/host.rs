@@ -2621,6 +2621,8 @@ fn sweep() {
     let finished = finished();
     crate::shadow::trim_uploads(finished, now);
     crate::heapfeed::trim_uploads(finished, now);
+    // Scratch chunks that waited their time while no list gave any back.
+    give_chunks(Vec::new());
 }
 
 /// The number of the last submission finished (waited for, or landed).
@@ -7057,8 +7059,41 @@ impl<T> Spare<T> {
     }
 }
 
-/// Scratch chunks no list holds.
-static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
+/// Scratch chunks no list holds: the pool, and what it turned away at its
+/// cap ([`crate::letgo::Surplus`]).
+struct SpareChunks<T> {
+    pool: Spare<T>,
+    over: crate::letgo::Surplus<T>,
+}
+
+impl<T> SpareChunks<T> {
+    const fn new() -> Self {
+        SpareChunks { pool: Spare::new(), over: crate::letgo::Surplus::new() }
+    }
+
+    fn take(&mut self, size: u64) -> Option<T> {
+        self.pool.take(size).or_else(|| self.over.take(size))
+    }
+
+    /// Takes `things` back on `frame`: `most` bytes into the pool, `may_wait`
+    /// more waiting. What goes for good is given back, and by how many
+    /// things of how many bytes what is kept here changed.
+    fn give(&mut self, things: Vec<(T, u64)>, frame: u64, most: u64, may_wait: u64) -> (Vec<(T, u64)>, [i64; 2]) {
+        let mut gone = self.over.leave(frame, may_wait);
+        let mut change = [-(gone.len() as i64), -(gone.iter().map(|g| g.1).sum::<u64>() as i64)];
+        for (thing, size) in things {
+            // Only the sizes every list asks for are worth waiting with.
+            let waits = if matches!(size, SCRATCH_FIRST | SCRATCH_MIDDLE | SCRATCH_CHUNK) { may_wait } else { 0 };
+            match self.pool.give(thing, size, most).and_then(|thing| self.over.give(thing, size, frame, waits)) {
+                None => change = [change[0] + 1, change[1] + size as i64],
+                Some(thing) => gone.push((thing, size)),
+            }
+        }
+        (gone, change)
+    }
+}
+
+static SPARE: Mutex<SpareChunks<Chunk>> = Mutex::new(SpareChunks::new());
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
 fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
@@ -7098,31 +7133,94 @@ fn take_chunk(host: &Host, size: u64) -> Option<Chunk> {
 }
 
 /// A list is done with `chunks` (it was reset after its submissions ran,
-/// or dropped): kept for the next list, or freed past [`SPARE_MOST`] and
-/// without the pool.
+/// or dropped): kept for the next list; past [`SPARE_MOST`] they wait a
+/// while for one ([`crate::letgo`]), and go for good on a thread no frame
+/// waits for. With none given, only what waited its time goes ([`sweep`]).
+/// Call with no lock held.
 fn give_chunks(chunks: Vec<(Chunk, u64)>) {
-    if chunks.is_empty() {
-        return;
-    }
-    let mut freed = Vec::new();
-    {
+    let (frame, may_wait) = (crate::frame::current(), crate::letgo::may_wait(SPARE_MOST));
+    let gone = {
         let mut spare = SPARE.lock().unwrap_or_else(|e| e.into_inner());
-        for (chunk, size) in chunks {
-            match spare.give(chunk, size, SPARE_MOST) {
-                None => {
-                    ALIVE[3].fetch_add(1, Ordering::Relaxed);
-                    ALIVE[4].fetch_add(size, Ordering::Relaxed);
-                }
-                Some(chunk) => {
-                    ALIVE[1].fetch_sub(1, Ordering::Relaxed);
-                    ALIVE[2].fetch_sub(size, Ordering::Relaxed);
-                    freed.push(chunk);
-                }
-            }
-        }
+        let (gone, change) = spare.give(chunks, frame, SPARE_MOST, may_wait);
+        // Under the lock, as `take_chunk` counts: a taker never counts a
+        // chunk out before it is counted in.
+        ALIVE[3].fetch_add(change[0] as u64, Ordering::Relaxed);
+        ALIVE[4].fetch_add(change[1] as u64, Ordering::Relaxed);
+        gone
+    };
+    if !gone.is_empty() {
+        let gone_bytes = gone.iter().map(|g| g.1).sum::<u64>();
+        ALIVE[1].fetch_sub(gone.len() as u64, Ordering::Relaxed);
+        ALIVE[2].fetch_sub(gone_bytes, Ordering::Relaxed);
+        crate::letgo::later(gone, gone_bytes);
     }
-    // Freed outside the lock.
-    drop(freed);
+}
+
+#[cfg(test)]
+mod spare_chunk_tests {
+    use super::{SCRATCH_CHUNK, SPARE_MOST, SpareChunks};
+
+    /// Frames that each need more chunks than the pool keeps, every chunk
+    /// back before the next frame: how many are made over `frames` frames.
+    fn made(frames: u64, may_wait: u64) -> usize {
+        let (mut spare, mut made) = (SpareChunks::new(), 0);
+        let needed = (SPARE_MOST / SCRATCH_CHUNK + SPARE_MOST / SCRATCH_CHUNK / 2) as usize;
+        for frame in 0..frames {
+            let held: Vec<(usize, u64)> = (0..needed)
+                .map(|_| {
+                    spare.take(SCRATCH_CHUNK).unwrap_or_else(|| {
+                        made += 1;
+                        made
+                    })
+                })
+                .map(|chunk| (chunk, SCRATCH_CHUNK))
+                .collect();
+            let _ = spare.give(held, frame, SPARE_MOST, may_wait);
+        }
+        made
+    }
+
+    #[test]
+    fn a_heavy_scene_makes_its_chunks_once_and_not_every_frame() {
+        // With nothing waiting, as it was: the 16 past the pool's 32, anew
+        // each frame.
+        assert_eq!(made(100, 0), 48 + 99 * 16);
+        assert_eq!(made(100, SPARE_MOST), 48);
+    }
+
+    #[test]
+    fn a_scene_that_got_lighter_gives_its_memory_back() {
+        let mut spare = SpareChunks::new();
+        let heavy: Vec<(u32, u64)> = (0..48).map(|i| (i, SCRATCH_CHUNK)).collect();
+        assert_eq!(spare.give(heavy, 0, SPARE_MOST, SPARE_MOST), (vec![], [48, 48 * SCRATCH_CHUNK as i64]));
+        let last = crate::letgo::WAIT;
+        for frame in 1..last {
+            let one = spare.take(SCRATCH_CHUNK).unwrap();
+            assert!(spare.give(vec![(one, SCRATCH_CHUNK)], frame, SPARE_MOST, SPARE_MOST).0.is_empty());
+        }
+        let one = spare.take(SCRATCH_CHUNK).unwrap();
+        let (gone, change) = spare.give(vec![(one, SCRATCH_CHUNK)], last, SPARE_MOST, SPARE_MOST);
+        // Sixteen leave and the one given is kept.
+        assert_eq!((gone.len(), change), (16, [-15, -15 * SCRATCH_CHUNK as i64]));
+    }
+
+    #[test]
+    fn what_waited_its_time_goes_with_no_list_giving_any() {
+        let mut spare = SpareChunks::new();
+        let heavy: Vec<(u32, u64)> = (0..48).map(|i| (i, SCRATCH_CHUNK)).collect();
+        spare.give(heavy, 0, SPARE_MOST, SPARE_MOST);
+        let last = crate::letgo::WAIT;
+        assert_eq!(spare.give(vec![], last - 1, SPARE_MOST, SPARE_MOST), (vec![], [0, 0]));
+        let (gone, change) = spare.give(vec![], last, SPARE_MOST, SPARE_MOST);
+        assert_eq!((gone.len(), change), (16, [-16, -16 * SCRATCH_CHUNK as i64]));
+    }
+
+    #[test]
+    fn odd_sizes_never_wait() {
+        let mut spare = SpareChunks::new();
+        let (gone, change) = spare.give(vec![(1, SPARE_MOST), (2, 9 << 20), (3, SCRATCH_CHUNK)], 0, SPARE_MOST, SPARE_MOST);
+        assert_eq!((gone, change), (vec![(2, 9 << 20)], [2, (SPARE_MOST + SCRATCH_CHUNK) as i64]));
+    }
 }
 
 /// What the host keeps for copies in the card's own memory
@@ -7816,8 +7914,11 @@ impl Deferred {
 impl Deferred {
     /// What dropping it and taking a new one did, keeping the containers'
     /// capacity ([`Reuse`]): the counts of [`Drop`] first, then each field
-    /// in the order of its declaration, the order they were dropped in.
-    fn clear(&mut self) {
+    /// in the order of its declaration, the order they were dropped in. The
+    /// upload buffers are given back, with the bytes they take of the host,
+    /// for the caller to let go with no lock held ([`crate::letgo::later`]).
+    #[must_use]
+    fn clear(&mut self) -> (Vec<ID3D12Resource>, u64) {
         let Deferred {
             copies,
             uploads,
@@ -7848,6 +7949,8 @@ impl Deferred {
         ALIVE[6].fetch_sub(uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(*upload_bytes, Ordering::Relaxed);
         copies.reuse();
+        let host_bytes = crate::letgo::held_bytes(uploads.len(), *upload_bytes);
+        let gone: Vec<ID3D12Resource> = uploads.drain(..).collect();
         uploads.reuse();
         *upload_bytes = 0;
         kept.reuse();
@@ -7872,6 +7975,7 @@ impl Deferred {
         #[cfg(feature = "diagnostics")]
         fed_reads.reuse();
         *ends_at_write = false;
+        (gone, host_bytes)
     }
 }
 
@@ -15487,13 +15591,14 @@ impl HostList {
     fn clear(&self) {
         self._alive.used();
         self.id.store(fresh_id(), Ordering::Relaxed);
-        {
+        let (uploads, upload_bytes) = {
             let mut deferred = self.deferred();
-            deferred.clear();
+            let uploads = deferred.clear();
             for held in &self.held_lately {
                 held.store(0, Ordering::Relaxed);
             }
-        }
+            uploads
+        };
         #[cfg(feature = "diagnostics")]
         crate::texlevels::reset(std::ptr::from_ref(self) as usize);
         crate::query::reset(self);
@@ -15520,13 +15625,19 @@ impl HostList {
         }
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.pix_depth.store(0, Ordering::Relaxed);
-        {
+        let chunks = {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
-            // Every submission of the list has run: nothing reads its
-            // scratch memory any more, and the next list to ask takes it.
-            give_chunks(std::mem::take(&mut scratch.chunks));
+            std::mem::take(&mut scratch.chunks)
+        };
+        // Every submission of the list has run: nothing reads its scratch
+        // memory any more, and the next list to ask takes it. Its own upload
+        // buffers are destroyed on a thread no frame waits for. Both with no
+        // lock of the list's held: either may end in the driver here.
+        if !chunks.is_empty() {
+            give_chunks(chunks);
         }
+        crate::letgo::later(uploads, upload_bytes);
     }
 
     /// Notes that this list recorded a ray-tracing traversal read so cross-queue
@@ -18098,7 +18209,15 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     read_through_kernel(src, dst, len)
 }
 
+#[cfg(test)]
+thread_local! {
+    /// This thread's reads through the kernel, for tests of the paths that make none.
+    pub(crate) static KERNEL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
 fn read_through_kernel(src: *const u8, dst: *mut u8, len: usize) -> bool {
+    #[cfg(test)]
+    KERNEL_READS.set(KERNEL_READS.get() + 1);
     use windows_sys::Win32::System::Diagnostics::Debug::ReadProcessMemory;
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut done = 0;

@@ -5668,6 +5668,13 @@ pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     INPUT_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// The enhanced controls on or off for a test that holds [`test_lock`].
+#[cfg(test)]
+pub(crate) fn mnk_for_test(on: bool) {
+    let _ = mnk_enabled(); // (the first question reads the file, over what is set here)
+    MNK_LIVE_ENABLED.store(on, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

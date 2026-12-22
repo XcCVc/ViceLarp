@@ -23,11 +23,13 @@ mod modmenu;
 mod modpage;
 mod paint;
 mod pointer;
+mod prompt;
 mod shots;
 mod tabs;
 
 pub use api::{GgApi, gg_get_api, init_mod, loaded, table};
 pub use modmenu::{input as mod_input, is_open as mod_is_open, key_vk as mod_key_vk};
+pub use prompt::input as prompt_input;
 
 use std::collections::{HashMap, VecDeque};
 #[cfg(not(test))]
@@ -1764,23 +1766,30 @@ fn worker() {
         let k = paint::Layout::fit(out, tabs::scale(snap.pref(Pref::Scale))).k;
         let speed = snap.speed();
         if !snap.open && snap.opening <= 0.0 {
+            let accent = snap.accent();
             anim.last = None;
             if last.take().is_some() {
                 // Closed: nothing left to point at.
                 pointer::publish(0, None);
             }
-            if !snap.toasts.is_empty() {
-                let now_toasts = (snap.toasts.clone(), k);
+            // The notices, and a mod's prompt under them.
+            let mut strip = snap.toasts;
+            let prompt = prompt::lines(began);
+            let only_prompt = strip.is_empty();
+            strip.extend(prompt);
+            if !strip.is_empty() {
+                let moving = strip.iter().any(|t| t.shown < 1.0);
+                let now_toasts = (strip, k);
                 if last_toasts.as_ref() != Some(&now_toasts) || showing != Showing::Toasts {
-                    match paint::paint_toasts(&snap.toasts, k, snap.accent(), g) {
+                    match paint::paint_toasts(&now_toasts.0, k, accent, g) {
                         Some((w, h, px)) => overlay::show_gg(painter(w, h, px), GgSide::Top),
                         None => overlay::hide_gg(),
                     }
                     last_toasts = Some(now_toasts);
                     showing = Showing::Toasts;
                 }
-                let moving = snap.toasts.iter().any(|t| t.shown < 1.0);
-                pause(began, moving, Duration::from_millis(100));
+                // A new prompt wakes the thread; one not said again is over within this.
+                pause(began, moving, Duration::from_millis(if only_prompt { 250 } else { 100 }));
                 continue;
             }
             if showing != Showing::Nothing {

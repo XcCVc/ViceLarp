@@ -280,14 +280,14 @@ impl<'a> Generator<'a> {
                 format: FORMAT,
                 render: self.render,
                 vectors_scale: [self.render[0] as f32, self.render[1] as f32],
+                jitter,
+                camera,
                 planes: [FAR, NEAR],
                 depth_inverted: true,
                 reset,
                 bare,
             };
-            let _ = (jitter, camera);
-            self.context.generate(list, &frame).unwrap();
-            made = !reset;
+            made = self.context.generate(list, &frame).unwrap();
             if bare && made {
                 let shared = self.context.shared;
                 interface_on(&self.card.device, shared, list, &given.picture, &given.bare, outputs, self.size, FORMAT)

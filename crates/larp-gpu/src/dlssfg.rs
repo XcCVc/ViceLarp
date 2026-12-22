@@ -81,7 +81,7 @@
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::{Acquire, Relaxed, Release}};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, Once, OnceLock};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::{
@@ -379,7 +379,12 @@ pub fn status() -> String {
             said.push_str(larp_core::i18n::text("status.fg_more_mvfg"));
         }
     }
-    if live {
+    if live && stands_aside(LATELY.load(Relaxed)) {
+        // The title's own menus and loading screens, or a camera or an upscaler that gives nothing: no multiple is on
+        // screen now, whatever is asked.
+        said.push(' ');
+        said.push_str(larp_core::i18n::text(if FAILING.load(Relaxed) { "status.fg_failing" } else { "status.fg_aside" }));
+    } else if live {
         let hz = crate::dxgi::host_refresh();
         if let Some(made) = past_screen(crate::frame::target_fps(), count, hz) {
             said.push(' ');
@@ -479,6 +484,37 @@ fn wanted() -> (Generator, u32) {
 /// side exactly while they are not 0.
 static GENERATED_EACH: AtomicU32 = AtomicU32::new(0);
 static RUNNING: AtomicU32 = AtomicU32::new(0);
+
+/// Which of the title's last 32 frames pictures were generated to: a bit each, the last frame's the lowest.
+static LATELY: AtomicU32 = AtomicU32::new(u32::MAX);
+
+/// Whether the last frame not generated to was one the generator failed on or was refused for, not one it had nothing
+/// to generate from: what the menu says of it.
+static FAILING: AtomicBool = AtomicBool::new(false);
+
+/// Whether a frame counted by `counter` failed ([`FAILED`]).
+fn counts_a_failure(counter: &AtomicU64) -> bool {
+    FAILED.iter().any(|failed| std::ptr::eq(failed, counter))
+}
+
+/// The title's frame presented now was generated to, or not.
+fn generated_to(made: bool) {
+    // (Only the thread that presents writes it.)
+    LATELY.store(LATELY.load(Relaxed) << 1 | u32::from(made), Relaxed);
+}
+
+/// Whether a frame is the first one `generator`'s context gets (`made`: it has one already), where the caller has to
+/// say so: AMD's generators then write the frame's own picture out again, and it was shown and counted as generated.
+/// MVFG says so itself ([`crate::mvfg::Context::generate`]).
+fn first_of_context(generator: Generator, made: bool) -> bool {
+    !made && matches!(generator, Generator::Fsr | Generator::Ditto)
+}
+
+/// Whether frame generation, though it is on, has generated to few of the title's last frames (`lately`, as
+/// [`LATELY`]): under a quarter of them. One reset or failure among them is not it.
+fn stands_aside(lately: u32) -> bool {
+    lately.count_ones() < 8
+}
 
 /// The frames generated to each of the title's now (0: off).
 pub fn generated_each() -> u32 {
@@ -1581,6 +1617,17 @@ impl View {
         mul(&mul(&mul(&self.from_clip, &self.to_world), &other.from_world), &other.to_clip)
     }
 
+    /// The camera's move from `before` to this one, as MVFG takes it.
+    fn since(&self, before: &View) -> crate::mvfg::Between {
+        // A point at `z` along the view is `(x z, y z, z a + b, z)` in clip space, `a` and `b` the projection's.
+        let map = |from: &View, to: &View| {
+            let m = from.clip_to_clip_of(to);
+            let (a, b) = (-from.to_clip[2][2], from.to_clip[3][2]);
+            [0, 1, 3].map(|j| [m[0][j], m[1][j], m[3][j] + a * m[2][j], b * m[2][j]].map(|v| v as f32))
+        };
+        crate::mvfg::Between { to_before: map(self, before), from_before: map(before, self) }
+    }
+
     /// The camera in the world: its right, up and forward axes and its
     /// position.
     fn axes(&self) -> [[f32; 3]; 4] {
@@ -2017,6 +2064,17 @@ fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, shift: Duration) {
     }
 }
 
+/// Gives the pictures that wait the times of `plan`, `each` of them generated.
+fn retime(waiting: &mut VecDeque<(Instant, Shown)>, plan: crate::fgpace::Plan, each: u32) {
+    for (at, shown) in waiting {
+        let place = match *shown {
+            Shown::Generated(k) => k as u32,
+            Shown::Kept => each,
+        };
+        *at = plan.first + plan.step * place;
+    }
+}
+
 /// The pictures that wait after the first generated one, if it waits too:
 /// the generated pictures still to come and the title's own (`Kept`), as
 /// many as frame generation makes of a frame (1 at 2×, 2 at 3×).
@@ -2139,6 +2197,63 @@ fn four_x_wake_past_half_a_step_keeps_the_title_deadline() {
 
 #[cfg(test)]
 #[test]
+fn a_plan_gives_every_waiting_picture_its_own_time() {
+    // 4x: three generated, then the title's own, at even steps from the plan's first; and where the first was made
+    // late, from then, the rest closer together so that the next frame's are not run into.
+    let present = Instant::now();
+    let frame = Duration::from_micros(16_667);
+    let mut cadence = crate::fgpace::Cadence::default();
+    for k in 0..60 {
+        cadence.arrived(present + frame * k, frame);
+        cadence.made(Duration::from_millis(1), true);
+    }
+    let plan = cadence.plan(3).expect("an even beat has a plan");
+    let queue = || -> VecDeque<_> {
+        let pictures = [Shown::Generated(0), Shown::Generated(1), Shown::Generated(2), Shown::Kept];
+        pictures.map(|shown| (present, shown)).into()
+    };
+    let mut waiting = queue();
+    retime(&mut waiting, plan, 3);
+    let times: Vec<Instant> = waiting.iter().map(|w| w.0).collect();
+    assert_eq!(times, [0, 1, 2, 3].map(|k| plan.first + plan.step * k));
+    let late = plan.first + Duration::from_millis(2);
+    let mut waiting = queue();
+    retime(&mut waiting, plan.from(late), 3);
+    assert_eq!(waiting[0].0, late);
+    let own = waiting[3].0;
+    assert!(own < present + frame * 60, "the title's own is shown before its next present");
+    // Of a frame whose first picture is shown already, the others keep their places.
+    let mut rest: VecDeque<_> = queue().into_iter().skip(1).collect();
+    retime(&mut rest, plan, 3);
+    assert_eq!(rest[0].0, plan.first + plan.step);
+}
+
+#[cfg(test)]
+#[test]
+fn a_new_context_of_amds_starts_anew_and_a_failure_is_no_menu() {
+    for generator in [Generator::Fsr, Generator::Ditto] {
+        assert!(first_of_context(generator, false), "a size changed: a context is made with this frame");
+        assert!(!first_of_context(generator, true));
+    }
+    assert!(!first_of_context(Generator::Mvfg, false) && !first_of_context(Generator::Dlss, false));
+    assert!(Generator::ALL.iter().all(|g| counts_a_failure(&FAILED[g.index()])));
+    assert!(!counts_a_failure(&NO_INPUTS) && !counts_a_failure(&NO_CAMERA) && !counts_a_failure(&STEPPED_ASIDE));
+}
+
+#[cfg(test)]
+#[test]
+fn the_menu_says_when_almost_no_frame_is_generated_to() {
+    assert!(!stands_aside(u32::MAX), "all of the last frames");
+    // One in a while started anew, or failed.
+    assert!(!stands_aside(!0x0101_0101));
+    // A menu of the title's: none; and just after it, not before a quarter of a second at 32 frames a second.
+    assert!(stands_aside(0));
+    assert!(stands_aside(0x7F));
+    assert!(!stands_aside(0xFF));
+}
+
+#[cfg(test)]
+#[test]
 fn late_pacer_skips_only_superseded_generated_pictures() {
     let t = Instant::now();
     let at = |ms| t + Duration::from_millis(ms);
@@ -2154,6 +2269,15 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     let mut q = batch();
     assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
     assert!(q.is_empty());
+}
+
+/// What the pacer waits for before a frame's pictures are timed ([`Presenting::anchor`]).
+struct Anchor {
+    /// Our fence's value behind the first generated picture.
+    value: u64,
+    /// The title's present.
+    present: Instant,
+    plan: Option<crate::fgpace::Plan>,
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -2189,6 +2313,8 @@ struct Presenting {
     /// The title's last three frame steps, clamped ([`next_interval`]); none
     /// before the first is measured.
     recent: Option<[Duration; 3]>,
+    /// The beat the title's presents keep, which the pictures are timed by while they keep one.
+    cadence: crate::fgpace::Cadence,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// How far that camera had moved since the frame before it (none after
@@ -2207,8 +2333,9 @@ struct Presenting {
     /// ([`pacer`]), not from the present: it is shown the moment it is made,
     /// a generation's time after the present, and the title's own picture,
     /// ready long before its time, would otherwise follow it by that much
-    /// less than a step (short and long steps in turn).
-    anchor: Option<(u64, Instant)>,
+    /// less than a step (short and long steps in turn). And the frame's schedule, where the presents keep a beat
+    /// ([`crate::fgpace`]).
+    anchor: Option<Anchor>,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
@@ -2281,6 +2408,7 @@ impl Presenting {
             long_interval_reported: false,
             interval: Duration::from_micros(33_333),
             recent: None,
+            cadence: Default::default(),
             earlier: None,
             moving: [0.0; 3],
             anew: true,
@@ -2513,10 +2641,9 @@ impl Presenting {
         if show {
             self.waiting.push_back((now, Shown::Generated(0)));
             self.waiting.push_back((async_kept_at(now, b.at, b.step), Shown::Kept));
-            // The first generated picture is counted here, as where the
-            // pacer waits for it to be made (`ShownMeter::anchored`).
+            // (As where the pacer waits for it to be made.)
             if pace_from_made() {
-                self.meter.anchored(why == ASYNC_BY_RUN, b.at, now.saturating_duration_since(b.at));
+                self.meter.waited(why == ASYNC_BY_RUN, now.saturating_duration_since(b.at));
             }
         } else {
             DROPPED.fetch_add(u64::from(b.each), Relaxed);
@@ -3256,14 +3383,21 @@ fn switch(
                 return 0;
             };
             *presenting = Some(made);
-            static PACER: Once = Once::new();
-            PACER.call_once(|| {
-                PACING.store(true, Relaxed);
-                let _ = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
+            // Without it no picture of ours would ever be shown.
+            static PACER: OnceLock<bool> = OnceLock::new();
+            let started = *PACER.get_or_init(|| {
+                let started = std::thread::Builder::new().name("larp-frame-pacer".into()).spawn(pacer);
+                started.map(|_| PACING.store(true, Relaxed)).is_ok()
             });
+            if !started {
+                *presenting = None;
+                give_up(generator, format_args!("no thread to show its pictures"), || None);
+                return 0;
+            }
         }
     }
     GENERATED_EACH.store(wanted, Relaxed);
+    LATELY.store(u32::MAX, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
     tracing::info!(
         generated_each = wanted,
@@ -3367,10 +3501,13 @@ fn queue_shown(
         }
         p.interval = next_interval(p.interval, &mut p.recent, p.step);
     }
+    p.cadence.arrived(now, p.interval);
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
         counter.fetch_add(1, Relaxed);
+        FAILING.store(counts_a_failure(counter), Relaxed);
+        generated_to(false);
         p.anew = true;
         p.earlier = None;
         if amd_path {
@@ -3488,7 +3625,7 @@ fn queue_shown(
         || inputs.reset
         || p.earlier.is_none()
         || proxy_rect_changed
-        || (amd_path && feature.is_none())
+        || first_of_context(generator, feature.is_some())
         || cut;
     let earlier = p.earlier.unwrap_or(view);
     let mut made = None;
@@ -3528,7 +3665,11 @@ fn queue_shown(
     // ([`fg_async`]; one generated frame, where the layer generates): the
     // list below copies its inputs and leaves our textures in its states,
     // and a compute list behind it generates ([`Presenting::run_compute`]).
-    let asynced = !amd_path && generator == Generator::Fsr && each == 1 && p.compute_queue.is_some() && fg_async();
+    let asynced = !amd_path && !reset && generator == Generator::Fsr && each == 1 && p.compute_queue.is_some() && fg_async();
+    // Whether pictures between the frame before and this one are generated: not where the generation starts anew. AMD's
+    // generator then copies the frame's own picture (`ffx_frameinterpolation.h`), and the layer's writes none: shown,
+    // they would be that picture again and again, counted as generated. The frame's own is shown alone.
+    let mut between = !(reset && matches!(generator, Generator::Fsr | Generator::Mvfg | Generator::Ditto));
     let ran = p.run(host, CARD_KEPT, |list, zones| {
         if feature.is_none() {
             made = Some(make_feature(list, wanted).map(Arc::new));
@@ -3643,13 +3784,18 @@ fn queue_shown(
                             format,
                             render: inputs.vectors_size,
                             vectors_scale: inputs.vectors_scale,
+                            jitter: inputs.jitter,
+                            camera: (!reset).then(|| view.since(&earlier)),
                             planes: inputs.planes,
                             depth_inverted: inputs.depth_inverted,
                             reset,
                             bare: bare.is_some(),
                         };
-                        failure = context.generate(list, &frame).err();
-                        if let (None, Some(bare)) = (&failure, bare) {
+                        match context.generate(list, &frame) {
+                            Ok(made) => between = made,
+                            Err(why) => failure = Some(why),
+                        }
+                        if let (None, Some(bare)) = (&failure, bare.filter(|_| between)) {
                             let generated = &pictures.generated[..pictures.generated.len().min(crate::mvfg::MOST as usize)];
                             if let Err(why) = crate::mvfg::interface(list, &pictures.kept, bare, generated, size, format) {
                                 static SAID: AtomicBool = AtomicBool::new(false);
@@ -3790,6 +3936,8 @@ fn queue_shown(
                 );
             }
         }
+        FAILING.store(true, Relaxed);
+        generated_to(false);
         // The title's picture is in ours: shown from there, once, by the
         // pacer, at once.
         p.anew = true;
@@ -3810,10 +3958,13 @@ fn queue_shown(
     };
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
-    GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
-    crate::host::frames_generated();
+    generated_to(between);
+    if between {
+        GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
+        crate::host::frames_generated();
+    }
     if amd_path {
-        PROXY_GENERATED.fetch_add(u64::from(each), Relaxed);
+        PROXY_GENERATED.fetch_add(if between { u64::from(each) } else { 0 }, Relaxed);
         // The title's picture into the swap chain's buffer and presented,
         // here, under [`SHOWING`]: during that Present AMD's swap chain
         // generates the frame before it, and shows both at its own times
@@ -3852,17 +4003,25 @@ fn queue_shown(
         WAITING.notify_one();
         return true;
     }
-    // The first generated frame now (the pacer shows it, once the card has
-    // made it where the steps start from that); the others and the title's
-    // own at even steps of its frame time.
-    p.waiting.push_back((now, Shown::Generated(0)));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    if !between {
+        // At the time the first generated picture would have, so it follows the last frame's as evenly.
+        let at = if pace_from_made() { p.cadence.plan(each).map_or(now, |plan| plan.first) } else { now };
+        p.waiting.push_back((at, Shown::Kept));
+        drop(presenting);
+        WAITING.notify_one();
+        return true;
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    // The first generated frame, the others and the title's own, at the times of the frame's schedule while the title's
+    // presents keep a beat; else the first now (the pacer shows it, once the card has made it where the steps start from
+    // that) and the rest at even steps of its frame time.
+    let plan = if pace_from_made() { p.cadence.plan(each) } else { None };
+    let (first, step) = plan.map_or((now, p.interval / (each + 1)), |plan| (plan.first, plan.step));
+    for k in 0..each {
+        p.waiting.push_back((first + step * k, Shown::Generated(k as usize)));
+    }
+    p.waiting.push_back((first + step * each, Shown::Kept));
+    // The steps start when the card has made that picture (`pacer`).
+    p.anchor = pace_from_made().then_some(Anchor { value: p.sent, present: now, plan });
     drop(presenting);
     WAITING.notify_one();
     true
@@ -3951,7 +4110,7 @@ fn pacing_from_the_made_picture_is_on_until_an_off_word_turns_it_off() {
 /// half a step at most, the pictures keep their whole steps while the queue
 /// stays deep, and `Kept` stays at least half a step ahead of the next
 /// frame's first picture whatever either frame's wait.
-fn made_shift(took: Duration, step: Duration) -> Duration {
+pub(crate) fn made_shift(took: Duration, step: Duration) -> Duration {
     took.min(step / 2)
 }
 
@@ -3966,7 +4125,7 @@ fn made_shift(took: Duration, step: Duration) -> Duration {
 /// present, a short one only shows it early); steps that alternate give the
 /// same as before. The first step measured sets it, with no 33 ms guess to
 /// work off.
-fn next_interval(interval: Duration, recent: &mut Option<[Duration; 3]>, step: Duration) -> Duration {
+pub(crate) fn next_interval(interval: Duration, recent: &mut Option<[Duration; 3]>, step: Duration) -> Duration {
     let step = clamp_step(step);
     let Some(steps) = recent.as_mut() else {
         *recent = Some([step; 3]);
@@ -4077,19 +4236,16 @@ impl ShownMeter {
         ))
     }
 
-    /// [`pacer`]'s wait for the first generated picture, from the title's present at `since`,
-    /// ended after `took`: made, or at half a step ([`made_shift`]). That picture can reach
-    /// the screen only once made: it is counted as shown then (at half a step, when the wait
-    /// gave up), not at its Present call. Taken at the title's present instead, it looks shown
-    /// right after the title's picture before it, and the title's picture long after it,
-    /// however evenly the screen shows them.
-    fn anchored(&mut self, made: bool, since: Instant, took: Duration) {
+    /// [`pacer`]'s wait for the first generated picture, from the title's present, ended after
+    /// `took`: made, or at half a step ([`made_shift`]) or its time ([`crate::fgpace::Plan`]).
+    /// The picture is counted when it is shown, as any other: after this, so when it was made
+    /// or later.
+    fn waited(&mut self, made: bool, took: Duration) {
         if made {
             self.made_after.push(took.as_micros().min(u128::from(u32::MAX)) as u32);
         } else {
             self.capped += 1;
         }
-        self.shown(Shown::Generated(0), 0, since + took);
     }
 
     /// One picture shown at `now`, after `skipped` that were late and left out.
@@ -4203,14 +4359,14 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     }
     let line = uneven.summary(ms(500)).unwrap();
     assert!(line.contains("median into a generated one 2.0 ms, into the title's 23.0 ms"), "{line}");
-    // What this machine showed (FSR 2x, title frames 30 ms apart): the generated picture's
-    // Present call right at the title's present, 1 ms after the title's picture before it, but
-    // made 14 ms later. Counted when made, the steps are 15 and 15 ms, not 1 and 29.
+    // FSR 2x, title frames 30 ms apart, the generated picture made 14 ms after the present and
+    // shown then: the steps are 15 and 15 ms.
     let mut made = ShownMeter::new();
     made.since = t;
     let mut present = t;
     for _ in 0..20 {
-        made.anchored(true, present, ms(14));
+        made.waited(true, ms(14));
+        made.shown(Shown::Generated(0), 0, present + ms(14));
         made.shown(Shown::Kept, 0, present + ms(29));
         present += ms(30);
     }
@@ -4224,7 +4380,8 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     let mut at = t;
     all_capped.shown(Shown::Kept, 0, at);
     for _ in 0..2 {
-        all_capped.anchored(false, at, ms(24));
+        all_capped.waited(false, ms(24));
+        all_capped.shown(Shown::Generated(0), 0, at + ms(24));
         at += ms(50);
         all_capped.shown(Shown::Kept, 0, at);
     }
@@ -4236,8 +4393,12 @@ fn shown_meter_tells_uneven_pacing_from_even() {
     let mut mixed = ShownMeter::new();
     mixed.since = t;
     mixed.shown(Shown::Kept, 0, t);
-    mixed.anchored(true, t, ms(14));
-    mixed.anchored(false, t + ms(50), ms(24));
+    mixed.waited(true, ms(14));
+    mixed.shown(Shown::Generated(0), 0, t + ms(14));
+    mixed.waited(false, ms(24));
+    mixed.shown(Shown::Generated(0), 0, t + ms(74));
+    // A picture waited for but let go before it was shown is in no count of shown ones.
+    assert_eq!(mixed.into_generated.len(), 2);
     mixed.shown(Shown::Kept, 0, t + ms(100));
     let line = mixed.summary(ms(100)).unwrap();
     assert!(line.contains("made 14.0 ms after the title's present (median of 1 completed waits), 1 of 2 waits"), "{line}");
@@ -4368,22 +4529,29 @@ fn pacer() {
         // at `interval * each / (each + 1)`) stays at least half a step ahead
         // of the next frame's first picture at every frame generation, and
         // never past `anchor_wait_cap` ([`anchor_deadlines`]).
+        // Where the title's presents keep a beat the pictures have their
+        // times already ([`crate::fgpace::Plan`]): they move only when the
+        // first is made later than its own.
         if let Some(p) = presenting.as_mut()
-            && let Some((value, since)) = p.anchor
+            && let Some(Anchor { value, present: since, plan }) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
-            let took = since.elapsed();
+            let now = Instant::now();
+            let took = now.saturating_duration_since(since);
             // As many as `present()` queued the steps by (`each`): the
             // first generated picture, queued too, is not one of them.
             let each = queued_after_first(&p.waiting).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             let step = p.interval / (each + 1);
-            if made || took >= most || took >= step / 2 {
+            if made || plan.map_or(took >= most || took >= step / 2, |plan| now >= plan.until) {
                 p.anchor = None;
-                p.meter.anchored(made, since, took);
-                let shift = made_shift(took, step).min(most);
-                anchor_deadlines(&mut p.waiting, shift);
+                p.meter.waited(made, took);
+                p.cadence.made(took, made);
+                match plan {
+                    Some(plan) => retime(&mut p.waiting, plan.from(now), each),
+                    None => anchor_deadlines(&mut p.waiting, made_shift(took, step).min(most)),
+                }
             } else {
                 // Without the lock: the title's present may come meanwhile.
                 drop(presenting);
@@ -4439,12 +4607,7 @@ fn pacer() {
                     drop(presenting);
                     present_on(host, &chain);
                     presenting = held(&PRESENTING);
-                    // The first generated picture is counted when the card
-                    // has made it (`ShownMeter::anchored`), where the pacer
-                    // waits for that.
-                    if let Some(p) = presenting.as_mut()
-                        && !(shown == Shown::Generated(0) && pace_from_made())
-                    {
+                    if let Some(p) = presenting.as_mut() {
                         p.meter.shown(shown, 0, Instant::now());
                     }
                 }
@@ -5033,6 +5196,30 @@ mod streamline_camera_tests {
         assert!((right[0] - 0.14f32.cos()).abs() < 1e-6 && (forward[2] + 0.14f32.cos()).abs() < 1e-6);
         assert_eq!(constants.to_clip[2][3], -1.0);
         assert_eq!((constants.near, constants.far), (NEAR, FAR));
+    }
+
+    #[test]
+    fn mvfg_is_given_where_a_point_was_and_how_far_away_it_was() {
+        // Far out in the world, as the title's cameras are.
+        let (earlier, now) = (view([2010.0, 32.0, -1505.0], 0.10), view([2010.6, 32.1, -1505.9], 0.14));
+        let between = now.since(&earlier);
+        // A point at rest in a camera's picture: its place, and its distance along the view.
+        let placed = |view: &View, point: [f64; 3]| {
+            let p = seen(view, point);
+            let away = (0..3).map(|j| (view.to_world[3][j] - point[j]) * view.to_world[2][j]).sum::<f64>();
+            [p[0], p[1], away]
+        };
+        for point in [[2012.0, 33.0, -1530.0], [2009.0, 30.4, -1509.0], [1990.0, 60.0, -1800.0]] {
+            let (was, is) = (placed(&earlier, point), placed(&now, point));
+            assert!(is[2] > 0.0, "the point is before the camera: {is:?}");
+            for (map, from, to) in [(between.to_before, is, was), (between.from_before, was, is)] {
+                let p = [from[0] * from[2], from[1] * from[2], from[2], 1.0];
+                let got = map.map(|row| (0..4).map(|k| f64::from(row[k]) * p[k]).sum::<f64>());
+                for (got, want) in [got[0] / got[2], got[1] / got[2], got[2]].into_iter().zip(to) {
+                    assert!((got - want).abs() < 1e-3 * want.abs().max(1.0), "{point:?}: {got} for {want}");
+                }
+            }
+        }
     }
 
     #[test]

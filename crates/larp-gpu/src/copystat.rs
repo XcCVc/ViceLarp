@@ -845,6 +845,14 @@ fn log_memory() {
         "memory, placed textures: {} of them were asked for again with other filler words in their description (one resource and host copy each since the filler left the key)",
         crate::resource::placed_filler_twins()
     );
+    let before = crate::letgo::before();
+    tracing::debug!(
+        "memory, upload buffers let go on a thread of their own: {} batches {:.0} MB before it now; batches it had no \
+         room for, let go where they were, since the start: {}",
+        before.batches,
+        mb(before.bytes),
+        before.refused,
+    );
     // What the line above leaves open: what is alive of the buffers "made
     // so far", what the windows hold and what holds them, and what our own
     // code has allocated.

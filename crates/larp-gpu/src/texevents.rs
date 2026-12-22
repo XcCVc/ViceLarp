@@ -1127,21 +1127,50 @@ fn settle_reading(
     kept
 }
 
-/// Reads and detiles `late`'s bytes unless that is done, being done by the
-/// other reader (a drain then waits for it) or of no use any more.
-/// `by_drain`: a drain reads what the texture workers have not reached; a
-/// texture worker leaves an upload over the upload bound to the drain.
-fn read_late(late: &Late, by_drain: bool) {
-    {
-        let mut state = late.state();
-        while by_drain && matches!(*state, Bytes::Reading) {
-            state = late.settled.wait(state).unwrap_or_else(|e| e.into_inner());
-        }
-        if !matches!(*state, Bytes::Waiting) {
-            return;
-        }
+/// Who reads a queued upload, and what it does with one another reader is in.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Turn {
+    /// A texture worker: leaves it.
+    Worker,
+    /// A drain on its first way through ([`read_unread`]): leaves it for now.
+    Takes,
+    /// A drain at the end: waits for it.
+    Waits,
+}
+
+/// Whether the caller is to read an upload in this `state`: it is marked as being read then.
+/// [`Turn::Waits`] waits while another reader is in it (`settled` tells), and reads it if that
+/// one gave it back.
+fn enters(state: &Mutex<Bytes>, settled: &std::sync::Condvar, turn: Turn) -> bool {
+    let mut state = state.lock().unwrap_or_else(|e| e.into_inner());
+    while turn == Turn::Waits && matches!(*state, Bytes::Reading) {
+        state = settled.wait(state).unwrap_or_else(|e| e.into_inner());
+    }
+    let waits = matches!(*state, Bytes::Waiting);
+    if waits {
         *state = Bytes::Reading;
     }
+    waits
+}
+
+/// A drain's reading of the uploads that wait: `unread` in event order, the order the texture
+/// workers take them in. It takes those they come to last, from the back, and waits only at the
+/// end for the ones they are in: from the front it would come upon each upload as a worker is in
+/// it, and stand there with others left to read.
+fn read_unread<T>(unread: &[T], read: impl Fn(&T, Turn)) {
+    unread.iter().rev().for_each(|late| read(late, Turn::Takes));
+    unread.iter().for_each(|late| read(late, Turn::Waits));
+}
+
+/// Reads and detiles `late`'s bytes unless that is done, being done by the
+/// other reader (a drain then waits for it, at the end) or of no use any more.
+/// A drain reads what the texture workers have not reached; a
+/// texture worker leaves an upload over the upload bound to the drain.
+fn read_late(late: &Late, turn: Turn) {
+    if !enters(&late.state, &late.settled, turn) {
+        return;
+    }
+    let by_drain = turn != Turn::Worker;
     let _zone = larp_tracy::zone!("texture events: detile");
     #[cfg(feature = "diagnostics")]
     let began = std::time::Instant::now();
@@ -1263,7 +1292,7 @@ fn late_pool() -> Option<&'static Arc<crate::work_queue::WorkQueue<Arc<Late>>>> 
             None,
             crate::host::frame_thread,
             |late: Arc<Late>| {
-                read_late(&late, false);
+                read_late(&late, Turn::Worker);
             },
         )
     })
@@ -4182,9 +4211,7 @@ pub(crate) fn take() -> Option<Drained> {
             let unread = |p: &&Pending| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading);
             q.uploads.iter().filter(unread).map(|p| p.late.clone()).collect()
         });
-        for late in &unread {
-            read_late(late, true);
-        }
+        read_unread(&unread, |late, turn| read_late(late, turn));
         let taken = with_queue(|q| {
             if q.uploads.iter().any(|p| matches!(*p.late.state(), Bytes::Waiting | Bytes::Reading)) {
                 return None;
@@ -5801,5 +5828,103 @@ mod allocator_miss_tests {
         assert!(!allocator_failure_is_permanent(false, false));
         assert!(!allocator_failure_is_permanent(false, true));
         assert!(allocator_failure_is_permanent(true, true));
+    }
+}
+
+#[cfg(test)]
+mod drain_reads_tests {
+    use super::{Bytes, Turn, enters, read_unread, settle_reading};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    use std::sync::{Condvar, Mutex};
+    use std::time::{Duration, Instant};
+
+    /// An upload as the drain and the workers see it, and who read it.
+    struct Item {
+        state: Mutex<Bytes>,
+        settled: Condvar,
+        by_drain: AtomicUsize,
+    }
+
+    fn items(n: usize) -> Vec<Item> {
+        let item = |_| Item { state: Mutex::new(Bytes::Waiting), settled: Condvar::new(), by_drain: AtomicUsize::new(0) };
+        (0..n).map(item).collect()
+    }
+
+    fn read(item: &Item, turn: Turn, work: impl Fn()) {
+        if enters(&item.state, &item.settled, turn) {
+            work();
+            item.by_drain.store(usize::from(turn != Turn::Worker), SeqCst);
+            settle_reading(&item.state, &item.settled, Bytes::Read(None, 0), 0, turn != Turn::Worker, |_| {});
+        }
+    }
+
+    /// A worker is in the first upload, and does not end before every other one is read: the
+    /// drain reads those meanwhile. (Waiting for the first one first, it would read none: the
+    /// worker gives up after a while, so that the test fails and does not hang.)
+    #[test]
+    fn a_drain_reads_the_rest_while_a_worker_is_in_the_first() {
+        let all = items(6);
+        let rest_read = std::thread::scope(|s| {
+            assert!(enters(&all[0].state, &all[0].settled, Turn::Worker));
+            let worker = s.spawn(|| {
+                let until = Instant::now() + Duration::from_secs(10);
+                let rest = || all[1..].iter().all(|i| matches!(*i.state.lock().unwrap(), Bytes::Read(..)));
+                while !rest() && Instant::now() < until {
+                    std::thread::yield_now();
+                }
+                let read = rest();
+                settle_reading(&all[0].state, &all[0].settled, Bytes::Read(None, 0), 0, false, |_| {});
+                read
+            });
+            read_unread(&all, |item, turn| read(item, turn, || ()));
+            // The drain leaves with every upload read, the worker's too.
+            assert!(all.iter().all(|i| matches!(*i.state.lock().unwrap(), Bytes::Read(..))));
+            worker.join().unwrap()
+        });
+        assert!(rest_read, "the drain waited for the worker with uploads left to read");
+        assert!(all[1..].iter().all(|i| i.by_drain.load(SeqCst) == 1));
+    }
+
+    /// One the worker gave back (no room for its bytes) is the drain's.
+    #[test]
+    fn an_upload_given_back_is_read_by_the_drain() {
+        let all = items(1);
+        assert!(enters(&all[0].state, &all[0].settled, Turn::Worker));
+        std::thread::scope(|s| {
+            s.spawn(|| settle_reading(&all[0].state, &all[0].settled, Bytes::Waiting, 0, false, |_| {}));
+            read_unread(&all, |item, turn| read(item, turn, || ()));
+        });
+        assert_eq!(all[0].by_drain.load(SeqCst), 1);
+    }
+
+    /// `cargo test --release -p larp-gpu --lib drain_reads -- --ignored --nocapture`: how long
+    /// the submitting thread stands in a drain of 48 uploads of 300 us each with three workers
+    /// on them, taking them from the front as it did and from the back.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn benchmark_a_drain_beside_the_workers() {
+        let work = || std::thread::sleep(Duration::from_micros(300));
+        let drain = |from_back: bool| {
+            let all = items(48);
+            let next = AtomicUsize::new(0);
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    s.spawn(|| while let Some(item) = all.get(next.fetch_add(1, SeqCst)) { read(item, Turn::Worker, work) });
+                }
+                let began = Instant::now();
+                if from_back {
+                    read_unread(&all, |item, turn| read(item, turn, work));
+                } else {
+                    all.iter().for_each(|item| read(item, Turn::Waits, work));
+                }
+                began.elapsed()
+            })
+        };
+        let median = |from_back: bool| {
+            let mut took: Vec<Duration> = (0..41).map(|_| drain(from_back)).collect();
+            took.sort_unstable();
+            took[20]
+        };
+        println!("a drain of 48 uploads beside 3 workers: {:?} from the front, {:?} from the back", median(false), median(true));
     }
 }

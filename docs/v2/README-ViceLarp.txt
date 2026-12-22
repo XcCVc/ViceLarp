@@ -638,12 +638,20 @@ completed through ViceHook, after copying and checking your saves
 running: quit it first. Not checked in game yet. To go back to a copy, close
 the game and run Restore-Mission-Skip-Backup.cmd in the Larp folder.
 GG Police (extras\GG-Police.asi, "Not tested" on the Mods page) adds
-F9 > Addons > Police: go on duty, bring a police vehicle through
-Kerosene's spawner, take the police loadout and put your own weapons back,
-detain the person you aim at, order them away, and ask dispatch for a
-callout. Nothing is on by default and On duty starts off every time;
-turning it off undoes what duty changed. The vehicle and loadout rows need
-the Kerosene in this zip. Not checked in game yet.
+F9 > Addons > Police. On duty, stop anyone on the street, or a driver
+whose vehicle stands still: a line at the top of the screen says what the
+next press does (Y, and N for something else; RB + D-pad right and RB + X
+on a controller). Search them (the guns and cash they really carry), check
+their ID, take the gun, arrest, lead them to your vehicle, hand them
+over, or fine, warn and let go, each with an animation and a sound.
+Handcuffs are a switch of their own that starts off: nobody has tried
+them in this game build, and without them people keep their hands up.
+Some run, a few draw a gun; a calm setting where nobody does. Also a
+police vehicle through Kerosene's spawner, the police loadout with your
+own weapons put back, and callouts. Nothing is on by default and On duty
+starts off every time; turning it off undoes what duty changed. The
+vehicle and loadout rows need the Kerosene in this zip. Not checked in
+game yet. extras\GG-Police-README.md says what each part rests on.
 
 Mod library: the Mods page (Ctrl+2, or "Browse mods" on the Mods card)
 lists the mods for larp that people publish on GitHub. The launcher asks
