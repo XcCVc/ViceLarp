@@ -336,7 +336,7 @@ pub fn plain_vertex() -> HostShader {
     let (low, high) = (s.m.f32((-1f32).to_bits()), s.m.f32(1f32.to_bits()));
     let (zero, half) = (s.m.f32(0), s.m.f32(0.5f32.to_bits()));
     let three = s.m.i32(3);
-    let second = s.m.cmp(b, pred::UGE, vertex, three);
+    let second = s.m.cmp(b, pred::IUGE, vertex, three);
     let position = [s.m.select(b, right, high, low), s.m.select(b, up, high, low), half, high];
     let number = s.m.cast(b, Cast::UiToFp, vertex, s.t.f32);
     let colour = [s.m.select(b, second, high, half), number, zero, high];
