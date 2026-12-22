@@ -1311,7 +1311,8 @@ impl Part {
     }
 }
 
-/// A part has [`PART_LEAST`] entries (but for the last one) to [`PART_MOST`].
+/// A part has at most [`PART_MOST`] entries; one made again with fewer than [`PART_LEAST`] takes
+/// in the part behind it.
 const PART_LEAST: usize = 8;
 const PART_MOST: usize = 32;
 
