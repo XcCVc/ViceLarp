@@ -1,0 +1,33 @@
+# The mesh emulation's pictures beside native mesh shaders, on Windows' own software device.
+# Not for the main branch.
+name: Old card on WARP
+on:
+  push:
+    branches: [oldcard-warp]
+permissions:
+  contents: read
+jobs:
+  shader:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: oldcard-warp
+      - name: Pictures, native and emulated
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-shader --lib -- --nocapture --test-threads=1 mesh_vs mesh_cs 2>&1 | tee mesh.txt
+      - name: The source digests
+        shell: bash
+        run: cargo test --locked -p larp-shader --test source_digests --test sources --test sources_completeness -- --test-threads=1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: mesh
+          path: mesh.txt
