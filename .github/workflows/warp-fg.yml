@@ -14,7 +14,7 @@ jobs:
       matrix:
         include:
           - { what: old, ref: cc514456ed8059ec59402a1897b6c3617981a4c3 }
-          - { what: new, ref: 5f3d5d44d934ad8c356273f7bc8126ddbcaed7b9 }
+          - { what: new, ref: 22e5265ea166259f206201e094493fcc490f469f }
     steps:
       - uses: actions/checkout@v4
         with:
