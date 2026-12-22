@@ -39,25 +39,29 @@ function Page { $p.Refresh(); ($p.MainWindowTitle -split ' - ')[0] }
 function Until($want) { $t = [Diagnostics.Stopwatch]::StartNew(); while ($t.Elapsed.TotalSeconds -lt 6) { if ((Page) -eq $want) { return "$([int]$t.ElapsedMilliseconds) ms" }; Start-Sleep -Milliseconds 15 }; "MISSED (still $(Page))" }
 $z = [UIntPtr]::Zero
 $null = $ws.AppActivate($p.Id); Start-Sleep 2; "in front: $([In]::GetForegroundWindow() -eq $p.MainWindowHandle)"
-foreach ($how in 'fast keys', 'human keys', 'human keys after a rest', 'mouse', 'mouse after a rest') {
-  $r = New-Object In+R; $null = [In]::GetWindowRect($p.MainWindowHandle, [ref]$r)
+Add-Type @'
+using System; using System.Runtime.InteropServices;
+public static class Cl { [DllImport("user32.dll")] public static extern bool ClientToScreen(IntPtr h, ref P p); public struct P { public int X, Y; } }
+'@
+$o = New-Object Cl+P; $null = [Cl]::ClientToScreen($p.MainWindowHandle, [ref]$o); "in front, page at $($o.X),$($o.Y)"
+function Click($x, $y) { $null = [In]::SetCursorPos($o.X + $x, $o.Y + $y); Start-Sleep -Milliseconds 150; [In]::mouse_event(2, 0, 0, 0, $z); Start-Sleep -Milliseconds 70; [In]::mouse_event(4, 0, 0, 0, $z) }
+# The rows' middles in a window 1280 wide.
+$rows = @(0, 91, 161, 199, 269, 307, 345, 415, 453)
+foreach ($how in 'mouse', 'mouse after a rest') {
   foreach ($i in 3, 6, 2, 8, 4, 7, 5, 1) {
     if ($how -match 'rest') { Start-Sleep 14 } else { Start-Sleep -Milliseconds 900 }
-    if ($how -match 'mouse') {
-      # The sidebar's rows, measured on the pictures at 100%.
-      $y = @(0, 95, 131, 151, 187, 207, 226, 263, 282)[$i]
-      $null = [In]::SetCursorPos($r.L + 90, $r.T + [int](($y - 31) * 1.29)); Start-Sleep -Milliseconds 120
-      [In]::mouse_event(2, 0, 0, 0, $z); Start-Sleep -Milliseconds 70; [In]::mouse_event(4, 0, 0, 0, $z)
-    } else {
-      $hold = if ($how -eq 'fast keys') { 0 } else { 60 }
-      [In]::keybd_event(0x11, 0x1D, 0, $z); Start-Sleep -Milliseconds $hold
-      [In]::keybd_event([byte](0x30 + $i), [byte]($i + 1), 0, $z); Start-Sleep -Milliseconds $hold
-      [In]::keybd_event([byte](0x30 + $i), [byte]($i + 1), 2, $z); Start-Sleep -Milliseconds $hold
-      [In]::keybd_event(0x11, 0x1D, 2, $z)
-    }
-    "at $how -> $($names[$i-1]): $(Until $names[$i-1])"
+    $t = [Diagnostics.Stopwatch]::StartNew(); Click 100 $rows[$i]
+    "at $how -> $($names[$i-1]): $(Until $names[$i-1]), $([int]$t.ElapsedMilliseconds) ms with the press"
   }
 }
-Shot 'end'
-$null = $p.CloseMainWindow(); Start-Sleep 4; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
+function Kept($tag) { "at $tag, launcher.ini: $((Select-String C:\Larp\launcher.ini -Pattern '^motion_blur=').Line)" }
+Kept 'first'
+Click 100 269; Start-Sleep 2; Click 470 375; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('blur'); Start-Sleep 3; Shot 'switch-before'
+Click 1206 481; Start-Sleep 4; Shot 'switch-after'; Kept 'switched on with the mouse'
+$null = $p.CloseMainWindow(); Start-Sleep 5; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
+Kept 'closed'
+$p = Start-Process C:\Larp\ViceLarp.exe -WorkingDirectory C:\Larp -PassThru; Start-Sleep 25
+Click 100 269; Start-Sleep 2; Click 470 375; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('blur'); Start-Sleep 3; Shot 'switch-next-start'; Kept 'opened again'
+Click 1206 481; Start-Sleep 4; Kept 'switched off with the mouse'
+$null = $p.CloseMainWindow(); Start-Sleep 5; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
 exit 0
