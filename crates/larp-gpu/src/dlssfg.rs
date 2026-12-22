@@ -2048,6 +2048,17 @@ fn anchor_deadlines(waiting: &mut VecDeque<(Instant, Shown)>, shift: Duration) {
     }
 }
 
+/// Gives the pictures that wait the times of `plan`, `each` of them generated.
+fn retime(waiting: &mut VecDeque<(Instant, Shown)>, plan: crate::fgpace::Plan, each: u32) {
+    for (at, shown) in waiting {
+        let place = match *shown {
+            Shown::Generated(k) => k as u32,
+            Shown::Kept => each,
+        };
+        *at = plan.first + plan.step * place;
+    }
+}
+
 /// The pictures that wait after the first generated one, if it waits too:
 /// the generated pictures still to come and the title's own (`Kept`), as
 /// many as frame generation makes of a frame (1 at 2×, 2 at 3×).
@@ -2170,6 +2181,39 @@ fn four_x_wake_past_half_a_step_keeps_the_title_deadline() {
 
 #[cfg(test)]
 #[test]
+fn a_plan_gives_every_waiting_picture_its_own_time() {
+    // 4x: three generated, then the title's own, at even steps from the plan's first; and where the first was made
+    // late, from then, the rest closer together so that the next frame's are not run into.
+    let present = Instant::now();
+    let frame = Duration::from_micros(16_667);
+    let mut cadence = crate::fgpace::Cadence::default();
+    for k in 0..60 {
+        cadence.arrived(present + frame * k, frame);
+        cadence.made(Duration::from_millis(1), true);
+    }
+    let plan = cadence.plan(3).expect("an even beat has a plan");
+    let queue = || -> VecDeque<_> {
+        let pictures = [Shown::Generated(0), Shown::Generated(1), Shown::Generated(2), Shown::Kept];
+        pictures.map(|shown| (present, shown)).into()
+    };
+    let mut waiting = queue();
+    retime(&mut waiting, plan, 3);
+    let times: Vec<Instant> = waiting.iter().map(|w| w.0).collect();
+    assert_eq!(times, [0, 1, 2, 3].map(|k| plan.first + plan.step * k));
+    let late = plan.first + Duration::from_millis(2);
+    let mut waiting = queue();
+    retime(&mut waiting, plan.from(late), 3);
+    assert_eq!(waiting[0].0, late);
+    let own = waiting[3].0;
+    assert!(own < present + frame * 60, "the title's own is shown before its next present");
+    // Of a frame whose first picture is shown already, the others keep their places.
+    let mut rest: VecDeque<_> = queue().into_iter().skip(1).collect();
+    retime(&mut rest, plan, 3);
+    assert_eq!(rest[0].0, plan.first + plan.step);
+}
+
+#[cfg(test)]
+#[test]
 fn the_menu_says_when_almost_no_frame_is_generated_to() {
     assert!(!stands_aside(u32::MAX), "all of the last frames");
     // One in a while started anew, or failed.
@@ -2197,6 +2241,15 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     let mut q = batch();
     assert!(take_due(&mut q, at(40)) == Some((Shown::Kept, 2)));
     assert!(q.is_empty());
+}
+
+/// What the pacer waits for before a frame's pictures are timed ([`Presenting::anchor`]).
+struct Anchor {
+    /// Our fence's value behind the first generated picture.
+    value: u64,
+    /// The title's present.
+    present: Instant,
+    plan: Option<crate::fgpace::Plan>,
 }
 
 /// Everything the presenting side has, under one lock: the thread that
@@ -2232,6 +2285,8 @@ struct Presenting {
     /// The title's last three frame steps, clamped ([`next_interval`]); none
     /// before the first is measured.
     recent: Option<[Duration; 3]>,
+    /// The beat the title's presents keep, which the pictures are timed by while they keep one.
+    cadence: crate::fgpace::Cadence,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// How far that camera had moved since the frame before it (none after
@@ -2250,8 +2305,9 @@ struct Presenting {
     /// ([`pacer`]), not from the present: it is shown the moment it is made,
     /// a generation's time after the present, and the title's own picture,
     /// ready long before its time, would otherwise follow it by that much
-    /// less than a step (short and long steps in turn).
-    anchor: Option<(u64, Instant)>,
+    /// less than a step (short and long steps in turn). And the frame's schedule, where the presents keep a beat
+    /// ([`crate::fgpace`]).
+    anchor: Option<Anchor>,
     /// Every picture [`Self::show`] presents, from the title's present (the first generated
     /// one, and the title's own when generation fails) and from [`pacer`] (the rest).
     meter: ShownMeter,
@@ -2324,6 +2380,7 @@ impl Presenting {
             long_interval_reported: false,
             interval: Duration::from_micros(33_333),
             recent: None,
+            cadence: Default::default(),
             earlier: None,
             moving: [0.0; 3],
             anew: true,
@@ -3416,6 +3473,7 @@ fn queue_shown(
         }
         p.interval = next_interval(p.interval, &mut p.recent, p.step);
     }
+    p.cadence.arrived(now, p.interval);
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
     let aside = |p: &mut Presenting, counter: &AtomicU64| {
@@ -3916,22 +3974,24 @@ fn queue_shown(
         return true;
     }
     if !between {
-        p.waiting.push_back((now, Shown::Kept));
+        // At the time the first generated picture would have, so it follows the last frame's as evenly.
+        let at = if pace_from_made() { p.cadence.plan(each).map_or(now, |plan| plan.first) } else { now };
+        p.waiting.push_back((at, Shown::Kept));
         drop(presenting);
         WAITING.notify_one();
         return true;
     }
-    // The first generated frame now (the pacer shows it, once the card has
-    // made it where the steps start from that); the others and the title's
-    // own at even steps of its frame time.
-    p.waiting.push_back((now, Shown::Generated(0)));
-    // The steps start when the card has made that picture (`pacer`).
-    p.anchor = pace_from_made().then_some((p.sent, now));
-    let step = p.interval / (each + 1);
-    for k in 1..each {
-        p.waiting.push_back((now + step * k, Shown::Generated(k as usize)));
+    // The first generated frame, the others and the title's own, at the times of the frame's schedule while the title's
+    // presents keep a beat; else the first now (the pacer shows it, once the card has made it where the steps start from
+    // that) and the rest at even steps of its frame time.
+    let plan = if pace_from_made() { p.cadence.plan(each) } else { None };
+    let (first, step) = plan.map_or((now, p.interval / (each + 1)), |plan| (plan.first, plan.step));
+    for k in 0..each {
+        p.waiting.push_back((first + step * k, Shown::Generated(k as usize)));
     }
-    p.waiting.push_back((now + step * each, Shown::Kept));
+    p.waiting.push_back((first + step * each, Shown::Kept));
+    // The steps start when the card has made that picture (`pacer`).
+    p.anchor = pace_from_made().then_some(Anchor { value: p.sent, present: now, plan });
     drop(presenting);
     WAITING.notify_one();
     true
@@ -4020,7 +4080,7 @@ fn pacing_from_the_made_picture_is_on_until_an_off_word_turns_it_off() {
 /// half a step at most, the pictures keep their whole steps while the queue
 /// stays deep, and `Kept` stays at least half a step ahead of the next
 /// frame's first picture whatever either frame's wait.
-fn made_shift(took: Duration, step: Duration) -> Duration {
+pub(crate) fn made_shift(took: Duration, step: Duration) -> Duration {
     took.min(step / 2)
 }
 
@@ -4035,7 +4095,7 @@ fn made_shift(took: Duration, step: Duration) -> Duration {
 /// present, a short one only shows it early); steps that alternate give the
 /// same as before. The first step measured sets it, with no 33 ms guess to
 /// work off.
-fn next_interval(interval: Duration, recent: &mut Option<[Duration; 3]>, step: Duration) -> Duration {
+pub(crate) fn next_interval(interval: Duration, recent: &mut Option<[Duration; 3]>, step: Duration) -> Duration {
     let step = clamp_step(step);
     let Some(steps) = recent.as_mut() else {
         *recent = Some([step; 3]);
@@ -4147,7 +4207,7 @@ impl ShownMeter {
     }
 
     /// [`pacer`]'s wait for the first generated picture, from the title's present, ended after
-    /// `took`: made, or at half a step ([`made_shift`]).
+    /// `took`: made, or at half a step ([`made_shift`]) or its time ([`crate::fgpace::Plan`]).
     /// The picture is counted when it is shown, as any other: after this, so when it was made
     /// or later.
     fn waited(&mut self, made: bool, took: Duration) {
@@ -4439,22 +4499,29 @@ fn pacer() {
         // at `interval * each / (each + 1)`) stays at least half a step ahead
         // of the next frame's first picture at every frame generation, and
         // never past `anchor_wait_cap` ([`anchor_deadlines`]).
+        // Where the title's presents keep a beat the pictures have their
+        // times already ([`crate::fgpace::Plan`]): they move only when the
+        // first is made later than its own.
         if let Some(p) = presenting.as_mut()
-            && let Some((value, since)) = p.anchor
+            && let Some(Anchor { value, present: since, plan }) = p.anchor
         {
             // SAFETY: our fence.
             let made = unsafe { p.fence.GetCompletedValue() } >= value;
-            let took = since.elapsed();
+            let now = Instant::now();
+            let took = now.saturating_duration_since(since);
             // As many as `present()` queued the steps by (`each`): the
             // first generated picture, queued too, is not one of them.
             let each = queued_after_first(&p.waiting).max(generated_each()).max(1);
             let most = anchor_wait_cap(p.interval, each);
             let step = p.interval / (each + 1);
-            if made || took >= most || took >= step / 2 {
+            if made || plan.map_or(took >= most || took >= step / 2, |plan| now >= plan.until) {
                 p.anchor = None;
                 p.meter.waited(made, took);
-                let shift = made_shift(took, step).min(most);
-                anchor_deadlines(&mut p.waiting, shift);
+                p.cadence.made(took, made);
+                match plan {
+                    Some(plan) => retime(&mut p.waiting, plan.from(now), each),
+                    None => anchor_deadlines(&mut p.waiting, made_shift(took, step).min(most)),
+                }
             } else {
                 // Without the lock: the title's present may come meanwhile.
                 drop(presenting);
