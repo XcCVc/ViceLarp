@@ -18098,9 +18098,9 @@ fn read_to(src: *const u8, dst: *mut u8, len: usize, in_place: bool) -> bool {
     read_through_kernel(src, dst, len)
 }
 
-/// This thread's reads through the kernel, for tests of the paths that make none.
 #[cfg(test)]
 thread_local! {
+    /// This thread's reads through the kernel, for tests of the paths that make none.
     pub(crate) static KERNEL_READS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
