@@ -3,59 +3,22 @@ on:
   push:
     branches: [rt-dec22]
 jobs:
-  warp:
+  tests:
     runs-on: windows-latest
     timeout-minutes: 90
     env:
-      CARGO_TERM_COLOR: never
       RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@v4
         with:
-          fetch-depth: 0
           persist-credentials: false
       - run: rustup toolchain install
       - uses: Swatinem/rust-cache@v2
-      - name: Compile the test shaders and the thirteen
-        shell: bash
-        run: |
-          DXC=$(ls -d "/c/Program Files (x86)/Windows Kits/10/bin"/10.*/x64/dxc.exe | sort -V | tail -1)
-          "$DXC" --version || true
-          mkdir -p warp-dxil/replace/intel
-          c() { "$DXC" -nologo -T cs_6_6 -E main -HV 2021 -enable-16bit-types -O3 -Qstrip_reflect -Qstrip_debug "$@"; }
-          D=crates/larp-gpu/tests/warp_rt
-          c $D/trace.hlsl -Fo warp-dxil/trace-plain.dxil
-          c $D/trace.hlsl -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-guard.dxil
-          c $D/trace.hlsl -DONLY_STATUS -Fo warp-dxil/trace-hits.dxil
-          one() { c $D/least.hlsl "${@:2}" -Fo warp-dxil/trace-$1.dxil; }
-          one few -DFEW
-          one all
-          one some -DSOME
-          one mask -DSOME_MASK
-          one tmax -DSOME_TMAX
-          one skip -DSKIP
-          one cull -DCULL
-          one cand -DCANDIDATE
-          for v in "x" "k -DSKIP -DCULL" "c -DSKIP -DCULL -DCANDIDATE" "s -DSOME" "a -DSKIP -DCULL -DCANDIDATE -DSOME" "n -DNO_INSTANCE"; do
-            set -- $v
-            one g$1 -DREAD_GUARDED "${@:2}"; one p$1 -DREAD_PLAIN "${@:2}"
-          done
-          c $D/instances.hlsl -Fo warp-dxil/instances.dxil
-          # (the software adapter has no waves of 32: the attribute goes, the code stays)
-          mkdir -p warp-src && cp shaders/replace/*.hlsli warp-src/
-          for h in 02737aba304c298a 306e8053bb5c7b83 3592426e3e9142d8 36f04a4ed0ad1d9b 3adb6fc86da11a5b 3d121c93c7f9a057 9ac4b1d124bf5473 a1b20bc47e3c9597 a74a0746279f960d aeb93e0888250bd3 b58eb3ca6ee46427 be59cd593738e557 f22a76fcb967ee59; do
-            sed -E 's/\[WaveSize\([0-9]+\)\]//' shaders/replace/$h.compute.hlsl > warp-src/$h.compute.hlsl
-            c warp-src/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -Fo warp-dxil/replace/$h.compute.dxil
-            c warp-src/$h.compute.hlsl -DLARP_VIEW_HEAP_SIZE=1000000u -DLARP_COMMITTED_GUARD -Fo warp-dxil/replace/intel/$h.compute.dxil
-          done
-          ls -l warp-dxil warp-dxil/replace | head -40
-      - name: Both forms and the pipelines on the software adapter
-        shell: bash
-        run: |
-          export WARP_DXIL="$(cygpath -w "$PWD/warp-dxil")" SHADER_REPLACE="$(cygpath -w "$PWD/warp-dxil/replace")"
-          cargo test --locked -p larp-gpu --test warp_rt --no-run
-          for c in few all some mask tmax skip cull cand gx px px+gx gk pk pk+gk gc pc pc+gc gs ps ps+gs ga pa pa+ga gn pn pn+gn all,cpu; do
-            CASE=$c cargo test --locked -q -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 one_case > case.txt 2>&1 && echo "RESULT $c passed" || echo "RESULT $c failed"
-            grep -E "CASE|exit code|the two forms" case.txt | cut -c1-300 || true
-          done
-          cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 both_builds
+      - name: The workspace's tests, as ci.yml runs them
+        run: cargo test --locked --workspace --no-fail-fast --exclude larp-shader
+      - name: The translator's tests, as ci.yml runs them
+        if: always()
+        run: cargo test --locked -p larp-shader --no-fail-fast -- --test-threads=1
+      - name: The diagnostics build
+        if: always()
+        run: cargo check --locked --workspace --features diagnostics
