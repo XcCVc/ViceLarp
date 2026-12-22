@@ -540,6 +540,47 @@ impl Scene {
         );
     }
 
+    /// The first level read in the common layout by a pixel shader, that draws
+    /// it into the second, then left behind any access to be drawn into.
+    fn read_by_a_draw_in_the_common_layout(&self, host: &Host) {
+        let scene = &self.scene;
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        self.bind(&list, 0);
+        let clear = |colour: f32| {
+            // SAFETY: an open list; a view made on this thread just now.
+            unsafe {
+                let target = host.rtv(0, Some(&scene.1.texture), None);
+                list.list.ClearRenderTargetView(target, &[colour; 4], None);
+            }
+        };
+        title_call(&list, &[], &[scene.entry(NOTHING, TARGET, DISCARD)]);
+        clear(1.0);
+        title_call(&list, &[], &[part(scene.entry(TARGET, ANY, 0), mip(0))]);
+        self.draw_into(host, &list, scene, 1);
+        list.uses(
+            scene.guest(),
+            &scene.1,
+            (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE).0 as u32,
+        );
+        // SAFETY: an open list and objects that outlive the submission.
+        unsafe {
+            list.list.SetPipelineState(&self.halved);
+            list.list.DrawInstanced(3, 1, 0, 0);
+        }
+        title_call(&list, &[], &[part(scene.entry(ANY, TARGET, 0), mip(0))]);
+        clear(0.0);
+        title_call(&list, &[], &[scene.entry(TARGET, COPY_FROM, 0)]);
+        let (mut first, mut second) = (Vec::new(), Vec::new());
+        copied(host, &list, scene, 0, Err(&mut first));
+        copied(host, &list, scene, 1, Err(&mut second));
+        list.close();
+        host.execute(&[&list]);
+        assert!(first.iter().all(|&byte| byte == 0), "the first level was not cleared again");
+        eprintln!("picture of the common layout: {:016x}", hash(&second.as_chunks::<4>().0.to_vec()));
+        assert!(second.iter().any(|&byte| byte != 0), "the draw did not read the first level");
+    }
+
     fn frame(&self, host: &Host, frame: u32) -> Picture {
         let mut texels = vec![0xAAu8; (SIDE * SIDE * 4) as usize];
         // The lists run in one order and are recorded in either.
@@ -786,6 +827,135 @@ fn read_in_the_common_layout(host: &Host) {
     }
 }
 
+/// In the common layout with any access: what an entry says that does not say
+/// what was done there.
+const ANY: Side = (SYNC_ALL, ACCESS_COMMON, LAYOUT_COMMON);
+
+/// A copy in `list` of all of subresource `sub` of `texture`, which the list
+/// uses for it with no barrier: `byte` everywhere, or out into `texels` once
+/// the list has run.
+fn copied(host: &Host, list: &HostList, texture: &TitleTexture, sub: u32, what: Result<u8, &mut Vec<u8>>) {
+    // SAFETY: a plain query, mapped bytes of the size it gives, an open list,
+    // and both ends outlive its submission.
+    unsafe {
+        let (mut placed, mut rows, mut row, mut size) = (D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(), 0, 0, 0);
+        let desc = texture.1.texture.GetDesc();
+        host.device.GetCopyableFootprints(
+            &desc,
+            sub,
+            1,
+            0,
+            Some(&mut placed),
+            Some(&mut rows),
+            Some(&mut row),
+            Some(&mut size),
+        );
+        let part = D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(&texture.1.texture),
+            Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: sub },
+        };
+        let rows_of = |buffer: &ID3D12Resource| D3D12_TEXTURE_COPY_LOCATION {
+            pResource: std::mem::transmute_copy(buffer),
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: placed },
+        };
+        let used = if what.is_ok() { D3D12_RESOURCE_STATE_COPY_DEST } else { D3D12_RESOURCE_STATE_COPY_SOURCE };
+        list.uses(texture.guest(), &texture.1, used.0 as u32);
+        match what {
+            Ok(byte) => {
+                let (buffer, bytes) = list.upload(host, size).unwrap();
+                std::ptr::write_bytes(bytes, byte, size as usize);
+                list.list.CopyTextureRegion(&part, 0, 0, 0, &rows_of(&buffer), None);
+            }
+            Err(texels) => {
+                let buffer = host.read_back_buffer(crate::hostmem::Pool::ReadBack, size).unwrap();
+                list.list.CopyTextureRegion(&rows_of(&buffer), 0, 0, 0, &part, None);
+                texels.resize(row as usize * rows as usize, 0xEE);
+                let pitch = placed.Footprint.RowPitch as usize;
+                list.defer_read_back(buffer, texels.as_mut_ptr(), [row as usize, rows as usize, pitch]);
+            }
+        }
+    }
+}
+
+/// A texture whose entries leave the common layout without a word on what was
+/// done there, or that has none between a copy's write in one submission and
+/// a read in the next. The bytes of each read are checked; that each barrier
+/// names the state D3D12 has the texture in is the debug layer's to say.
+fn draw_in_the_common_layout() {
+    let host = host().expect("a D3D12 host");
+    let scene = Scene::new(host);
+    let texture = TitleTexture::new(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        1,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    legacy::take_counts();
+    let run = |record: &mut dyn FnMut(&HostList)| {
+        let mut list = host.new_list().unwrap();
+        list.mark_title();
+        record(&list);
+        list.close();
+        list
+    };
+    let clear = |list: &HostList, grey: u8| {
+        list.uses(texture.guest(), &texture.1, D3D12_RESOURCE_STATE_RENDER_TARGET.0 as u32);
+        // SAFETY: an open list; a view made on this thread just now.
+        unsafe {
+            let target = host.rtv(0, Some(&texture.1.texture), None);
+            list.list.ClearRenderTargetView(target, &[f32::from(grey) / 255.0; 4], None);
+        }
+    };
+    let mut read: [Vec<u8>; 7] = Default::default();
+    let [a, b, c, d, e, f, g] = &mut read;
+    // Written in one submission, read in the next.
+    host.execute(&[&run(&mut |list| copied(host, list, &texture, 0, Ok(0x11)))]);
+    host.execute(&[&run(&mut |list| copied(host, list, &texture, 0, Err(a)))]);
+    // Written, and left by the same list.
+    host.execute(&[&run(&mut |list| {
+        copied(host, list, &texture, 0, Ok(0x22));
+        title_call(list, &[], &[texture.entry(ANY, COPY_FROM, 0)]);
+        copied(host, list, &texture, 0, Err(b));
+        title_call(list, &[], &[texture.entry(COPY_FROM, ANY, 0)]);
+    })]);
+    // Left by a list of the same submission, and of the next.
+    let written = run(&mut |list| copied(host, list, &texture, 0, Ok(0x33)));
+    let left = run(&mut |list| {
+        title_call(list, &[], &[texture.entry(ANY, COPY_FROM, 0)]);
+        copied(host, list, &texture, 0, Err(c));
+        title_call(list, &[], &[texture.entry(COPY_FROM, ANY, 0)]);
+        copied(host, list, &texture, 0, Ok(0x44));
+    });
+    host.execute(&[&written, &left]);
+    host.execute(&[&run(&mut |list| {
+        title_call(list, &[], &[texture.entry(ANY, COPY_FROM, 0)]);
+        copied(host, list, &texture, 0, Err(d));
+        title_call(list, &[], &[texture.entry(COPY_FROM, ANY, 0)]);
+    })]);
+    // Read by one list, and taken to be drawn into by the next.
+    let kept = run(&mut |list| copied(host, list, &texture, 0, Err(e)));
+    let drawn = run(&mut |list| {
+        title_call(list, &[], &[texture.entry(ANY, TARGET, 0)]);
+        clear(list, 0x55);
+        title_call(list, &[], &[texture.entry(TARGET, ANY, 0)]);
+        copied(host, list, &texture, 0, Err(f));
+        title_call(list, &[], &[texture.entry(ANY, ANY, 0)]);
+        copied(host, list, &texture, 0, Ok(0x66));
+    });
+    host.execute(&[&kept, &drawn]);
+    host.execute(&[&run(&mut |list| copied(host, list, &texture, 0, Err(g)))]);
+    for (texels, value) in read.iter().zip([0x11u8, 0x22, 0x33, 0x44, 0x44, 0x55, 0x66]) {
+        assert!(!texels.is_empty() && texels.iter().all(|byte| *byte == value), "not {value:#x}: {:x?}", &texels[..4]);
+    }
+    said_counts("textures left in the common layout behind any access");
+    scene.read_by_a_draw_in_the_common_layout(host);
+    said_counts("one read there by a pixel shader");
+    // SAFETY: a live device.
+    unsafe { host.device.GetDeviceRemovedReason() }.unwrap();
+}
+
 /// How a line of a message about [`Scene::data`] begins, and one of any other
 /// ([`said`]).
 ///
@@ -920,6 +1090,30 @@ fn frames_with_legacy_barriers() {
 
 #[test]
 #[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn common_layout_with_the_devices_barriers() {
+    listened_to(false, draw_in_the_common_layout);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn common_layout_with_legacy_barriers() {
+    listened_to(true, draw_in_the_common_layout);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn copyback_with_the_devices_barriers() {
+    listened_to(false, super::scope_hardware_test::generated_copyback);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
+fn copyback_with_legacy_barriers() {
+    listened_to(true, super::scope_hardware_test::generated_copyback);
+}
+
+#[test]
+#[ignore = "started by legacy_barriers_draw_the_same_picture_and_no_message"]
 fn pool_with_the_devices_barriers() {
     listened_to(false, draw_in_a_pool);
 }
@@ -977,7 +1171,7 @@ fn messages_are_compared_without_their_addresses() {
 #[ignore = "requires a D3D12 device; the debug layer (Graphics Tools) makes it judge the states"]
 fn legacy_barriers_draw_the_same_picture_and_no_message() {
     let mut wrong = Vec::new();
-    for (work, pictures) in [("frames", 3), ("pool", 0), ("depth_twin", 0)] {
+    for (work, pictures) in [("frames", 3), ("common_layout", 1), ("copyback", 0), ("pool", 0), ("depth_twin", 0)] {
         let [own, old] = ["the_devices", "legacy"].map(|barriers| {
             let name = format!("barriers::frame_hardware_test::{work}_with_{barriers}_barriers");
             let out = std::process::Command::new(std::env::current_exe().expect("this test binary"))

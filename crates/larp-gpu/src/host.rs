@@ -6248,6 +6248,9 @@ struct Named {
     alias_copy: AliasCopyState,
     /// Whether this list has a write or write-layout barrier for the copy.
     write: bool,
+    /// Without enhanced barriers only: what the list did with it that D3D12
+    /// may have promoted it for (`crate::barriers::legacy::Common`).
+    common: crate::barriers::legacy::Common,
 }
 
 impl Named {
@@ -6260,6 +6263,7 @@ impl Named {
             write_epoch: 0,
             alias_copy: AliasCopyState::default(),
             write: false,
+            common: Default::default(),
         }
     }
 }
@@ -14873,11 +14877,14 @@ impl Host {
                     scopes.title(first, named.iter().map(|(&key, n)| (key, n.none)));
                 }
                 if crate::barriers::legacy::on()
-                    && let Some(ahead) = self.undefined_list(this_submission, &list.undefined_at_submission())
+                    && let Some(ahead) = self.undefined_list(this_submission, &list.undefined_at_submission(this_submission))
                 {
                     lists.push(Some(ahead));
                 }
                 list.layouts_submitted();
+                if crate::barriers::legacy::on() {
+                    list.promotions_submitted(this_submission);
+                }
                 lists.push(list.list.cast().ok());
                 // Frame generation's colour without the interface: a copy this list recorded
                 // before the title's interface composite is the frame's (`crate::hudless`).
@@ -15929,6 +15936,9 @@ impl HostList {
             let new = n.seen & wanted != wanted || wanted == 0 && before != class;
             n.seen |= wanted;
             n.write |= write;
+            if crate::barriers::legacy::on() {
+                n.common.used(copy, legal);
+            }
             (before, new)
         };
         // Diagnostics: what the title's barriers say of the texture where
@@ -15998,8 +16008,19 @@ impl HostList {
             n.write |= written;
             n.none[0] |= barrier.sync[0] == crate::barriers::SYNC_NONE;
             n.none[1] |= terminal;
+            if crate::barriers::legacy::on() {
+                n.common.entered(copy, barrier);
+            }
         }
         self.entries.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), barrier.sub, barrier.layout[1]));
+    }
+
+    /// Without enhanced barriers, behind [`HostList::layouts_submitted`]:
+    /// what the list leaves its textures promoted to.
+    fn promotions_submitted(&self, number: u64) {
+        for n in self.named.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            n.common.submitted(&n._copy, number);
+        }
     }
 
     /// The list is submitted, in the title's order: its textures are in
@@ -16043,13 +16064,43 @@ impl HostList {
         self.from_undefined.lock().unwrap_or_else(|e| e.into_inner()).push((copy.clone(), sub));
     }
 
-    /// Without enhanced barriers, as the list is submitted and before
-    /// [`HostList::layouts_submitted`]: the barriers it needs ahead of it.
-    /// Its first entry of a texture may leave no layout whatever layout the
-    /// lists submitted so far left the texture in; a legacy barrier may not
+    /// Without enhanced barriers: `barrier`, on `copy`, about to be recorded
+    /// here. Where it leaves the common layout and names no access of its own,
+    /// it names what this list did in it, by which D3D12 knows the state to
+    /// leave (`crate::barriers::legacy::Common`).
+    pub(crate) fn leaves_common(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        barrier: &mut crate::barriers::Texture,
+    ) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).common.left(barrier);
+    }
+
+    /// Behind [`HostList::leaves_common`], for a bracket of the layer's own in
+    /// a title list: `barrier` brings `copy` back.
+    pub(crate) fn back_in_common(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+        barrier: &crate::barriers::Texture,
+    ) {
+        let mut named = self.named.lock().unwrap_or_else(|e| e.into_inner());
+        named.entry(std::sync::Arc::as_ptr(copy) as usize).or_insert_with(|| Named::of(copy)).common.entered(copy, barrier);
+    }
+
+    /// Without enhanced barriers, as the list is submitted as part of
+    /// submission `number` and before [`HostList::layouts_submitted`]: the
+    /// barriers it needs ahead of it. Textures an earlier list has D3D12
+    /// promote are taken back to the common state where this one cannot have
+    /// known (`crate::barriers::legacy::Common`). And its first entry of a
+    /// texture may leave no layout whatever layout the lists submitted so far
+    /// left the texture in; a legacy barrier may not
     /// (`crate::barriers::legacy`), so those are taken to none here.
-    fn undefined_at_submission(&self) -> Vec<crate::barriers::Texture> {
+    fn undefined_at_submission(&self, number: u64) -> Vec<crate::barriers::Texture> {
         let mut barriers = Vec::new();
+        for n in self.named.lock().unwrap_or_else(|e| e.into_inner()).values() {
+            n.common.ahead(&n._copy, number, &mut barriers);
+        }
         for (copy, sub) in self.from_undefined.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             let shape = copy.shape();
             for (range, layout) in copy.layouts() {

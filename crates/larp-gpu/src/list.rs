@@ -2163,7 +2163,12 @@ pub(crate) fn copy_into_block(
             CopyBracket::Invalid => return false,
             CopyBracket::Unbracketed => None,
             CopyBracket::Around(l) => {
-                Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+                let mut around =
+                    crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE);
+                if crate::barriers::legacy::on() {
+                    list.leaves_common(&copy, &mut around[0]);
+                }
+                Some(around)
             }
         }
     } else {
@@ -2199,6 +2204,9 @@ pub(crate) fn copy_into_block(
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
+        if crate::barriers::legacy::on() {
+            list.back_in_common(&copy, &from_barrier);
+        }
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }

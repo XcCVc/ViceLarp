@@ -98,10 +98,12 @@ use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
+use crate::resource::HostTexture;
+
 use super::{
     ACCESS_COMMON, ACCESS_COPY_DEST, ACCESS_COPY_SOURCE, ACCESS_DEPTH_STENCIL_WRITE, ACCESS_NO_ACCESS,
     ACCESS_RENDER_TARGET, ACCESS_RTAS_READ, ACCESS_RTAS_WRITE, ACCESS_SHADER_RESOURCE, ACCESS_UNORDERED_ACCESS,
-    ALL_SUBRESOURCES, Global, LAYOUT_UNDEFINED, SYNC_NONE, Texture,
+    ALL_SUBRESOURCES, Global, LAYOUT_COMMON, LAYOUT_UNDEFINED, SYNC_ALL, SYNC_NONE, Texture,
 };
 
 static ON: AtomicBool = AtomicBool::new(false);
@@ -420,6 +422,120 @@ fn promoted(t: &Texture, kind: &Kind) -> u32 {
         crate::host::legal_for(kind.flags, shaders | copies)
     } else {
         COMMON
+    }
+}
+
+/// What D3D12 promoted a texture in the common layout to, as far as one list
+/// knows (`crate::host` `Named`).
+///
+/// An entry may leave the common layout behind any access, which says nothing
+/// of the state: it is then the list's own uses that do. A copy's write in the
+/// common state is COPY_DEST until a barrier says otherwise, past the end of
+/// the `ExecuteCommandLists` call as well, and COMMON is not right for it.
+/// Reads last to the end of the call. What lists ahead of this one left is not
+/// known while it is recorded, and is asked of the texture as it is submitted
+/// (`crate::resource::HostTexture::promoted`): a barrier ahead of the list
+/// then takes the texture back to COMMON ([`Common::ahead`]).
+///
+/// Kept for the whole texture: a state named for a subresource that is still
+/// in COMMON is right as well ([`promoted`]). Not told apart: subresources a
+/// list promoted to different states, all left behind any access.
+#[derive(Default)]
+pub(crate) struct Common {
+    /// The state its uses since the last barrier of the whole of it come to.
+    state: u32,
+    /// An entry left the common layout behind any access.
+    asked: bool,
+    /// The list has an entry of it.
+    entered: bool,
+}
+
+/// `state`, promoted, with a use that needs the states `used`.
+fn also(state: u32, used: u32) -> u32 {
+    if (state | used) & COPY_DEST != 0 { COPY_DEST } else { state | used & (SHADER_RESOURCE | COPY_SOURCE) }
+}
+
+/// The access that names the promoted state `state` to [`promoted`].
+fn access_of(state: u32) -> u32 {
+    let of = |bits: u32, access: u32| if state & bits != 0 { access } else { 0 };
+    of(COPY_DEST, ACCESS_COPY_DEST) | of(SHADER_RESOURCE, ACCESS_SHADER_RESOURCE) | of(COPY_SOURCE, ACCESS_COPY_SOURCE)
+}
+
+/// Whether D3D12 promotes `copy` at all: not a depth texture, and not one of
+/// the layer's own, which are in the state they rest in.
+fn promotes(copy: &HostTexture) -> bool {
+    copy.rest().is_none() && copy.flags() & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL.0 as u32 == 0
+}
+
+impl Common {
+    /// The list uses `copy` in a way that needs the states `needed`.
+    pub(crate) fn used(&mut self, copy: &HostTexture, needed: u32) {
+        if promotes(copy) {
+            self.state = also(self.state, needed);
+        }
+    }
+
+    /// The list records the title's barrier `t` of `copy`.
+    pub(crate) fn entered(&mut self, copy: &HostTexture, t: &Texture) {
+        self.entered = true;
+        if covers(copy.shape(), t.sub) {
+            self.state = COMMON;
+        }
+    }
+
+    /// `t` is about to be recorded: it names the promoted state where it
+    /// leaves the common layout behind any access.
+    pub(crate) fn left(&mut self, t: &mut Texture) {
+        if t.layout[0] == LAYOUT_COMMON && t.access[0] == ACCESS_COMMON {
+            t.access[0] = access_of(self.state);
+            self.asked = true;
+        }
+    }
+
+    /// The barriers that take `copy` back to COMMON ahead of the list, in
+    /// submission `number`, where lists ahead of it left it promoted: to a
+    /// copy's write, unless all this list does is write it again; to reads in
+    /// the same submission, if it leaves the common layout behind any access.
+    pub(crate) fn ahead(&self, copy: &HostTexture, number: u64, barriers: &mut Vec<Texture>) {
+        let state = copy.promoted(Some(number));
+        let matters = if state == COPY_DEST { self.entered || self.state != COPY_DEST } else { self.asked };
+        if state == COMMON || !matters {
+            return;
+        }
+        for (sub, _) in copy.layouts().into_iter().filter(|&(_, layout)| layout == LAYOUT_COMMON) {
+            barriers.push(Texture {
+                sync: [SYNC_ALL, SYNC_ALL],
+                access: [access_of(state), ACCESS_COMMON],
+                layout: [LAYOUT_COMMON, LAYOUT_COMMON],
+                resource: copy.texture.as_raw(),
+                sub,
+                flags: 0,
+            });
+        }
+        copy.promote(COMMON, number);
+    }
+
+    /// The list ran in submission `number`: what it leaves `copy` promoted to.
+    pub(crate) fn submitted(&self, copy: &HostTexture, number: u64) {
+        let before = if self.entered { COMMON } else { copy.promoted(Some(number)) };
+        if self.entered || self.state != COMMON {
+            copy.promote(also(before, self.state), number);
+        }
+    }
+}
+
+/// Whether the lists submitted so far left `copy`, in layout `layout`,
+/// promoted to a copy's write: the common layout holds no other use then.
+pub(super) fn written_in_common(copy: &HostTexture, layout: u32) -> bool {
+    layout == LAYOUT_COMMON && copy.promoted(None) == COPY_DEST
+}
+
+/// `t`, the first of a bracket of the layer's own around a use of `copy`
+/// behind the lists submitted so far (`super::bracket`): it names what they
+/// left the texture promoted to, and the bracket's end leaves it in COMMON.
+pub(super) fn bracketed(copy: &HostTexture, t: &mut Texture) {
+    if t.layout[0] == LAYOUT_COMMON && t.access[0] == ACCESS_COMMON {
+        t.access[0] = access_of(copy.promoted(None));
     }
 }
 

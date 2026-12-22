@@ -1462,11 +1462,15 @@ pub(crate) struct HostTexture {
 struct Layouts {
     all: u32,
     each: Vec<u32>,
+    /// Without enhanced barriers only: the state the lists submitted so far
+    /// left it promoted to in the common layout, and the submission that did
+    /// ([`HostTexture::promoted`]).
+    promoted: (u32, u64),
 }
 
 impl Layouts {
     fn new(layout: u32) -> Self {
-        Self { all: layout, each: Vec::new() }
+        Self { all: layout, each: Vec::new(), promoted: (0, 0) }
     }
 
     fn ranges(&self) -> Vec<([u32; 6], u32)> {
@@ -2336,6 +2340,22 @@ impl HostTexture {
     /// subresources `sub` (a barrier's range) in host layout `layout`.
     pub(crate) fn stated(&self, sub: [u32; 6], layout: u32) {
         self.layouts.lock().unwrap_or_else(|e| e.into_inner()).stated(self.shape, sub, layout);
+    }
+
+    /// Without enhanced barriers: the legacy state D3D12 has it promoted to
+    /// in the common layout by the lists submitted so far
+    /// (`crate::barriers::legacy::Common`), 0 for none. Reads are over with
+    /// their submission: not given for another one than `number`, where that
+    /// is named.
+    pub(crate) fn promoted(&self, number: Option<u64>) -> u32 {
+        const COPY_DEST: u32 = 0x400;
+        let (state, by) = self.layouts.lock().unwrap_or_else(|e| e.into_inner()).promoted;
+        if state == COPY_DEST || number.is_none_or(|number| number == by) { state } else { 0 }
+    }
+
+    /// [`HostTexture::promoted`] is `state` from submission `number` on.
+    pub(crate) fn promote(&self, state: u32, number: u64) {
+        self.layouts.lock().unwrap_or_else(|e| e.into_inner()).promoted = (state, number);
     }
 
     /// Its mips, array slices and planes.

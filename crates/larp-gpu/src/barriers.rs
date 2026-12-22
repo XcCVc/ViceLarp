@@ -423,7 +423,7 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
-        if holds(layout, access) {
+        if holds(layout, access) && !(legacy::on() && legacy::written_in_common(texture, layout)) {
             continue;
         }
         // Without enhanced barriers a move out of no layout can make the
@@ -432,9 +432,15 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
         if legacy::on() && layout == LAYOUT_UNDEFINED && access != ACCESS_COPY_DEST && texture.pooled() {
             continue;
         }
-        let [to, from] = around(&texture.texture, sub, layout, access);
+        let [mut to, from] = around(&texture.texture, sub, layout, access);
+        if legacy::on() {
+            legacy::bracketed(texture, &mut to);
+        }
         there.push(to);
         back.push(from);
+    }
+    if legacy::on() && !there.is_empty() {
+        texture.promote(0, 0);
     }
     #[cfg(feature = "diagnostics")]
     stats::add(stats::BRACKETS, there.len() as u64);
@@ -1033,7 +1039,11 @@ impl Read {
                 match left {
                     None => list.undefined(copy, sub),
                     Some(LAYOUT_UNDEFINED) => {}
-                    Some(layout) => back.push(undefined(&copy.texture, sub, layout)),
+                    Some(layout) => {
+                        let mut left = undefined(&copy.texture, sub, layout);
+                        list.leaves_common(copy, &mut left);
+                        back.push(left);
+                    }
                 }
             }
         }
@@ -1464,6 +1474,9 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         stated(list, read);
         if legacy::on() {
             read.leave_undefined(list);
+            for (texture, &(at, ..)) in read.textures.iter_mut().zip(&read.says) {
+                list.leaves_common(&read.copies[at], texture);
+            }
         }
         for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture, written, terminal);

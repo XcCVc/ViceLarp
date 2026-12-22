@@ -25,7 +25,7 @@ use crate::resource::{self, HostTexture};
 pub(super) struct TitleTexture(IUnknown, pub(super) Arc<HostTexture>);
 
 impl TitleTexture {
-    fn new(
+    pub(super) fn new(
         format: DXGI_FORMAT,
         flags: D3D12_RESOURCE_FLAGS,
         mips: u16,
@@ -76,7 +76,7 @@ impl TitleTexture {
         Self(owner, resource::host_copy(raw).expect("host texture"))
     }
 
-    fn guest(&self) -> This {
+    pub(super) fn guest(&self) -> This {
         self.0.as_raw().cast()
     }
     fn key(&self) -> usize {
@@ -203,6 +203,10 @@ impl Drop for Callback {
 #[test]
 #[ignore = "requires a hardware D3D12 adapter with enhanced barriers; run in isolation with GPU timing off"]
 fn generated_copyback_scopes_on_hardware() {
+    generated_copyback();
+}
+
+pub(super) fn generated_copyback() {
     let host = host().expect("D3D12 host with enhanced barriers");
     eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
     static ERROR: AtomicI32 = AtomicI32::new(-1);
