@@ -39,15 +39,18 @@ jobs:
         shell: bash
         run: |
           export WARP_DXIL="$(cygpath -w "$PWD/warp-dxil")" SHADER_REPLACE="$(cygpath -w "$PWD/warp-dxil/replace")"
+          bad=0
           for n in both_builds_of_the_thirteen both_forms_of_the both_forms_in_an_empty; do
-            cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 $n || echo "FAILED $n"
+            cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 $n || { echo "FAILED $n"; bad=1; }
           done
+          exit $bad
       - name: The app's tests
         if: always()
         shell: bash
         env:
           LARP_DXC_JOBS: 4
-        run: cargo test --locked -p larp --bin larp -- run:: hooks::
+        run: |
+          cargo test --locked -p larp --bin larp -- run:: hooks::
       - name: The layer's tests
         if: always()
         shell: bash
