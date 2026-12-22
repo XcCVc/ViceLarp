@@ -85,6 +85,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     files.sort();
     let core = larp_shader::sources();
     let scoped = larp_shader::scoped_sources();
+    let emulation = [larp_shader::mesh_emulation_sources(), larp_shader::mesh_emulation_test_sources()].concat();
     let aux = larp_shader::aux_sources();
     let mut code = 0;
     let mut missing = Vec::new();
@@ -97,6 +98,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             .replace('\\', "/");
         let in_core = core.iter().any(|s| *s == text);
         let in_scoped = scoped.iter().any(|s| *s == text);
+        let in_emulation = emulation.iter().any(|s| *s == text);
         let in_aux = aux.iter().any(|s| *s == text);
         if text.starts_with(DATA_ENTRIES) {
             assert!(
@@ -104,7 +106,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 "{name}: data entries outside `emit/by_hash/` and `emit/sites/table.rs`"
             );
             assert!(
-                !in_core && !in_scoped && !in_aux,
+                !in_core && !in_scoped && !in_emulation && !in_aux,
                 "{name}: data entries are not the translator's sources"
             );
         } else {
@@ -119,16 +121,22 @@ fn sources_holds_every_source_but_the_data_entries_once() {
                 );
             }
             code += 1;
-            let count = usize::from(in_core) + usize::from(in_scoped) + usize::from(in_aux);
+            let count = [in_core, in_scoped, in_emulation, in_aux].into_iter().filter(|listed| *listed).count();
             assert!(
                 count <= 1,
-                "{name}: listed across multiple source buckets ({in_core}/{in_scoped}/{in_aux})"
+                "{name}: listed across multiple source buckets ({in_core}/{in_scoped}/{in_emulation}/{in_aux})"
             );
             if count == 0 {
                 missing.push(name.clone());
             }
             if SCOPED.contains(&name.as_str()) {
                 assert!(in_scoped, "{name}: expected in `scoped_sources`");
+            } else if in_emulation {
+                // Code no translation runs but one for a host without mesh shaders.
+                assert!(
+                    name.starts_with("emit/mesh_"),
+                    "{name}: in `mesh_emulation_sources` but not the emulation's"
+                );
             } else if in_aux {
                 // Exempt only when a module only tests compile, or one of the
                 // named non-test exemptions (`AUX_NAMED`). A translator file
@@ -144,11 +152,12 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     }
     assert!(
         missing.is_empty(),
-        "sources not in `larp_shader::{{sources,scoped_sources,aux_sources}}`: {missing:?}"
+        "sources not in `larp_shader::{{sources,scoped_sources,mesh_emulation_sources,mesh_emulation_test_sources,\
+         aux_sources}}`: {missing:?}"
     );
     assert_eq!(
         code,
-        core.len() + scoped.len() + aux.len(),
+        core.len() + scoped.len() + emulation.len() + aux.len(),
         "`larp_shader` source lists hold an entry twice"
     );
 }

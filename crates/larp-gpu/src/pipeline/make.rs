@@ -176,6 +176,14 @@ impl Pending {
         }
     }
 
+    /// One whose host pipeline is made already.
+    #[cfg(test)]
+    pub(crate) fn of_made(shaders: Vec<Arc<Shader>>, made: HostPipeline) -> Pending {
+        let pending = Self::new(shaders, None);
+        let _ = pending.made.set(Some(made));
+        pending
+    }
+
     /// What the quad mask variant of `base`'s host pipeline is made from
     /// (`super::quad_pipeline`): the same shaders and graphics state, and a key
     /// of its own.
@@ -4955,6 +4963,11 @@ fn warm_fingerprint() -> String {
     h.update(env!("CARGO_PKG_VERSION").as_bytes());
     h.update(&[u8::from(amd_host())]);
     h.update(&driver_version().to_le_bytes());
+    // Another card of the same driver may have mesh shaders: what crashed the compiler there
+    // was not this pipeline.
+    when_mesh_emulated! {
+        h.update(larp_shader::mesh_emulation_digest());
+    }
     h.finalize().to_hex()[..16].to_owned()
 }
 
@@ -7224,6 +7237,19 @@ mod tests {
         assert_eq!(a.len(), 16);
         assert!(is_hex(&a, 16));
         assert_eq!(a, b);
+    }
+
+    #[test]
+    fn a_pipeline_quarantined_with_mesh_shaders_is_tried_where_they_are_emulated() {
+        use larp_shader::emit::mesh_programs::emulating;
+        let native = emulating(false, warm_fingerprint);
+        let emulated = emulating(true, warm_fingerprint);
+        assert_ne!(native, emulated);
+        let key = "0123456789abcdef0123456789abcdef";
+        let listed = format_bad_entry(key, &native, "ended the compiler in two runs");
+        assert_eq!(parse_bad_keys(&listed, &native), HashSet::from([key.to_owned()]));
+        assert!(parse_bad_keys(&listed, &emulated).is_empty());
+        assert!(parse_bad_keys(&format_bad_entry(key, &emulated, ""), &native).is_empty());
     }
 
     #[test]

@@ -603,6 +603,18 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
         .expect("settings_digest() in shader_cache.rs");
 
     for setter in &setters {
+        // Not among the settings every card's key is made of (`SettingsKeyInputs`): its record is
+        // behind the switch itself, which this file's digest leaves out with its body.
+        if setter == "set_emulate_mesh" {
+            let record = "when_mesh_emulated!{hash_tagged(hash,b\"\",b\"\",larp_shader::mesh_emulation_digest());}";
+            let dense: String = hash.split_whitespace().collect();
+            let names = |s: &str| s.replace("b\"opt\"", "").replace(['b', '"'], "");
+            assert!(
+                names(&dense).contains(&names(record)),
+                "`hash_settings()` must record the emulation's digest where mesh shaders are emulated"
+            );
+            continue;
+        }
         let getter = expected_getters
             .get(setter.as_str())
             .unwrap_or_else(|| panic!("untracked `larp_shader::emit::{setter}` call in larp-gpu"));

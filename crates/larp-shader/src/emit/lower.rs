@@ -8101,6 +8101,12 @@ impl<'a> Lower<'a> {
                     unreachable!()
                 };
                 let n = self.s.m.i32(self.x.mesh_stride);
+                when_mesh_emulated! {
+                    // A draw of many groups runs as several dispatches (`mesh_cs`).
+                    let base = self.host_word(RootType::Other(super::shader::USER_GROUP_BASE), 0, 0);
+                    let g = self.s.m.bin(self.s.entry, Bin::Add, g, base);
+                    return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
+                }
                 return Val::I32(self.s.m.bin(self.s.entry, Bin::Mul, g, n));
             }
             Input::MergedWaveInfo => {
@@ -11340,6 +11346,17 @@ impl<'a> Lower<'a> {
         if threads > 128 || mesh.max_vertices > 256 || mesh.max_primitives > 256 {
             return Err("a mesh shader beyond the host's limits");
         }
+        when_mesh_emulated! {
+            // Lane n writes only vertex n and primitive n, and nothing else stands for the
+            // declared maxima on this host.
+            mesh.max_vertices = mesh.max_vertices.min(threads);
+            mesh.max_primitives = mesh.max_primitives.min(threads);
+            self.s.mesh = Some(mesh);
+            let lane = self.mesh_thread();
+            let corners = self.host_word(RootType::Other(super::mesh_cs::USER_MESH_CORNERS), 0, 0);
+            super::mesh_cs::begin(&mut self.s, lane, corners);
+            return Ok(mesh);
+        }
         // D3D12 caps the outputs of the declared maxima at 32 KiB. Lane n
         // writes only vertex n and primitive n, so maxima past the lanes are
         // never reached: they come down to the lane count when the outputs
@@ -11593,6 +11610,19 @@ impl<'a> Lower<'a> {
         } else {
             (out_v, out_p)
         };
+        when_mesh_emulated! {
+            // The draw is of every lane's primitive: those past the count are not drawn. Here,
+            // as an empty group may end below.
+            let lane = self.mesh_thread();
+            let mut past = self.s.m.cmp(self.cur, pred::IUGE, lane, out_p);
+            if threads > mesh.max_primitives {
+                let has = self.s.m.cmp(self.cur, pred::IULT, lane, max_p);
+                past = self.s.m.bin(self.cur, Bin::And, past, has);
+            }
+            let at = self.begin_guarded(Some(past));
+            super::mesh_cs::no_triangle(&mut self.s, self.cur);
+            self.end_guarded(at, &[]);
+        }
         let c_emit = self.cur;
         self.s
             .op(c_emit, "setMeshOutputCounts", Attr::NoUnwind, void, 168, &[out_v, out_p]);
@@ -20695,6 +20725,12 @@ impl<'a> Lower<'a> {
                 }
                 _ => (".i32", x),
             };
+            when_mesh_emulated! {
+                if mesh {
+                    super::mesh_cs::output(&mut self.s, self.cur, primitive, id, col, x);
+                    continue;
+                }
+            }
             let mut args = vec![
                 self.s.m.i32(id as u32),
                 self.s.m.i32(0),
@@ -20713,6 +20749,11 @@ impl<'a> Lower<'a> {
                 opcode,
                 &args,
             );
+        }
+        when_mesh_emulated! {
+            if mesh {
+                super::mesh_cs::flush(&mut self.s, self.cur);
+            }
         }
         self.end_guarded(at, &[]);
         Ok(())

@@ -786,6 +786,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("descriptor/host/stripes.rs", include_str!("../descriptor/host/stripes.rs")),
     ("descriptor/stage.rs", include_str!("../descriptor/stage.rs")),
     ("draw.rs", include_str!("../draw.rs")),
+    ("draw/meshemu.rs", include_str!("../draw/meshemu.rs")),
     ("formatviews.rs", include_str!("../formatviews.rs")),
     ("halves.rs", include_str!("../halves.rs")),
     ("indirect.rs", include_str!("../indirect.rs")),
@@ -795,6 +796,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/catalog.rs", include_str!("catalog.rs")),
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
+    ("pipeline/host/meshemu.rs", include_str!("host/meshemu.rs")),
     ("pipeline/known.rs", include_str!("known.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/make/prep.rs", include_str!("make/prep.rs")),
@@ -1149,6 +1151,24 @@ mod tests {
             samplers: b"title places",
             modules: [b"d3d12.dll: C:/w/d3d12.dll".to_vec(), b"D3D12Core.dll: not loaded".to_vec()],
             env: vec![(b"LARP_X".to_vec(), b"1".to_vec())],
+        }
+    }
+
+    /// Entries of a run that emulated mesh shaders are none of a run that has them, and the
+    /// other way round, whatever else is the same.
+    #[test]
+    fn emulated_and_native_mesh_entries_never_meet() {
+        use larp_shader::emit::mesh_programs::emulating;
+        let identity = |emulated| {
+            let translation = emulating(emulated, translation_settings);
+            Parts { translation, ..parts() }.identity()
+        };
+        let (native, emulated) = (identity(false), identity(true));
+        assert_ne!(native, emulated);
+        for (made, read) in [(native, emulated), (emulated, native)] {
+            let bytes = encode(&made, vec![(name(1), [4u8; SCOPE], name(2))]);
+            assert!(decode(&bytes, &made).is_some());
+            assert!(decode(&bytes, &read).is_none());
         }
     }
 
