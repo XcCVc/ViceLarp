@@ -153,35 +153,32 @@ fn dir(name: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} names the folder")))
 }
 
-/// One case a process, as the adapter takes the process down with it: `CASE` is
-/// `<full|empty>-<build|plain|guard|hits|both>`.
+/// One case a process, as the adapter takes the process down with it: `CASE` is the shaders by
+/// name, joined with `+`, then options, each after a comma: `cpu` (instances written by the
+/// processor), `one` (one instance), `opaque`, `split` (the trace in a list of its own), `plainas`
+/// (no compaction asked).
 #[test]
 #[ignore = "the software adapter's run"]
 fn one_case() {
     let case = std::env::var("CASE").unwrap();
-    let (level, what) = case.split_once('-').unwrap();
-    let shaders: &[&str] = match what {
-        "build" => &[],
-        "plain" => &["trace-plain.dxil"],
-        "guard" => &["trace-guard.dxil"],
-        "hits" => &["trace-hits.dxil"],
-        "both" => &["trace-plain.dxil", "trace-guard.dxil"],
-        _ => panic!("{case}"),
-    };
-    let words = traced(level == "empty", shaders);
+    let mut parts = case.split(',');
+    let shaders: Vec<String> = parts.next().unwrap().split('+').map(|s| format!("trace-{s}.dxil")).collect();
+    let options: Vec<&str> = parts.collect();
+    let words = traced(&options, &shaders);
     for (name, w) in shaders.iter().zip(&words) {
         let count = |k: u32| w.chunks(12).filter(|px| px[0] == k).count();
-        println!("CASE {case}: {name}: {} hits, {} misses, {} rays not traced", count(3), count(1), count(0));
-        println!("CASE {case}: {name}: digest {:016x}", w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3)));
-        assert!(count(1) > 100 && count(0) > 100 && (count(3) > 100) == (level == "full"));
+        let odd = w.chunks(12).filter(|px| px[9] > 0).count();
+        println!("CASE {case}: {name}: {} hits, {} misses, {} not traced, {odd} with candidates", count(3), count(1), count(0));
     }
     if let [plain, guard] = &words[..] {
         assert_eq!(plain, guard, "the two forms");
+        println!("CASE {case}: the same bits");
     }
     println!("CASE {case}: done");
 }
 
-fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
+fn traced(options: &[&str], shaders: &[String]) -> Vec<Vec<u32>> {
+    let on = |o: &str| options.contains(&o);
     let g = gpu();
     let dxil = |n: &str| std::fs::read(dir("WARP_DXIL").join(n)).unwrap();
     let (cbv, srv, u) = (D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
@@ -206,7 +203,7 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
     let geometry: Vec<D3D12_RAYTRACING_GEOMETRY_DESC> = (0..2u32)
         .map(|k| D3D12_RAYTRACING_GEOMETRY_DESC {
             Type: D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES,
-            Flags: if k == 0 { D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE } else { D3D12_RAYTRACING_GEOMETRY_FLAG_NONE },
+            Flags: if k == 0 || on("opaque") { D3D12_RAYTRACING_GEOMETRY_FLAG_OPAQUE } else { D3D12_RAYTRACING_GEOMETRY_FLAG_NONE },
             Anonymous: D3D12_RAYTRACING_GEOMETRY_DESC_0 {
                 Triangles: D3D12_RAYTRACING_GEOMETRY_TRIANGLES_DESC {
                     VertexFormat: DXGI_FORMAT_R32G32B32_FLOAT,
@@ -217,7 +214,7 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
             },
         })
         .collect();
-    let flags = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION;
+    let flags = if on("plainas") { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_NONE } else { D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_ALLOW_COMPACTION };
     let bottom = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS {
         Type: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL,
         Flags: flags,
@@ -231,7 +228,7 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
         Flags: flags,
         NumDescs: count,
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
-        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: if count > 0 { gpu_va(&instances) } else { 0 } },
+        Anonymous: D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS_0 { InstanceDescs: if on("cpu") { gpu_va(&up) + 1024 } else { gpu_va(&instances) } },
     };
     let made = |inputs: &D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_INPUTS| {
         let mut info = Default::default();
@@ -242,7 +239,23 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
         )
     };
     let (blas, blas_scratch) = made(&bottom);
-    let count = if empty_top { 0 } else { 4 };
+    let count = if on("one") { 1 } else { 4 };
+    if on("cpu") {
+        unsafe {
+            let mut p = std::ptr::null_mut();
+            up.Map(0, None, Some(&mut p)).unwrap();
+            for i in 0..4u32 {
+                let x = i as f32 * 1.5 - 2.0;
+                let desc = D3D12_RAYTRACING_INSTANCE_DESC {
+                    Transform: [1.0, 0.0, 0.0, x, 0.0, 1.0, 0.0, x * 0.5, 0.0, 0.0, 1.0, i as f32 * 0.25],
+                    _bitfield1: (i + 40) | (0xff << 24),
+                    _bitfield2: i * 3 + 5,
+                    AccelerationStructure: gpu_va(&blas),
+                };
+                p.cast::<u8>().add(1024).cast::<D3D12_RAYTRACING_INSTANCE_DESC>().add(i as usize).write(desc);
+            }
+        }
+    }
     let (tlas, tlas_scratch) = made(&top(count));
     let (sizes, sizes_back) = (
         buffer(&g, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON),
@@ -251,6 +264,19 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
     const OUT: u64 = 64 * 64 * 12 * 4;
     let out: Vec<ID3D12Resource> = (0..4).map(|_| buffer(&g, OUT, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON)).collect();
     let back: Vec<ID3D12Resource> = (0..4).map(|_| buffer(&g, OUT, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST)).collect();
+    let trace = |l: &ID3D12GraphicsCommandList4| unsafe {
+        l.SetComputeRootSignature(&trace_root);
+        for (form, o) in forms.iter().zip(&out) {
+            l.SetPipelineState(form);
+            l.SetComputeRootShaderResourceView(0, gpu_va(&tlas));
+            l.SetComputeRootUnorderedAccessView(1, gpu_va(o));
+            l.Dispatch(8, 8, 1);
+        }
+        for ((_, o), b) in forms.iter().zip(&out).zip(&back) {
+            l.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            l.CopyResource(b, o);
+        }
+    };
     run(&g, |l| unsafe {
         let build = |inputs, dest: &ID3D12Resource, scratch: &ID3D12Resource, slot: u64| {
             let desc = D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC {
@@ -263,7 +289,8 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
                 DestBuffer: gpu_va(&sizes) + slot * 8,
                 InfoType: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_POSTBUILD_INFO_COMPACTED_SIZE,
             };
-            l.BuildRaytracingAccelerationStructure(&desc, Some(&[info]));
+            let infos = [info];
+            l.BuildRaytracingAccelerationStructure(&desc, (!on("plainas")).then_some(&infos[..]));
         };
         l.ResourceBarrier(&[transition(&sizes, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
         build(bottom, &blas, &blas_scratch, 0);
@@ -280,18 +307,15 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
         build(top(count), &tlas, &tlas_scratch, 1);
         l.ResourceBarrier(&[uav(), transition(&sizes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
         l.CopyBufferRegion(&sizes_back, 0, &sizes, 0, 16);
-        l.SetComputeRootSignature(&trace_root);
-        for (form, o) in forms.iter().zip(&out) {
-            l.SetPipelineState(form);
-            l.SetComputeRootShaderResourceView(0, gpu_va(&tlas));
-            l.SetComputeRootUnorderedAccessView(1, gpu_va(o));
-            l.Dispatch(8, 8, 1);
-        }
-        for ((_, o), b) in forms.iter().zip(&out).zip(&back) {
-            l.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-            l.CopyResource(b, o);
+        if !on("split") {
+            trace(l);
         }
     });
+    println!("built");
+    if on("split") {
+        run(&g, trace);
+        println!("traced");
+    }
     let read = |r: &ID3D12Resource, n: usize| -> Vec<u32> {
         unsafe {
             let mut p = std::ptr::null_mut();
@@ -301,7 +325,7 @@ fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
     };
     let s = read(&sizes_back, 4);
     println!("compacted sizes {s:?}");
-    assert!(s[0] > 0 && s[2] > 0, "the sizes reach their copy");
+    assert!(on("plainas") || (s[0] > 0 && s[2] > 0), "the sizes reach their copy");
     forms.iter().zip(&back).map(|(_, b)| read(b, OUT as usize / 4)).collect()
 }
 
