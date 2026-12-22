@@ -26,7 +26,8 @@ void main(uint3 id : SV_DispatchThreadID)
     if (traced)
     {
         hit = q.CommittedStatus() == COMMITTED_TRIANGLE_HIT;
-#ifndef LARP_COMMITTED_GUARD
+#ifdef ONLY_STATUS
+#elif !defined(LARP_COMMITTED_GUARD)
         t = q.CommittedRayT();
         front = q.CommittedTriangleFrontFace();
         bary = q.CommittedTriangleBarycentrics();

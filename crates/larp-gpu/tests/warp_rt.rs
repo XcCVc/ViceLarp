@@ -153,26 +153,42 @@ fn dir(name: &str) -> PathBuf {
     PathBuf::from(std::env::var(name).unwrap_or_else(|_| panic!("{name} names the folder")))
 }
 
+/// One case a process, as the adapter takes the process down with it: `CASE` is
+/// `<full|empty>-<build|plain|guard|hits|both>`.
 #[test]
 #[ignore = "the software adapter's run"]
-fn both_forms_of_the_committed_reads_give_the_same_bits() {
-    both_forms(false);
+fn one_case() {
+    let case = std::env::var("CASE").unwrap();
+    let (level, what) = case.split_once('-').unwrap();
+    let shaders: &[&str] = match what {
+        "build" => &[],
+        "plain" => &["trace-plain.dxil"],
+        "guard" => &["trace-guard.dxil"],
+        "hits" => &["trace-hits.dxil"],
+        "both" => &["trace-plain.dxil", "trace-guard.dxil"],
+        _ => panic!("{case}"),
+    };
+    let words = traced(level == "empty", shaders);
+    for (name, w) in shaders.iter().zip(&words) {
+        let count = |k: u32| w.chunks(12).filter(|px| px[0] == k).count();
+        println!("CASE {case}: {name}: {} hits, {} misses, {} rays not traced", count(3), count(1), count(0));
+        println!("CASE {case}: {name}: digest {:016x}", w.iter().fold(0xcbf2_9ce4_8422_2325u64, |h, &x| (h ^ u64::from(x)).wrapping_mul(0x100_0000_01b3)));
+        assert!(count(1) > 100 && count(0) > 100 && (count(3) > 100) == (level == "full"));
+    }
+    if let [plain, guard] = &words[..] {
+        assert_eq!(plain, guard, "the two forms");
+    }
+    println!("CASE {case}: done");
 }
 
-#[test]
-#[ignore = "the software adapter's run"]
-fn both_forms_in_an_empty_top_level() {
-    both_forms(true);
-}
-
-fn both_forms(with_empty: bool) {
+fn traced(empty_top: bool, shaders: &[&str]) -> Vec<Vec<u32>> {
     let g = gpu();
     let dxil = |n: &str| std::fs::read(dir("WARP_DXIL").join(n)).unwrap();
     let (cbv, srv, u) = (D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS, D3D12_ROOT_PARAMETER_TYPE_SRV, D3D12_ROOT_PARAMETER_TYPE_UAV);
     let pass_root = root(&g.device, &[param(cbv, 0, 0), param(u, 0, 0)], 0, false);
     let pass = pipeline(&g.device, &pass_root, &dxil("instances.dxil")).unwrap();
     let trace_root = root(&g.device, &[param(srv, 0, 0), param(u, 0, 0)], 0, false);
-    let forms = ["trace-plain.dxil", "trace-guard.dxil"].map(|n| pipeline(&g.device, &trace_root, &dxil(n)).unwrap());
+    let forms: Vec<_> = shaders.iter().map(|n| pipeline(&g.device, &trace_root, &dxil(n)).unwrap()).collect();
 
     // Eight triangles, every other one opaque.
     let mut v: Vec<f32> = Vec::new();
@@ -226,8 +242,8 @@ fn both_forms(with_empty: bool) {
         )
     };
     let (blas, blas_scratch) = made(&bottom);
-    let (tlas, tlas_scratch) = made(&top(4));
-    let (empty, empty_scratch) = made(&top(if with_empty { 0 } else { 1 }));
+    let count = if empty_top { 0 } else { 4 };
+    let (tlas, tlas_scratch) = made(&top(count));
     let (sizes, sizes_back) = (
         buffer(&g, 256, D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_COMMON),
         buffer(&g, 256, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -261,22 +277,18 @@ fn both_forms(with_empty: bool) {
         l.SetComputeRootUnorderedAccessView(1, gpu_va(&instances));
         l.Dispatch(1, 1, 1);
         l.ResourceBarrier(&[uav(), transition(&instances, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
-        build(top(4), &tlas, &tlas_scratch, 1);
-        if with_empty {
-            build(top(0), &empty, &empty_scratch, 2);
-        }
+        build(top(count), &tlas, &tlas_scratch, 1);
         l.ResourceBarrier(&[uav(), transition(&sizes, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-        l.CopyBufferRegion(&sizes_back, 0, &sizes, 0, 24);
+        l.CopyBufferRegion(&sizes_back, 0, &sizes, 0, 16);
         l.SetComputeRootSignature(&trace_root);
-        for (n, o) in out.iter().enumerate().filter(|(n, _)| *n < 2 || with_empty) {
-            l.SetPipelineState(&forms[n % 2]);
-            l.SetComputeRootShaderResourceView(0, gpu_va(if n < 2 { &tlas } else { &empty }));
+        for (form, o) in forms.iter().zip(&out) {
+            l.SetPipelineState(form);
+            l.SetComputeRootShaderResourceView(0, gpu_va(&tlas));
             l.SetComputeRootUnorderedAccessView(1, gpu_va(o));
             l.Dispatch(8, 8, 1);
         }
-        let to_copy: Vec<_> = out.iter().take(if with_empty { 4 } else { 2 }).map(|o| transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)).collect();
-        l.ResourceBarrier(&to_copy);
-        for (o, b) in out.iter().zip(&back).take(if with_empty { 4 } else { 2 }) {
+        for ((_, o), b) in forms.iter().zip(&out).zip(&back) {
+            l.ResourceBarrier(&[transition(o, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
             l.CopyResource(b, o);
         }
     });
@@ -287,23 +299,10 @@ fn both_forms(with_empty: bool) {
             std::slice::from_raw_parts(p.cast::<u32>(), n).to_vec()
         }
     };
-    let s = read(&sizes_back, 6);
+    let s = read(&sizes_back, 4);
     println!("compacted sizes {s:?}");
-    assert!(s[0] > 0 && s[2] > 0 && (s[4] > 0 || !with_empty), "the sizes reach their copy");
-    let words: Vec<Vec<u32>> = back.iter().map(|b| read(b, OUT as usize / 4)).collect();
-    let (mut hits, mut misses, mut untraced) = (0, 0, 0);
-    for px in words[0].chunks(12) {
-        match px[0] {
-            3 => hits += 1,
-            1 => misses += 1,
-            _ => untraced += 1,
-        }
-    }
-    println!("{hits} hits, {misses} misses, {untraced} rays not traced");
-    assert!(hits > 100 && misses > 100 && untraced > 100);
-    assert_eq!(words[0], words[1], "the two forms, with instances");
-    assert_eq!(words[2], words[3], "the two forms, in an empty top level");
-    assert!(words[2].chunks(12).all(|px| px[0] != 3));
+    assert!(s[0] > 0 && s[2] > 0, "the sizes reach their copy");
+    forms.iter().zip(&back).map(|(_, b)| read(b, OUT as usize / 4)).collect()
 }
 
 /// The bindings of a container by its PSV0 part: kind, space, first and last register.

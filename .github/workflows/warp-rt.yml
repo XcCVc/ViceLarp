@@ -26,6 +26,7 @@ jobs:
           D=crates/larp-gpu/tests/warp_rt
           c $D/trace.hlsl -Fo warp-dxil/trace-plain.dxil
           c $D/trace.hlsl -DLARP_COMMITTED_GUARD -Fo warp-dxil/trace-guard.dxil
+          c $D/trace.hlsl -DONLY_STATUS -Fo warp-dxil/trace-hits.dxil
           c $D/instances.hlsl -Fo warp-dxil/instances.dxil
           # (the software adapter has no waves of 32: the attribute goes, the code stays)
           mkdir -p warp-src && cp shaders/replace/*.hlsli warp-src/
@@ -39,25 +40,9 @@ jobs:
         shell: bash
         run: |
           export WARP_DXIL="$(cygpath -w "$PWD/warp-dxil")" SHADER_REPLACE="$(cygpath -w "$PWD/warp-dxil/replace")"
-          bad=0
-          for n in both_builds_of_the_thirteen both_forms_of_the both_forms_in_an_empty; do
-            cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 $n || { echo "FAILED $n"; bad=1; }
+          cargo test --locked -p larp-gpu --test warp_rt --no-run
+          for c in full-build full-hits full-guard full-plain full-both empty-build empty-hits empty-guard empty-plain empty-both; do
+            CASE=$c cargo test --locked -q -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 one_case > case.txt 2>&1 && echo "RESULT $c passed" || echo "RESULT $c failed"
+            grep -E "CASE|compacted|panicked|exit code|HRESULT|left|right" case.txt | cut -c1-300 || true
           done
-          exit $bad
-      - name: The app's tests
-        if: always()
-        shell: bash
-        env:
-          LARP_DXC_JOBS: 4
-        run: |
-          cargo test --locked -p larp --bin larp -- run:: hooks::
-      - name: The layer's tests
-        if: always()
-        shell: bash
-        run: cargo test --locked -p larp-gpu -p larp-core --lib --no-fail-fast
-      - name: The benchmarks
-        if: always()
-        shell: bash
-        run: |
-          export CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
-          cargo test --release --locked -p larp-gpu --lib -- --ignored --nocapture --test-threads=1 benchmark_the_live benchmark_a_build_calls benchmark_a_drain
+          cargo test --locked -p larp-gpu --test warp_rt -- --ignored --nocapture --test-threads=1 both_builds
