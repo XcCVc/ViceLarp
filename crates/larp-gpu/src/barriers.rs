@@ -81,6 +81,11 @@
 //! (DirectX-Specs `D3D12EnhancedBarriers.md`). The layer orders only what it
 //! writes itself, the clamp's scratch ([`Wait::ClampAfter`]).
 //!
+//! All of this is said in enhanced barriers. A device without them is
+//! refused, but for an old card the player lets run (`LARP_ALLOW_NO_RT`):
+//! there [`record`] hands each call to [`legacy`], which makes legacy
+//! barriers of it.
+//!
 //! With diagnostics each call and each wait of the layer's own is a line of
 //! the frame dump's ops file, and the diagnostics report counts them.
 
@@ -92,6 +97,8 @@ use windows::Win32::Graphics::Direct3D12::{
 use windows::core::Interface;
 
 use crate::host::HostList;
+
+pub(crate) mod legacy;
 
 // D3D12_BARRIER_SYNC bits.
 pub(crate) const SYNC_NONE: u32 = 0;
@@ -310,10 +317,11 @@ pub(crate) fn scope_cut(
 /// title creates it with ([`side`]'s; a texture the title creates in no
 /// layout, a member of its alias pool, in the common one: the first
 /// barrier that names it leaves UNDEFINED, which any layout may be left
-/// as).
+/// as; without enhanced barriers it stays in none, which has a state of its
+/// own, [`legacy::made_in`]).
 pub(crate) fn made_in(layout: u32, depth_unordered: bool) -> u32 {
     match side(layout, ACCESS_COMMON, SYNC_ALL, depth_unordered).0 {
-        LAYOUT_UNDEFINED => LAYOUT_COMMON,
+        LAYOUT_UNDEFINED if !legacy::on() => LAYOUT_COMMON,
         layout => layout,
     }
 }
@@ -343,8 +351,11 @@ pub(crate) fn state_layout(state: u32) -> u32 {
 /// Whether a texture in host layout `layout` may be used with `access`
 /// (one of COPY_SOURCE, COPY_DEST, SHADER_RESOURCE) with no change of
 /// layout, by the specification's table of the accesses each layout is
-/// compatible with.
+/// compatible with ([`legacy::holds`] without enhanced barriers).
 pub(crate) fn holds(layout: u32, access: u32) -> bool {
+    if legacy::on() {
+        return legacy::holds(layout, access);
+    }
     match access {
         ACCESS_SHADER_RESOURCE => matches!(layout, 0 | 1 | 6 | 18 | 19 | 21),
         ACCESS_COPY_SOURCE => matches!(layout, 0 | 1 | 7 | 18 | 19 | 22),
@@ -412,10 +423,19 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     let mut there = Vec::new();
     let mut back = Vec::new();
     for (sub, layout) in texture.layouts() {
-        if holds(layout, access) {
+        if holds(layout, access) && !(legacy::on() && legacy::written_in_common(texture, sub, layout)) {
             continue;
         }
-        let [to, from] = around(&texture.texture, sub, layout, access);
+        // Without enhanced barriers a move out of no layout can make the
+        // card write what it keeps beside a target's texels: not into memory
+        // that is another texture's by now, for a read of what is not there.
+        if legacy::on() && layout == LAYOUT_UNDEFINED && access != ACCESS_COPY_DEST && texture.pooled() {
+            continue;
+        }
+        let [mut to, from] = around(&texture.texture, sub, layout, access);
+        if legacy::on() {
+            legacy::bracketed(texture, &mut to, &mut there);
+        }
         there.push(to);
         back.push(from);
     }
@@ -441,6 +461,19 @@ pub(crate) fn around(texture: &ID3D12Resource, sub: [u32; 6], layout: u32, acces
         Texture { sync: [sync, used], access: [held, access], layout: [layout, to], resource, sub, flags: 0 },
         Texture { sync: [used, sync], access: [access, held], layout: [to, layout], resource, sub, flags: 0 },
     ]
+}
+
+/// The barrier that takes the subresources `sub` of `texture` from `layout`
+/// to UNDEFINED behind everything ([`Read::leave_undefined`]).
+pub(crate) fn undefined(texture: &ID3D12Resource, sub: [u32; 6], layout: u32) -> Texture {
+    Texture {
+        sync: [SYNC_ALL, SYNC_NONE],
+        access: [ACCESS_COMMON, ACCESS_NO_ACCESS],
+        layout: [layout, LAYOUT_UNDEFINED],
+        resource: texture.as_raw(),
+        sub,
+        flags: 0,
+    }
 }
 
 /// Diagnostics (the pass recorder's and the capture's copies inside a
@@ -504,6 +537,16 @@ pub(crate) fn depth_written(texture: &crate::resource::HostTexture) -> [Texture;
             flags: 0,
         },
     ]
+}
+
+/// The barriers around a copy of the subresources `sub` out of a depth
+/// texture into its twin (`colour`) or the other way
+/// (`crate::host::HostList::twin_in`, `twin_out`), the depth texture in the
+/// common layout: none with enhanced barriers, whose common layout holds a
+/// copy's reads and writes.
+pub(crate) fn twin_copied(texture: &crate::resource::HostTexture, sub: [u32; 6], colour: bool) -> Option<[Texture; 2]> {
+    let access = if colour { ACCESS_COPY_SOURCE } else { ACCESS_COPY_DEST };
+    legacy::on().then(|| around(&texture.texture, sub, LAYOUT_COMMON, access))
 }
 
 /// A global barrier: sync before and after, access before and after
@@ -971,6 +1014,41 @@ impl Read {
         self.says.push((at, zeros || written_layout(r.layout[1]), terminal));
     }
 
+    /// Without enhanced barriers: the entries that leave UNDEFINED with a
+    /// texture the title did not take there first ([`legacy`]'s notes). What
+    /// this list's earlier entries left in another layout is taken to
+    /// UNDEFINED ahead of the call; of what the list has not named yet the
+    /// submission knows (`HostList::undefined_at_submission`). Not one that
+    /// shares its memory: the title does put those back, and a barrier on
+    /// one whose memory is another's by now may write into it.
+    fn leave_undefined(&self, list: &HostList) {
+        let mut back = Vec::new();
+        for (i, (t, says)) in self.textures.iter().zip(&self.says).enumerate() {
+            let copy = &self.copies[says.0];
+            if t.layout[0] != LAYOUT_UNDEFINED
+                || t.layout[1] == LAYOUT_UNDEFINED
+                || copy.pooled()
+                || self.textures[..i].iter().any(|earlier| earlier.resource == t.resource)
+            {
+                continue;
+            }
+            for (sub, left) in list.left_in(copy, t.sub) {
+                match left {
+                    None => list.undefined(copy, sub),
+                    Some(LAYOUT_UNDEFINED) => {}
+                    Some(layout) => {
+                        let mut left = undefined(&copy.texture, sub, layout);
+                        list.leaves_common(copy, &mut left, &mut back);
+                        back.push(left);
+                    }
+                }
+            }
+        }
+        if !back.is_empty() {
+            record(&list.list7, &[], &back);
+        }
+    }
+
     fn keep(&mut self, g: Global) {
         self.orders_indirect |= g.orders_indirect();
         self.kept.push(g);
@@ -1324,8 +1402,13 @@ pub(crate) fn exposure_wait(list: &HostList, hash: &str) {
 }
 
 /// One `Barrier` call of the global barriers `globals` and the texture
-/// barriers `textures` (not both empty), a group of each kind there is.
+/// barriers `textures` (not both empty), a group of each kind there is; on a
+/// device without enhanced barriers the legacy ones they stand for
+/// ([`legacy`]).
 fn record(list7: &ID3D12GraphicsCommandList7, globals: &[Global], textures: &[Texture]) {
+    if legacy::on() {
+        return legacy::record(list7, globals, textures);
+    }
     let mut groups = [D3D12_BARRIER_GROUP::default(), D3D12_BARRIER_GROUP::default()];
     let mut count = 0;
     if !globals.is_empty() {
@@ -1386,6 +1469,16 @@ pub(crate) fn title_groups(list: &HostList, count: u32, groups: *const u8) -> bo
         });
         #[cfg(feature = "diagnostics")]
         stated(list, read);
+        if legacy::on() {
+            read.leave_undefined(list);
+            let mut ahead = Vec::new();
+            for (texture, &(at, ..)) in read.textures.iter_mut().zip(&read.says) {
+                list.leaves_common(&read.copies[at], texture, &mut ahead);
+            }
+            if !ahead.is_empty() {
+                record(&list.list7, &[], &ahead);
+            }
+        }
         for (texture, &(at, written, terminal)) in read.textures.iter().zip(&read.says) {
             list.stated(&read.copies[at], texture, written, terminal);
         }
@@ -2652,6 +2745,29 @@ pub(crate) mod stats {
             c[TWINS_OUT],
             c[TWINS_NOT],
         );
+        if super::legacy::on() {
+            let old = super::legacy::take_counts();
+            let [calls, native, transitions, unordered, unordered_textures, stalls, reads, aliases, discards, lists] = [
+                old.calls,
+                old.native,
+                old.transitions,
+                old.unordered,
+                old.unordered_textures,
+                old.stalls,
+                old.stalls_for_shader_reads,
+                old.aliases,
+                old.discards,
+                old.lists_ahead,
+            ]
+            .map(|n| n as f64 / frames);
+            tracing::debug!(
+                "  the barriers as legacy ones per frame: {calls:.1} calls became {native:.1} ResourceBarrier calls \
+                 of {transitions:.1} transitions, {unordered:.1} unordered access barriers of no resource and \
+                 {unordered_textures:.1} of a texture, {stalls:.1} full stalls ({reads:.1} for shaders' reads behind \
+                 shaders' writes alone) and {aliases:.1} aliasing barriers of a texture, and {discards:.1} discards; \
+                 {lists:.1} lists of the layer's own ahead of a title list, for states it could not know"
+            );
+        }
         {
             let moved = MOVED.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
             let other = MOVED_OTHER.lock().unwrap_or_else(|e| e.into_inner()).take().unwrap_or_default();
@@ -2749,6 +2865,9 @@ pub(crate) mod stats {
 
 #[cfg(test)]
 mod scope_hardware_test;
+
+#[cfg(test)]
+mod frame_hardware_test;
 
 #[cfg(test)]
 mod tests {

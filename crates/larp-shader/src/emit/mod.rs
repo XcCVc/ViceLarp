@@ -88,10 +88,7 @@
 //!   console numbers groups in x only: the draw path passes the title's
 //!   count as `DispatchMesh(x, 1, 1)`. Per-primitive outputs (`PSG1`) are
 //!   the console's, without `SV_PrimitiveID` and `SV_CullPrimitive` (the
-//!   console never exports them). On a host without mesh shaders
-//!   ([`set_emulate_mesh`]) the program is a compute program that stores its
-//!   outputs, and [`mesh_vertex_stage`] makes the vertex stage of the draw
-//!   that follows (`mesh_cs.rs`, `mesh_vs.rs`).
+//!   console never exports them).
 //! * **Rectangle lists** ([`rect_list_gs`], `gs_6_6`): the console draws a
 //!   rectangle from three vertices; the host has no such topology. A
 //!   pipeline the title makes for rectangles (topology type 19) gets a
@@ -145,8 +142,6 @@ mod lower;
 mod made;
 mod own_bits;
 mod rect;
-#[cfg(test)]
-mod mesh_same_bytes_tests;
 mod sampler;
 mod shader;
 #[cfg(all(test, windows))]
@@ -154,17 +149,6 @@ mod tail_tests;
 mod threading;
 pub mod validator;
 mod wave;
-mesh_emulation_items! {
-    mod mesh_cs;
-    #[cfg(any(test, feature = "host"))]
-    pub mod mesh_programs;
-    mod mesh_vs;
-    pub use mesh_cs::{
-        MeshShape, SLOT_MESH_INDICES, SLOT_MESH_RECORDS, USER_MESH_CORNERS, mesh_emulated, mesh_shape,
-        set_emulate_mesh,
-    };
-    pub use mesh_vs::{MeshVertexStage, mesh_vertex_stage};
-}
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};

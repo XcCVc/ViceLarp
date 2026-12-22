@@ -120,9 +120,6 @@ struct List {
     /// The parts of the recording before `host`, in order, each closed: the
     /// list is cut at its waits for memory values ([`cut`]).
     earlier: Vec<Part>,
-    /// On a card without mesh shaders: the part right before `host`, still open, which takes the
-    /// dispatches of the mesh draws recorded into `host` ([`mesh_draw`]).
-    ahead: Option<Part>,
     /// The waits recorded before the first work of `host`: the queue stands
     /// at them before it runs `host`.
     gate: Vec<ValueWait>,
@@ -170,7 +167,7 @@ impl Drop for List {
             if let Some(host) = self.host.take() {
                 kept.push(Idle(host, 0));
             }
-            for part in std::mem::take(&mut self.earlier).into_iter().chain(self.ahead.take()) {
+            for part in std::mem::take(&mut self.earlier) {
                 kept.push(Idle(part.host, 0));
             }
             if !kept.is_empty() {
@@ -198,7 +195,7 @@ fn with_state_raw(
     mark_used: bool,
     f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State),
 ) {
-    let Some(list) = recording(this) else { return };
+    let Some(list) = host_list(this) else { return };
     #[cfg(feature = "diagnostics")]
     let started = std::time::Instant::now();
     // SAFETY: the title passes one of our lists.
@@ -213,32 +210,9 @@ fn with_state_raw(
 }
 
 /// Runs `f` with the host list and draw state of a title list, if there
-/// is a host GPU: for work that may write what a mesh draw after it reads.
+/// is a host GPU.
 pub(crate) fn with_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
-    with_state_raw(this, true, |list, state| {
-        list.breaks_mesh_run();
-        f(list, state);
-    });
-}
-
-/// [`with_state`] for what only sets state or draws, which leaves a run of mesh draws whole
-/// (`crate::draw::meshemu`).
-#[inline]
-fn with_draw_state(this: This, f: impl FnOnce(&crate::host::HostList, &mut crate::draw::State)) {
     with_state_raw(this, true, f);
-}
-
-/// [`with_draw_state`] for a mesh draw, with the part that takes its dispatches if it is not the
-/// host list itself ([`mesh_draw`]).
-fn with_mesh_state(
-    this: This,
-    f: impl FnOnce(&crate::host::HostList, Option<&crate::host::HostList>, &mut crate::draw::State),
-) {
-    with_draw_state(this, |host, state| {
-        // SAFETY: one of our lists, whose host list is `host`; the call records it on this thread.
-        let ahead = unsafe { &(*this.cast::<List>()).ahead };
-        f(host, ahead.as_ref().map(|part| &part.host), state);
-    });
 }
 
 /// The submission of `lists` has run: each gives its descriptor tables'
@@ -273,15 +247,8 @@ pub(crate) fn host_parts(this: This) -> Vec<usize> {
         .collect()
 }
 
-/// The host list behind a title list, if there is a host GPU, to record what is no draw.
+/// The host list behind a title list, if there is a host GPU.
 pub(crate) fn host_list<'a>(this: This) -> Option<&'a crate::host::HostList> {
-    let list = recording(this)?;
-    list.breaks_mesh_run();
-    Some(list)
-}
-
-/// [`host_list`], nothing said of what for.
-fn recording<'a>(this: This) -> Option<&'a crate::host::HostList> {
     if this.is_null() {
         return None;
     }
@@ -323,7 +290,6 @@ pub(crate) fn with_recording<R>(
     let list = unsafe { &*this.cast::<List>() };
     let host = list.host.as_ref()?;
     host.leave_mesh();
-    host.breaks_mesh_run();
     let mut state = list.state.lock().unwrap_or_else(|e| e.into_inner());
     state.mark_used();
     Some(f(host, &mut state))
@@ -485,7 +451,6 @@ fn maybe_cut(this: This, units: u32) {
         list.cut_units = units;
         return;
     }
-    end_mesh_run(&mut list.ahead, &mut list.earlier);
     let Some(fresh) = fresh_list() else {
         static ONCE: std::sync::Once = std::sync::Once::new();
         ONCE.call_once(|| {
@@ -701,7 +666,6 @@ fn cut_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    end_mesh_run(&mut list.ahead, &mut list.earlier);
     if current.untouched() {
         list.gate.push(wait);
         return;
@@ -811,7 +775,6 @@ fn end_at_write_with(
     let Some(current) = list.host.as_ref() else {
         return;
     };
-    end_mesh_run(&mut list.ahead, &mut list.earlier);
     if list.gate.is_empty()
         && current.untouched()
         && let Some(last) = list.earlier.last()
@@ -860,61 +823,6 @@ fn end_at_write_with(
         replay_open_pix_if(list, host, forward_pix);
     }
     write(WRITE_ENDED);
-}
-
-/// On a card without mesh shaders, ahead of a mesh draw of `groups` groups recorded into list
-/// `this` (none: not known now): where its dispatch goes (`crate::draw::meshemu`). The second
-/// draw of a run cuts the list. The part before the cut stays open and takes the dispatches of
-/// the run from there on; what the title records goes into the part after it. So all of them run
-/// ahead of all the run's draws, with one wait between.
-fn mesh_draw(this: This, groups: Option<u32>) {
-    if !larp_shader::emit::mesh_emulated() || this.is_null() || groups == Some(0) {
-        return;
-    }
-    // SAFETY: the title passes one of our lists; a list is recorded by one
-    // thread at a time and is not submitted while it records.
-    let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-    let Some(current) = list.host.as_ref() else {
-        return;
-    };
-    let state = list.state.get_mut().unwrap_or_else(|e| e.into_inner());
-    if !groups.is_some_and(|groups| state.mesh_run_takes(current, groups)) {
-        end_mesh_run(&mut list.ahead, &mut list.earlier);
-        return;
-    }
-    if list.ahead.is_some() {
-        return;
-    }
-    // (Without another host list the draw is recorded as the run's first is.)
-    let Some(fresh) = fresh_list() else {
-        return;
-    };
-    // The title's queries open here go on in the next part.
-    let open = crate::query::hand_over(current);
-    fresh.goes_on_from(current);
-    let waits = std::mem::take(&mut list.gate);
-    let Some(host) = list.host.replace(fresh) else {
-        return;
-    };
-    state.mesh_run_cut(&host);
-    list.ahead = Some(Part { waits, host });
-    list.cut_units = 0;
-    if let Some(host) = list.host.as_ref() {
-        state.replay(host);
-        crate::query::take_over(host, open);
-        state.mesh_run_goes_on_in(host);
-        replay_open_pix_if(list, host, crate::pix::forward_enabled());
-    }
-}
-
-/// Ends the run of mesh draws whose dispatches the part `ahead` takes: closed behind the wait
-/// that the draws recorded since rest on. Before anything else closes a part of the list.
-fn end_mesh_run(ahead: &mut Option<Part>, earlier: &mut Vec<Part>) {
-    if let Some(part) = ahead.take() {
-        crate::draw::meshemu::end_run(&part.host);
-        part.host.close();
-        earlier.push(part);
-    }
 }
 
 /// Whether title list `list` recorded a wait for a memory value: then a
@@ -1201,7 +1109,6 @@ fn new_list(
             std::sync::Mutex::new(state)
         },
         earlier: Vec::new(),
-        ahead: None,
         gate: Vec::new(),
         taken: std::sync::atomic::AtomicBool::new(false),
         worked: std::sync::atomic::AtomicBool::new(false),
@@ -1236,11 +1143,6 @@ extern "system" fn list_type(this: This) -> u32 {
 }
 extern "system" fn close(this: This) -> HRESULT {
     let _zone = larp_tracy::zone!("list: close");
-    if larp_shader::emit::mesh_emulated() && !this.is_null() {
-        // SAFETY: the title passes one of our lists, which it records on this thread.
-        let list = unsafe { &mut *this.cast_mut().cast::<List>() };
-        end_mesh_run(&mut list.ahead, &mut list.earlier);
-    }
     if let Some(host) = host_list(this) {
         crate::descriptor::host::clear_list_memo(std::ptr::from_ref(host) as usize);
         host.close();
@@ -1266,7 +1168,6 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
         // into it nor submits it during its reset.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
         list.earlier.clear();
-        list.ahead = None;
         list.gate.clear();
         list.taken.store(false, std::sync::atomic::Ordering::Relaxed);
         list.worked.store(false, std::sync::atomic::Ordering::Relaxed);
@@ -1604,7 +1505,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for every shader write before it. Without
+        // enhanced barriers a transition of one is a wait of its own
+        // (`crate::barriers::sync_wait`): that barrier covers unordered
+        // access alone.
+        if crate::barriers::legacy::on()
+            && barriers.iter().any(|b| {
+                b.kind == 0 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            })
+        {
+            crate::barriers::sync_wait(list);
+        }
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
@@ -1641,6 +1552,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
 pub(crate) fn uses(list: &crate::host::HostList, resource: This, state: u32) {
     if let Some((copy, _)) = crate::resource::host_side(resource) {
         list.uses(resource, &copy, state);
+    }
+}
+
+/// [`uses`] of the one subresource a copy's side `location` names.
+#[cfg_attr(feature = "diagnostics", track_caller)]
+fn uses_part(list: &crate::host::HostList, location: &CopyLocation, state: u32) {
+    if let Some((copy, _)) = crate::resource::host_side(location.resource) {
+        list.uses_part(location.resource, &copy, copy_location_subresource(location), state);
     }
 }
 
@@ -1992,10 +1911,10 @@ extern "system" fn copy_texture_region(
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
         }
-        uses(list, src.resource, COPY_SOURCE);
+        uses_part(list, &src, COPY_SOURCE);
         from.resource = texture.as_raw().cast_const().cast();
     }
-    uses(list, dst.resource, COPY_DEST);
+    uses_part(list, &dst, COPY_DEST);
     crate::texture::host_written(dst.resource);
     let mut to_location = dst;
     to_location.resource = to.as_raw().cast_const().cast();
@@ -2148,7 +2067,7 @@ fn read_back(
         if crate::texture::title_written(texture) {
             crate::texture::used(src.resource);
         }
-        uses(list, src.resource, COPY_SOURCE);
+        uses_part(list, &src, COPY_SOURCE);
         let mut from = src;
         from.resource = texture.as_raw().cast_const().cast();
         let mut to = dst;
@@ -2172,7 +2091,7 @@ fn read_back(
     if crate::texture::title_written(texture) {
         crate::texture::used(src.resource);
     }
-    uses(list, src.resource, COPY_SOURCE);
+    uses_part(list, &src, COPY_SOURCE);
     let mut from = src;
     from.resource = texture.as_raw().cast_const().cast();
     let mut to = dst;
@@ -2252,7 +2171,13 @@ pub(crate) fn copy_into_block(
             CopyBracket::Invalid => return false,
             CopyBracket::Unbracketed => None,
             CopyBracket::Around(l) => {
-                Some(crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+                let mut around =
+                    crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE);
+                if crate::barriers::legacy::on() {
+                    // (One subresource, so nothing goes ahead.)
+                    list.leaves_common(&copy, &mut around[0], &mut Vec::new());
+                }
+                Some(around)
             }
         }
     } else {
@@ -2288,6 +2213,9 @@ pub(crate) fn copy_into_block(
     }
     if let Some([_, from_barrier]) = bracket {
         crate::barriers::record_textures(&list.list, &[from_barrier]);
+        if crate::barriers::legacy::on() {
+            list.back_in_common(&copy, &from_barrier);
+        }
     } else if copy.rest().is_none() {
         crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
@@ -2752,7 +2680,7 @@ static ALLOCATOR_FUNCTIONS: Table<24> = {
 extern "system" fn set_pipeline(this: This, pipeline: This) {
     let _zone = larp_tracy::zone_fine!("list: set pipeline");
     crate::pipeline::bound(pipeline);
-    with_draw_state(this, |_, state| state.set_pipeline(pipeline));
+    with_state(this, |_, state| state.set_pipeline(pipeline));
 }
 
 /// Pipeline syncs `(flags, control, address, size)`: the cache
@@ -2820,7 +2748,7 @@ extern "system" fn allocate_upload(this: This, size: u32, alignment: u32) -> *mu
     let uploads = unsafe { &(*this.cast::<List>()).uploads };
     // Moving the vector keeps its heap block where it is.
     uploads.lock().unwrap_or_else(|e| e.into_inner()).push(block);
-    with_draw_state(this, |_, s| s.upload_block(at as u64, size));
+    with_state(this, |_, s| s.upload_block(at as u64, size));
     at
 }
 
@@ -2832,7 +2760,7 @@ extern "system" fn ignored_state(_: This) {}
 /// The title's draw state (decision 0007, step 3), kept for its draws or
 /// set on the host list at once. Without a host GPU these do nothing.
 mod state {
-    use super::{This, with_draw_state, with_state};
+    use super::{This, with_state};
     use crate::draw::{IndexView, VertexView};
     use windows::Win32::Foundation::RECT;
     use windows::Win32::Graphics::Direct3D12::D3D12_VIEWPORT;
@@ -2847,7 +2775,7 @@ mod state {
     }
 
     pub(super) extern "system" fn topology(this: This, topology: u32) {
-        with_draw_state(this, |list, s| s.set_topology(list, topology));
+        with_state(this, |list, s| s.set_topology(list, topology));
     }
     pub(super) extern "system" fn viewports(
         this: This,
@@ -2856,39 +2784,39 @@ mod state {
     ) {
         // (Through the draw state, which keeps them for the host list
         // that continues this one after a cut: `State::replay`.)
-        with_draw_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
+        with_state(this, |list, s| s.set_viewports(list, items(viewports, count)));
     }
     pub(super) extern "system" fn scissors(this: This, count: u32, rects: *const RECT) {
-        with_draw_state(this, |list, s| s.set_scissors(list, items(rects, count)));
+        with_state(this, |list, s| s.set_scissors(list, items(rects, count)));
     }
     pub(super) extern "system" fn blend_factor(this: This, factor: *const [f32; 4]) {
-        with_draw_state(this, |list, s| {
+        with_state(this, |list, s| {
             // SAFETY: the title passes four floats or null.
             s.set_blend_factor(list, unsafe { factor.as_ref() })
         });
     }
     pub(super) extern "system" fn stencil_ref(this: This, reference: u32) {
-        with_draw_state(this, |list, s| s.set_stencil_ref(list, reference));
+        with_state(this, |list, s| s.set_stencil_ref(list, reference));
     }
     pub(super) extern "system" fn depth_bounds(this: This, min: f32, max: f32) {
-        with_draw_state(this, |list, s| s.set_depth_bounds(list, min, max));
+        with_state(this, |list, s| s.set_depth_bounds(list, min, max));
     }
     pub(super) extern "system" fn quad_mask(this: This, mask: u64) {
-        with_draw_state(this, |_, s| s.set_quad_mask(mask));
+        with_state(this, |_, s| s.set_quad_mask(mask));
     }
     pub(super) extern "system" fn heaps(this: This, count: u32, heaps: *const This) {
-        with_draw_state(this, |_, s| s.set_heaps(items(heaps, count)));
+        with_state(this, |_, s| s.set_heaps(items(heaps, count)));
     }
     pub(super) extern "system" fn compute_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_draw_state(this, |_, s| s.set_table(true, slot, handle));
+        with_state(this, |_, s| s.set_table(true, slot, handle));
     }
     pub(super) extern "system" fn graphics_table(this: This, slot: u32, handle: u64) {
         let _zone = larp_tracy::zone_fine!("list: table");
-        with_draw_state(this, |_, s| s.set_table(false, slot, handle));
+        with_state(this, |_, s| s.set_table(false, slot, handle));
     }
     pub(super) extern "system" fn compute_constant(this: This, slot: u32, value: u32, offset: u32) {
-        with_draw_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
+        with_state(this, |_, s| s.set_constants(true, slot, &[value], offset));
     }
     pub(super) extern "system" fn graphics_constant(
         this: This,
@@ -2896,7 +2824,7 @@ mod state {
         value: u32,
         offset: u32,
     ) {
-        with_draw_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
+        with_state(this, |_, s| s.set_constants(false, slot, &[value], offset));
     }
     pub(super) extern "system" fn compute_constants(
         this: This,
@@ -2906,7 +2834,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_draw_state(this, |_, s| {
+        with_state(this, |_, s| {
             s.set_constants(true, slot, items(values, count), offset)
         });
     }
@@ -2918,7 +2846,7 @@ mod state {
         offset: u32,
     ) {
         let _zone = larp_tracy::zone_fine!("list: constants");
-        with_draw_state(this, |_, s| {
+        with_state(this, |_, s| {
             s.set_constants(false, slot, items(values, count), offset)
         });
     }
@@ -2927,13 +2855,13 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(true, slot, address, false);
-        with_draw_state(this, |_, s| s.set_view(true, slot, address, 0));
+        with_state(this, |_, s| s.set_view(true, slot, address, 0));
     }
     pub(super) extern "system" fn graphics_view(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         #[cfg(feature = "diagnostics")]
         crate::writers::view(false, slot, address, false);
-        with_draw_state(this, |_, s| s.set_view(false, slot, address, 0));
+        with_state(this, |_, s| s.set_view(false, slot, address, 0));
     }
     /// The size the engine's setter stored for a root view bound now on
     /// this thread (`crate::rootsize::bound`; 0: none, and always 0 on a
@@ -2956,27 +2884,27 @@ mod state {
     pub(super) extern "system" fn compute_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, false, slot, address);
-        with_draw_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_srv(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, false, slot, address);
-        with_draw_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn compute_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(true, true, slot, address);
-        with_draw_state(this, |_, s| s.set_view(true, slot, address, size));
+        with_state(this, |_, s| s.set_view(true, slot, address, size));
     }
     pub(super) extern "system" fn graphics_uav(this: This, slot: u32, address: u64) {
         let _zone = larp_tracy::zone_fine!("list: root view");
         let size = root_size(false, true, slot, address);
-        with_draw_state(this, |_, s| s.set_view(false, slot, address, size));
+        with_state(this, |_, s| s.set_view(false, slot, address, size));
     }
     pub(super) extern "system" fn index_buffer(this: This, view: *const IndexView) {
         let _zone = larp_tracy::zone_fine!("list: index buffer");
         // SAFETY: the title passes a view or null.
-        with_draw_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
+        with_state(this, |_, s| s.set_index_buffer(unsafe { view.as_ref() }));
     }
     pub(super) extern "system" fn vertex_buffers(
         this: This,
@@ -2985,7 +2913,7 @@ mod state {
         views: *const VertexView,
     ) {
         let _zone = larp_tracy::zone_fine!("list: vertex buffers");
-        with_draw_state(this, |_, s| {
+        with_state(this, |_, s| {
             if views.is_null() {
                 s.clear_vertex_buffers(start, count);
             } else {
@@ -3037,7 +2965,7 @@ mod state {
         };
         // SAFETY: the title passes a handle or null.
         let depth = unsafe { depth.as_ref() }.copied().unwrap_or(0);
-        with_draw_state(this, |list, s| s.set_targets(list, &handles, depth));
+        with_state(this, |list, s| s.set_targets(list, &handles, depth));
     }
     pub(super) extern "system" fn draw(
         this: This,
@@ -3049,7 +2977,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::maybe_cut(this, 4);
-        with_draw_state(this, |list, s| {
+        with_state(this, |list, s| {
             s.draw(list, vertices, instances, first, first_instance)
         });
     }
@@ -3075,8 +3003,7 @@ mod state {
             ONCE.call_once(|| tracing::warn!(x, y, z, "mesh dispatches: one with y or z groups; only x is run (said once)"));
         }
         super::maybe_cut(this, super::list_cut_mesh());
-        super::mesh_draw(this, Some(x));
-        super::with_mesh_state(this, |list, ahead, s| s.dispatch_mesh(list, ahead, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     /// `DispatchMeshX(x, flags, indirect arguments, payload)`.
     /// shortcut: dispatches whose group count is in GPU memory (indirect)
@@ -3096,8 +3023,7 @@ mod state {
             return;
         }
         super::maybe_cut(this, super::list_cut_mesh());
-        super::mesh_draw(this, Some(x));
-        super::with_mesh_state(this, |list, ahead, s| s.dispatch_mesh(list, ahead, x));
+        with_state(this, |list, s| s.dispatch_mesh(list, x));
     }
     pub(super) extern "system" fn draw_indexed(
         this: This,
@@ -3110,7 +3036,7 @@ mod state {
         let _zone = larp_tracy::zone_fine!("list: draw");
         super::count_draw();
         super::maybe_cut(this, 4);
-        with_draw_state(this, |list, s| {
+        with_state(this, |list, s| {
             s.draw_indexed(list, indices, instances, first, base, first_instance)
         });
     }
@@ -3192,13 +3118,7 @@ extern "system" fn execute_indirect(
         const MESH: u32 = 10;
         let kind = if *kind == DISPATCH_SINGLE { DISPATCH } else { *kind };
         maybe_cut(this, if kind == MESH { list_cut_mesh() } else { 4 });
-        if kind == MESH {
-            mesh_draw(this, None);
-        }
-        with_draw_state(this, |list, s| {
-            if kind == DISPATCH {
-                list.breaks_mesh_run();
-            }
+        with_state(this, |list, s| {
             outcome = s.execute_indirect(list, (kind, stride, max), address, counter);
             // Match direct draws: zero-pixel quad-masked indirect draws are
             // neither recorded nor dropped, so they do not update occlusion queries.
@@ -3757,8 +3677,6 @@ static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
-mod mesh_run_tests;
-#[cfg(test)]
 mod wait_tests;
 
 /// A copy of a subresource past the texture's last must not be recorded:
@@ -3793,11 +3711,13 @@ mod copy_bracket_tests {
     #[test]
     fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
         assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
-        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+        // (The common layout holds a copy's read with enhanced barriers alone.)
+        let old = crate::barriers::legacy::on();
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON].into_iter().take(if old { 1 } else { 2 }) {
             assert!(holds(layout, ACCESS_COPY_SOURCE));
             assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Unbracketed));
         }
-        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON].into_iter().take(if old { 3 } else { 2 }) {
             assert!(!holds(layout, ACCESS_COPY_SOURCE));
             assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
         }
@@ -3824,7 +3744,6 @@ mod pix_table_tests {
             host: Some(host),
             state: Default::default(),
             earlier: Vec::new(),
-            ahead: None,
             gate: Vec::new(),
             taken: std::sync::atomic::AtomicBool::new(false),
             worked: std::sync::atomic::AtomicBool::new(false),

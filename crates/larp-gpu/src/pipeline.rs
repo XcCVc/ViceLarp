@@ -503,12 +503,6 @@ pub(crate) fn quad_mask_stage(first: &Shader, fallback: bool) -> Option<Arc<Shad
             return None;
         }
     };
-    Some(layer_stage("pixel", format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }), host))
-}
-
-/// A stage of the layer's own, which reads nothing of the title's and stores nothing. Its
-/// `hash` is not a program's: nothing is found by it.
-fn layer_stage(stage: &'static str, hash: String, host: larp_shader::emit::HostShader) -> Arc<Shader> {
     let translated = OnceLock::new();
     let _ = translated.set(Some(Translated {
         host,
@@ -521,10 +515,11 @@ fn layer_stage(stage: &'static str, hash: String, host: larp_shader::emit::HostS
         diag: None,
         replaced: false,
     }));
-    Arc::new(Shader {
-        stage,
+    Some(Arc::new(Shader {
+        stage: "pixel",
         cull: false,
-        hash,
+        // (not a program's hash: nothing is found by it)
+        hash: format!("{}-quad-mask{}", first.hash, if fallback { "-fallback" } else { "" }),
         blake3: [0; 32],
         container: Arc::from([]),
         translated,
@@ -533,7 +528,7 @@ fn layer_stage(stage: &'static str, hash: String, host: larp_shader::emit::HostS
         replace_identity: OnceLock::new(),
         unreplaced: OnceLock::new(),
         unreplaced_quad: OnceLock::new(),
-    })
+    }))
 }
 
 /// For a program that does not translate, what its replacement binds when
