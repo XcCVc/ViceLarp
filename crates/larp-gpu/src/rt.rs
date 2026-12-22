@@ -3619,6 +3619,8 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     // The bottom levels alive and where their table and offsets are for the pass: every top level
     // of the call reads the same ones (its bottom levels are recorded before, [`build_runs`]).
     let mut placed: Option<(Arc<Holds>, u64, u64)> = None;
+    // The instance arrays written since the last barrier of these passes.
+    let mut arrays_written: Vec<u64> = Vec::new();
     for (k, job) in jobs.iter_mut().enumerate() {
         // (an empty top level has its array too: a list recorded while it was empty binds it, and
         // may run after a build with instances)
@@ -3666,8 +3668,11 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             );
             l.list.SetComputeRootUnorderedAccessView(6, array_gpu);
             // The array and counts may be written again in place: order writes into
-            // `ready.copies.pool` and `ready.counts` without a global UAV barrier.
-            l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            // `ready.copies.pool` and `ready.counts` without a global UAV barrier, once for the
+            // call's passes, which write arrays of their own (the counts are added to atomically).
+            if orders_arrays(&mut arrays_written, array.at) {
+                l.list.ResourceBarrier(&[uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)]);
+            }
             l.list.Dispatch(job.count.div_ceil(64), 1, 1);
         }
         l.keep(&ready.counts);
@@ -3676,19 +3681,25 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         tables.push((k, (out.clone(), holds)));
         written.push(out);
     }
-    if !written.is_empty() {
-        let mut barriers = Vec::with_capacity(written.len() + 2);
-        barriers.push(uav_barrier_for(&ready.copies.pool));
-        barriers.push(uav_barrier_for(&ready.counts));
+    for w in &written {
+        l.keep(w);
+    }
+    // What the passes wrote becomes what the builds read in the one barrier before the builds:
+    // nothing recorded until then reads it.
+    let inputs = |barriers: &mut Vec<D3D12_RESOURCE_BARRIER>| {
         barriers.extend(written.iter().map(|w| {
             transition(w, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)
         }));
-        // SAFETY: an open list, live buffers in unordered access.
-        unsafe { l.list.ResourceBarrier(&barriers) };
-        for w in &written {
-            l.keep(w);
+    };
+    // With no build to come, the arrays written are ordered before what reads them.
+    let no_builds = || {
+        if !written.is_empty() {
+            let mut barriers = vec![uav_barrier_for(&ready.copies.pool), uav_barrier_for(&ready.counts)];
+            inputs(&mut barriers);
+            // SAFETY: an open list, live buffers in unordered access.
+            unsafe { l.list.ResourceBarrier(&barriers) };
         }
-    }
+    };
     // The builds.
     let mut descs = Vec::new();
     // Each build's scratch: the title's (a host address) or a range of the layer's buffer (an
@@ -4011,6 +4022,7 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
         }
     }
     if descs.is_empty() {
+        no_builds();
         return passes;
     }
     // The layer's scratch, for a rehydrate call's builds.
@@ -4024,6 +4036,8 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
             for (_, k, _) in &descs {
                 m.as_mut().and_then(|m| gone(m, jobs[*k].dest));
             }
+            drop(m);
+            no_builds();
             return passes;
         };
         Some(scratch)
@@ -4034,10 +4048,12 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
     // wrote earlier on this list (skinned vertices), and a copy written again in place may
     // have been read by a dispatch before it.
     let mut before = vec![uav_barrier()];
+    inputs(&mut before);
     if let Some(p) = &post {
         before.push(transition(&p.resource, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS));
     }
-    // SAFETY: an open list; the post-build buffer is new, in the common state.
+    // SAFETY: an open list; the passes' outputs are in unordered access, the post-build buffer
+    // is new, in the common state.
     unsafe { l4.ResourceBarrier(&before) };
     l.note_rt_write();
     l.used_pipeline("[layer: host ray-tracing builds]");
@@ -4087,7 +4103,12 @@ fn record_jobs(ready: &Ready, l: &HostList, jobs: &mut [Job], rehydrate: bool) -
                 );
             l4.BuildRaytracingAccelerationStructure(desc, info.as_ref().map(std::slice::from_ref));
         }
-        l4.ResourceBarrier(&[uav_barrier()]);
+        // The structures for whatever reads them, and the sizes for [`give_sizes`]' copies.
+        let mut after = vec![uav_barrier()];
+        after.extend(post.as_ref().map(|p| {
+            transition(&p.resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)
+        }));
+        l4.ResourceBarrier(&after);
     }
     for (dest, resource, gpu, span, holds) in &tops {
         shown_built(l, *dest, resource, *gpu, span, holds);
@@ -4247,7 +4268,7 @@ fn post_build(qwords: u64) -> Option<Arc<PostBuild>> {
 }
 
 /// After the builds of [`record_jobs`] on `l` (their post-build information
-/// written into `post`, in unordered access), each title ask for a compacted size of a
+/// written into `post`, a copy source since), each title ask for a compacted size of a
 /// structure built here is answered: the qword copied from `post` into the host copy of the
 /// title's destination, declared written, so that the layer puts it back into title memory
 /// after the submission, where the title reads it (`gbuf_readback_size_qword_then_alloc_q`,
@@ -4261,16 +4282,6 @@ fn give_sizes(
     descs: &[(D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC, usize, Option<u32>)],
 ) {
     if let Some(post) = post {
-        // SAFETY: an open list; `record_jobs` already ended the build passes
-        // on this list with a UAV barrier, so only the post-build resource transition
-        // to copy source is needed here.
-        unsafe {
-            l.list.ResourceBarrier(&[transition(
-                &post.resource,
-                D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-                D3D12_RESOURCE_STATE_COPY_SOURCE,
-            )]);
-        }
         l.keep(&post.resource);
     }
     let mut post_barriers = PostCopyBarriers::new(uav_barrier);
@@ -4557,6 +4568,18 @@ fn count_instances(described: &[[u32; 16]], table: &[u64], offsets: &[u32]) {
         let n = self::with(&ENDED, |e| unnamed.iter().filter(|a| e.contains_key(a)).count());
         C[C_NAMED_ENDED].fetch_add(n as u64, Ordering::Relaxed);
     }
+}
+
+/// Whether an instance pass that writes the array at `at` needs a barrier before it: the first
+/// of a call (`written` is empty: anything before it on the list may have read or written the
+/// arrays), and one that writes an array again.
+fn orders_arrays(written: &mut Vec<u64>, at: u64) -> bool {
+    let orders = written.is_empty() || written.contains(&at);
+    if orders {
+        written.clear();
+    }
+    written.push(at);
+    orders
 }
 
 #[inline]
@@ -7241,6 +7264,17 @@ mod live_parts_tests {
         assert!(!same_decodes(&kept, &[(0, (0xa000, 12), 63, false, 384), (2, (0xb000, 12), 9, true, 384)]));
         assert!(!same_decodes(&kept, &[(0, (0xa000, 12), 64, true, 384), (2, (0xb000, 12), 9, true, 384)]));
         assert!(!same_decodes(&kept, &decodes[..1]));
+    }
+
+    #[test]
+    fn a_calls_instance_passes_share_a_barrier_until_an_array_is_written_again() {
+        let mut written = Vec::new();
+        assert!(super::orders_arrays(&mut written, 0x1000), "work before the call");
+        assert!(!super::orders_arrays(&mut written, 0x2000));
+        assert!(!super::orders_arrays(&mut written, 0x3000));
+        assert!(super::orders_arrays(&mut written, 0x2000), "written again");
+        assert!(!super::orders_arrays(&mut written, 0x1000), "ordered by that barrier");
+        assert!(super::orders_arrays(&mut written, 0x2000));
     }
 
     #[test]
