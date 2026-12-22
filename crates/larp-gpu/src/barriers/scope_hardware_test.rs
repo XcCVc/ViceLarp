@@ -22,7 +22,7 @@ use crate::host::{Host, HostList, host, transition, wait_test_support};
 use crate::object::{S_OK, This};
 use crate::resource::{self, HostTexture};
 
-struct TitleTexture(IUnknown, Arc<HostTexture>);
+pub(super) struct TitleTexture(IUnknown, pub(super) Arc<HostTexture>);
 
 impl TitleTexture {
     fn new(
@@ -31,12 +31,6 @@ impl TitleTexture {
         mips: u16,
         initial: D3D12_RESOURCE_STATES,
     ) -> Self {
-        let heap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_DEFAULT,
-            CreationNodeMask: 1,
-            VisibleNodeMask: 1,
-            ..Default::default()
-        };
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: 64,
@@ -51,13 +45,24 @@ impl TitleTexture {
             Flags: flags,
             ..Default::default()
         };
+        Self::of(&desc, initial)
+    }
+
+    /// The title's texture of `desc`, made in `initial`.
+    pub(super) fn of(desc: &D3D12_RESOURCE_DESC, initial: D3D12_RESOURCE_STATES) -> Self {
+        let heap = D3D12_HEAP_PROPERTIES {
+            Type: D3D12_HEAP_TYPE_DEFAULT,
+            CreationNodeMask: 1,
+            VisibleNodeMask: 1,
+            ..Default::default()
+        };
         let mut raw = null();
         assert_eq!(
             resource::create_committed(
                 null(),
                 from_ref(&heap).cast(),
                 0,
-                from_ref(&desc).cast(),
+                from_ref(desc).cast(),
                 initial.0 as u32,
                 null(),
                 &resource::PAGEABLE_IIDS[0],
@@ -157,6 +162,18 @@ unsafe extern "system" fn message(
 }
 struct Callback(ID3D12InfoQueue1, u32, &'static AtomicI32);
 impl Callback {
+    /// [`Callback::listen`] for a test that judges what it draws as well:
+    /// without the debug layer, unless `LARP_D3D12_DEBUG` asks for it, that
+    /// alone.
+    fn if_asked(host: &Host, error: &'static AtomicI32) -> Option<Self> {
+        let callback = Self::listen(host, error);
+        assert!(
+            !larp_core::switch::on("LARP_D3D12_DEBUG") || callback.is_some(),
+            "install Windows Graphics Tools for debug validation"
+        );
+        callback
+    }
+
     fn listen(host: &Host, error: &'static AtomicI32) -> Option<Self> {
         let queue = host.device.cast::<ID3D12InfoQueue1>().ok()?;
         error.store(-1, Relaxed);
@@ -189,11 +206,7 @@ fn generated_copyback_scopes_on_hardware() {
     let host = host().expect("D3D12 host with enhanced barriers");
     eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
     static ERROR: AtomicI32 = AtomicI32::new(-1);
-    let callback = Callback::listen(host, &ERROR);
-    assert!(
-        !larp_core::switch::on("LARP_D3D12_DEBUG") || callback.is_some(),
-        "install Windows Graphics Tools for debug validation"
-    );
+    let callback = Callback::if_asked(host, &ERROR);
 
     let [plain, mixed] = std::array::from_fn(|_| {
         TitleTexture::new(
@@ -253,7 +266,15 @@ fn generated_copyback_scopes_on_hardware() {
     let mut expected = [(plain.key(), false, false), (mixed.key(), true, true)];
     expected.sort_unstable();
     assert_eq!(behind.sources, expected);
-    assert_eq!(moved, [mixed.key()]);
+    // Without enhanced barriers the common layout holds no copy, and the
+    // texture in it is taken to one and back as well.
+    let mut taken = vec![mixed.key()];
+    if super::legacy::on() {
+        taken.push(plain.key());
+    }
+    moved.sort_unstable();
+    taken.sort_unstable();
+    assert_eq!(moved, taken);
 
     // Submit the inspected list separately and balance the producer's readback bookkeeping.
     let done: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
@@ -297,14 +318,14 @@ fn read_twin_texel(host: &Host, depth: &TitleTexture) -> u32 {
 }
 
 #[test]
-#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+#[ignore = "requires a D3D12 device; LARP_D3D12_DEBUG=1 has the debug layer judge it too; run in isolation"]
 fn terminal_depth_uav_twin_copy_on_hardware() {
     const CLEAR: f32 = 0.25;
     let host = host().expect("D3D12 host with enhanced barriers");
     eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
     static ERROR: AtomicI32 = AtomicI32::new(-1);
-    let callback = Callback::listen(host, &ERROR)
-        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let callback = Callback::if_asked(host, &ERROR);
+    let assert_clean = || callback.iter().for_each(Callback::assert_clean);
     for (extra_flag, after, inbound) in [
         (
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
@@ -358,17 +379,17 @@ fn terminal_depth_uav_twin_copy_on_hardware() {
             before + u64::from(inbound),
             "inbound copies recorded by the final title barrier (layout {after})"
         );
-        callback.assert_clean();
+        assert_clean();
         list.close();
         host.execute(&[&list]);
-        callback.assert_clean();
+        assert_clean();
         if inbound {
             assert_eq!(
                 read_twin_texel(host, &depth),
                 CLEAR.to_bits(),
                 "depth bits in the native twin"
             );
-            callback.assert_clean();
+            assert_clean();
         }
     }
 }
@@ -419,7 +440,7 @@ impl TitleTexture {
         unsafe { IUnknown::from_raw(raw.cast_mut().cast()) }
     }
 
-    fn entry(&self, from: (u32, u32, u32), to: (u32, u32, u32), flags: u32) -> TextureRecord {
+    pub(super) fn entry(&self, from: (u32, u32, u32), to: (u32, u32, u32), flags: u32) -> TextureRecord {
         TextureRecord {
             sync: [from.0, to.0],
             access: [from.1, to.1],
@@ -582,15 +603,15 @@ fn a_placement_of_the_pool_shares_on_a_full_card_on_hardware() {
 /// With no discard it holds the first one's texels, which shows the two do
 /// share memory here.
 #[test]
-#[ignore = "requires hardware D3D12 enhanced barriers and LARP_D3D12_DEBUG=1; run in isolation"]
+#[ignore = "requires a D3D12 device; LARP_D3D12_DEBUG=1 has the debug layer judge it too; run in isolation"]
 fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
     // Read once, at the first host copy in a pool. (Run in isolation.)
     unsafe { std::env::set_var("LARP_ALIAS_SHARE", "1") };
     let host = host().expect("D3D12 host with enhanced barriers");
     eprintln!("D3D12 adapter: {}", wait_test_support::adapter_name(host));
     static ERROR: AtomicI32 = AtomicI32::new(-1);
-    let callback = Callback::listen(host, &ERROR)
-        .expect("enable LARP_D3D12_DEBUG=1 with Windows Graphics Tools installed");
+    let callback = Callback::if_asked(host, &ERROR);
+    let assert_clean = || callback.iter().for_each(Callback::assert_clean);
     const HALF: usize = 64 << 20;
     // Never given back: the title's memory outlives its resources.
     let room = std::alloc::Layout::from_size_align(2 * HALF, 64 << 10).unwrap();
@@ -713,7 +734,7 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
                 second.entry(NOTHING, to, flags),
             ],
         );
-        callback.assert_clean();
+        assert_clean();
         // What the title writes then stands: a run of texels of the first's.
         title_barriers(&list, &[second.entry(to, COPY_TO, 0)]);
         let written = [0x3Cu8; WRITTEN];
@@ -754,7 +775,7 @@ fn a_pooled_texture_discarded_for_shaders_reads_zero_on_hardware() {
         list.defer_read_back(buffer, texels.as_mut_ptr(), [row, rows, pitch]);
         list.close();
         host.execute(&[&list]);
-        callback.assert_clean();
+        assert_clean();
         assert_eq!(texels[..WRITTEN], written, "{what}: what the title wrote");
         let stale = texels[WRITTEN..].iter().filter(|&&b| b != 0).count();
         eprintln!("{what}: {stale} of {} bytes not zero", texels.len());

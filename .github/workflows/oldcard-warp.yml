@@ -1,5 +1,5 @@
-# The mesh emulation's pictures beside native mesh shaders, on Windows' own software device.
-# Not for the main branch.
+# The legacy barriers' pictures beside the enhanced ones', on Windows' own software device, with
+# the D3D12 debug layer judging the states. Not for the main branch.
 name: Old card on WARP
 on:
   push:
@@ -7,9 +7,9 @@ on:
 permissions:
   contents: read
 jobs:
-  shader:
+  barriers:
     runs-on: windows-latest
-    timeout-minutes: 90
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -17,20 +17,34 @@ jobs:
       - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
         with:
-          shared-key: oldcard-warp
-      - name: Pictures, native and emulated
+          shared-key: oldcard-warp-gpu
+      - name: The debug layer (Graphics Tools)
+        shell: pwsh
+        run: |
+          Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' | Out-String
+          if (-not (Test-Path C:\Windows\System32\d3d12SDKLayers.dll)) { throw 'no debug layer' }
+      - name: Unit tests of the legacy barriers
         shell: bash
-        env:
-          LARP_WARP: "1"
+        run: cargo test --locked -p larp-gpu --lib -- --test-threads=1 barriers::legacy
+      - name: Pictures and the debug layer
+        shell: bash
         run: |
           set -o pipefail
-          cargo test --locked -p larp-shader --lib -- --nocapture --test-threads=1 mesh_vs mesh_cs 2>&1 | tee mesh.txt
-          if grep -qE "skipped|nothing to compare with" mesh.txt; then echo "a picture test compared nothing"; exit 1; fi
-      - name: The source digests
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers.txt
+          grep -q "1 passed;" barriers.txt
+          if grep -q "debug layer: none" barriers.txt; then echo "nothing judged the states"; exit 1; fi
+          [ "$(grep -c 'debug layer: on' barriers.txt)" -eq 2 ]
+      - name: Again with GPU-based validation
+        if: always()
+        continue-on-error: true
         shell: bash
-        run: cargo test --locked -p larp-shader --test source_digests --test sources --test sources_completeness -- --test-threads=1
+        env:
+          LARP_D3D12_GBV: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-gbv.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mesh
-          path: mesh.txt
+          name: barriers
+          path: barriers*.txt
