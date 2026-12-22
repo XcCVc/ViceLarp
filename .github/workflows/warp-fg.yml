@@ -22,15 +22,16 @@ jobs:
         run: cargo test --locked -p larp-gpu --lib --no-run --config "profile.dev.package.larp-gpu.opt-level=1"
       - name: The tests that run in every build
         run: |
-          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg:: dlssfg:: pacing
+          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --nocapture mvfg:: dlssfg:: fgpace:: overlay::
       - name: The table
         shell: bash
         run: |
           mkdir -p out
           set -o pipefail
-          export MVFG_ROWS=720 MVFG_PICTURES="$PWD/out"
-          if [ -f tools/mvfg-before.hlsl ]; then export MVFG_SHADER="$PWD/tools/mvfg-before.hlsl;$PWD/crates/larp-gpu/src/mvfg.hlsl"; fi
+          export MVFG_ROWS=720
           cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --ignored --nocapture the_table_of_generated_pictures | tee out/table.txt
+      - name: The whole suite of the crate
+        run: cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" --no-fail-fast
       - uses: actions/upload-artifact@v4
         if: always()
         with:
