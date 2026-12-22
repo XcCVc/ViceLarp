@@ -48,7 +48,7 @@ The keys map to the order `host.rs` checks them:
 | key | gate | where |
 |---|---|---|
 | `HighestShaderModel` | must be ≥ 6.6 | `emit/host.rs:108` |
-| `EnhancedBarriersSupported` | must be 1 | `host.rs:3281` |
+| `EnhancedBarriersSupported` | must be 1, unless `LARP_ALLOW_NO_RT` is on | `host.rs`, `enhanced_barriers` |
 | `BarycentricsSupported` | refusable, 101 pixel PSOs when 0 | `host.rs:2493` |
 | `MeshShaderTier` | refusable, whole scene when 0 | `host.rs:2509` |
 | `RaytracingTier` | refusable, 45 compute PSOs below 1.1 | `host.rs:2776` |

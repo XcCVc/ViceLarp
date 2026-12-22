@@ -1,5 +1,5 @@
-# The mesh emulation's draws through larp-gpu beside native mesh shaders, on Windows' own software
-# device. Not for the main branch.
+# The legacy barriers' pictures beside the enhanced ones', on Windows' own software device, with
+# the D3D12 debug layer judging the states. Not for the main branch.
 name: Old card on WARP
 on:
   push:
@@ -7,11 +7,9 @@ on:
 permissions:
   contents: read
 jobs:
-  mesh-draws:
+  barriers:
     runs-on: windows-latest
     timeout-minutes: 120
-    env:
-      LARP_WARP: "1"
     steps:
       - uses: actions/checkout@v4
         with:
@@ -20,25 +18,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: oldcard-warp-gpu
-      - name: Draws through the layer, each beside its native picture
-        shell: bash
+      - name: The debug layer (Graphics Tools)
+        shell: pwsh
         run: |
-          set -o pipefail
-          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 draw::meshemu::tests::mesh_draws_give_the_same_picture_with_mesh_shaders_and_without 2>&1 | tee mesh-draws.txt
-          grep -q "1 passed;" mesh-draws.txt
-          grep -q "compared with its own: true" mesh-draws.txt
-          if grep -q "skipped" mesh-draws.txt; then echo "nothing was compared"; exit 1; fi
-          [ "$(grep -c ' texels, picture ' mesh-draws.txt)" -eq 10 ]
-      - name: Keys, gates and sources
+          Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' | Out-String
+          if (-not (Test-Path C:\Windows\System32\d3d12SDKLayers.dll)) { throw 'no debug layer' }
+      - name: Unit tests of the legacy barriers
         if: always()
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked -p larp-gpu --lib -- --test-threads=1 mesh emulat 2>&1 | tee mesh-keys.txt
-          cargo test --locked -p larp-gpu --test pipeline_sources 2>&1 | tee -a mesh-keys.txt
-          cargo test --locked -p larp-shader --test source_digests --test sources --test sources_completeness 2>&1 | tee -a mesh-keys.txt
+          cargo test --locked -p larp-gpu --lib -- --test-threads=1 barriers::legacy 2>&1 | tee barriers-unit.txt
+      - name: Both modes, the debug layer listening
+        if: always()
+        shell: bash
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both.txt
+          tail -4 barriers-both.txt | grep -q "1 passed;"
+          [ "$(grep -c 'listening: yes' barriers-both.txt)" -eq 6 ]
+          [ "$(grep -c 'listened to the end' barriers-both.txt)" -eq 6 ]
+      - name: Both modes, with GPU-based validation
+        if: always()
+        shell: bash
+        env:
+          LARP_D3D12_GBV: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both-gbv.txt
+          tail -4 barriers-both-gbv.txt | grep -q "1 passed;"
+          [ "$(grep -c 'listening: yes' barriers-both-gbv.txt)" -eq 6 ]
+          [ "$(grep -c 'listened to the end' barriers-both-gbv.txt)" -eq 6 ]
+          if grep -q "NOT ON" barriers-both-gbv.txt; then echo "the card's states were not checked"; exit 1; fi
+          grep -q "GPU-based validation of states: on" barriers-both-gbv.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: mesh
-          path: mesh-*.txt
+          name: barriers
+          path: barriers*.txt

@@ -1505,7 +1505,17 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
             .filter_map(|b| host_barrier(list, b))
             .collect();
         // Buffers have host copies, not resources the barrier can name:
-        // a barrier on one waits for every shader write before it.
+        // a barrier on one waits for every shader write before it. Without
+        // enhanced barriers a transition of one is a wait of its own
+        // (`crate::barriers::sync_wait`): that barrier covers unordered
+        // access alone.
+        if crate::barriers::legacy::on()
+            && barriers.iter().any(|b| {
+                b.kind == 0 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
+            })
+        {
+            crate::barriers::sync_wait(list);
+        }
         if barriers.iter().any(|b| {
             b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
         }) {
@@ -3684,11 +3694,13 @@ mod copy_bracket_tests {
     #[test]
     fn copy_bracket_separates_held_and_unheld_layouts_from_invalid() {
         assert!(matches!(copy_bracket(None), CopyBracket::Invalid));
-        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON] {
+        // (The common layout holds a copy's read with enhanced barriers alone.)
+        let old = crate::barriers::legacy::on();
+        for layout in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON].into_iter().take(if old { 1 } else { 2 }) {
             assert!(holds(layout, ACCESS_COPY_SOURCE));
             assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Unbracketed));
         }
-        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS] {
+        for layout in [LAYOUT_COPY_DEST, LAYOUT_UNORDERED_ACCESS, LAYOUT_COMMON].into_iter().take(if old { 3 } else { 2 }) {
             assert!(!holds(layout, ACCESS_COPY_SOURCE));
             assert!(matches!(copy_bracket(Some(layout)), CopyBracket::Around(l) if l == layout));
         }
