@@ -206,7 +206,7 @@ impl Between {
 /// first frame came before) the move since, `now`: a turn under way goes on much as it went. Taken for a camera that
 /// stood still, the whole move of the picture was each thing's own, and was added to the camera's again.
 fn move_before(known: Option<[[f32; 4]; 3]>, now: Between) -> [[f32; 4]; 3] {
-    { let _ = now; known.unwrap_or(Between::STILL.to_before) }
+    known.unwrap_or(now.to_before)
 }
 
 /// What one generation is given.
@@ -681,7 +681,7 @@ impl Context {
             // may be of another size.)
             dispatch(PREP, tables[0], &base, [0, 1].map(|i| base.rsz[i].max(base.rsz_a[i])));
             if !anew {
-                dispatch(STILL, tables[0], &base, f.size);
+                dispatch(STILL, tables[0], &base, f.size.map(|s| s + 8));
             }
             for (k, &table) in tables.iter().enumerate().take(if anew { 0 } else { count }) {
                 let mut c = base;
