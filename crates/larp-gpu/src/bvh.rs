@@ -32,11 +32,25 @@ pub(crate) fn hooked() -> bool {
 
 /// Reads a `T` of title memory at `at` (any title address); None if it is
 /// not readable.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
+///
+/// What a structure call reads is what the title hands it: its descriptions
+/// and lists (on the calling thread's stack or in a heap of the title's), the
+/// arena object and its functions' table. They are read in place
+/// ([`crate::safecopy::copy_known`], a fault gives the kernel's answer): a
+/// read of 4 or 8 bytes through the kernel is a system call, and a build of
+/// one geometry reads 25 such values, each geometry more another 10. A range the card owns goes through
+/// [`crate::host::read_into`], which counts it.
+#[track_caller]
+pub(crate) fn read<T: Copy + Default>(at: u64) -> Option<T> {
     if at == 0 {
         return None;
     }
     let mut v = T::default();
+    if !crate::regions::touches_taken(at as usize, size_of::<T>())
+        && crate::safecopy::copy_known(at as *const u8, (&raw mut v).cast::<u8>(), size_of::<T>())
+    {
+        return Some(v);
+    }
     // SAFETY: `v` is plain data of that many bytes.
     let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
     crate::host::read_into(at as *const u8, bytes).then_some(v)

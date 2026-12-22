@@ -108,6 +108,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR, s};
 
 use crate::askwhy::{Ask, Who};
+use crate::bvh::read;
 use crate::host::{HostList, host, transition};
 use crate::sparse::{Class, Span, Sparse};
 
@@ -2220,17 +2221,6 @@ pub(crate) fn walks_unbuilt(hash: &str) {
 static UNBUILT: Mutex<Vec<(String, u64)>> = Mutex::new(Vec::new());
 
 // ---- the hooks ----
-
-/// Reads a `T` of title memory.
-fn read<T: Copy + Default>(at: u64) -> Option<T> {
-    if at == 0 {
-        return None;
-    }
-    let mut v = T::default();
-    // SAFETY: `v` is plain data of that many bytes.
-    let bytes = unsafe { std::slice::from_raw_parts_mut((&raw mut v).cast::<u8>(), size_of::<T>()) };
-    crate::host::read_into(at as *const u8, bytes).then_some(v)
-}
 
 /// One structure of a call, as the host builds it.
 #[derive(Default)]
@@ -7756,5 +7746,92 @@ mod give_sizes_barrier_tests {
         assert_eq!(calls, 256);
         let expected: Vec<usize> = (0..256).map(|k| k * 10).collect();
         assert_eq!(barriers.as_slice(), expected.as_slice());
+    }
+}
+
+#[cfg(test)]
+mod title_read_tests {
+    use super::{Header, describe, header, post_asks, read};
+    use crate::host::KERNEL_READS;
+
+    /// The 80-byte build description at `d` (destination, inputs, source, scratch, its list of
+    /// post-build asks) with one triangle geometry, as the title lays them out.
+    struct Call {
+        build: [u64; 10],
+        geometry: [u64; 7],
+        post: [u64; 2],
+    }
+
+    fn call() -> Box<Call> {
+        let mut c = Box::new(Call { build: [0; 10], geometry: [0; 7], post: [0x7000, 0] });
+        // type 0, flags 0; transform; index format 57 and vertex format 6; 36 indices, 24
+        // vertices; index buffer, vertex buffer, stride
+        c.geometry = [1 << 32, 0, 57 | 6 << 32, 36 | 24 << 32, 0x2000, 0x3000, 12];
+        let geometry = c.geometry.as_ptr() as u64;
+        let post = c.post.as_ptr() as u64;
+        // dest; type 1, flags 5; count 1, layout 0; pointer; source; scratch; one ask at post
+        c.build = [0x1000, 1 | 5 << 32, 1, geometry, 0, 0x4000, 1, post, 0, 0];
+        c
+    }
+
+    fn read_call(c: &Call) -> (Header, Vec<u64>, u32) {
+        let d = c.build.as_ptr() as u64;
+        let posts = post_asks(d);
+        let h = header(d + 8).ok().expect("a readable header");
+        let g = describe(h.descs, 0x8000).ok().expect("a readable geometry");
+        (h, posts, g.indices + g.vertices)
+    }
+
+    #[test]
+    fn a_build_call_is_read_without_the_kernel() {
+        let c = call();
+        let before = KERNEL_READS.get();
+        let (h, posts, counts) = read_call(&c);
+        assert_eq!((h.top, h.flags, h.count, h.descs), (false, 5, 1, c.geometry.as_ptr() as u64));
+        assert_eq!((posts, counts), (vec![0x7000], 60));
+        assert_eq!(KERNEL_READS.get(), before, "a description went through the kernel");
+    }
+
+    /// What cannot be read is asked of the kernel, whose answer stands.
+    #[test]
+    fn an_address_that_is_no_memory_reads_as_none() {
+        let before = KERNEL_READS.get();
+        assert!(read::<u64>(0).is_none());
+        assert_eq!(KERNEL_READS.get(), before);
+        assert!(read::<u64>(0x10).is_none());
+        assert!(read::<[u32; 12]>(0x7FFF_FFFF_0000).is_none());
+        assert!(KERNEL_READS.get() > before);
+    }
+
+    /// `cargo test --release -p larp-gpu --lib title_read_tests -- --ignored --nocapture`: a
+    /// build call's descriptions read in place and through the kernel.
+    #[test]
+    #[ignore = "a benchmark"]
+    fn benchmark_a_build_calls_reads() {
+        const CALLS: u32 = 20_000;
+        let c = call();
+        let began = std::time::Instant::now();
+        for _ in 0..CALLS {
+            std::hint::black_box(read_call(std::hint::black_box(&c)));
+        }
+        let in_place = began.elapsed();
+        // The same fields, each read as before: 2 and 2 of the asks, 5 of the header, 10 of
+        // the geometry.
+        let d = c.build.as_ptr() as *const u8;
+        let began = std::time::Instant::now();
+        for _ in 0..CALLS {
+            for field in 0..19 {
+                let mut v = [0u8; 4];
+                let at = d.wrapping_add(field * 4);
+                assert!(crate::host::read_into(std::hint::black_box(at), &mut v));
+                std::hint::black_box(v);
+            }
+        }
+        let kernel = began.elapsed();
+        println!(
+            "a build call's 19 fields: {:.0} ns in place, {:.0} ns through the kernel",
+            in_place.as_nanos() as f64 / f64::from(CALLS),
+            kernel.as_nanos() as f64 / f64::from(CALLS)
+        );
     }
 }
