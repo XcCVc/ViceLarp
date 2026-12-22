@@ -681,6 +681,7 @@ impl Context {
             // may be of another size.)
             dispatch(PREP, tables[0], &base, [0, 1].map(|i| base.rsz[i].max(base.rsz_a[i])));
             if !anew {
+                // (A group more each way: they lie round the picture's middle.)
                 dispatch(STILL, tables[0], &base, f.size.map(|s| s + 8));
             }
             for (k, &table) in tables.iter().enumerate().take(if anew { 0 } else { count }) {

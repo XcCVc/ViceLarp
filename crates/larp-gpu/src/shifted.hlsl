@@ -364,6 +364,8 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
         go = 0u;
     }
     GroupMemoryBarrierWithGroupSync();
+    // (The groups lie round the picture's middle, one of them on it: a sight's dot there is a few pixels, which four
+    // groups would share. So they begin up to a group before the picture.)
     const int2 p = int2(id.xy) + int2((osz / 2u + 4u) % 8u) - 8;
     const bool there = p.x >= 0 && p.y >= 0 && p.x < int(osz.x) && p.y < int(osz.y);
     uint is_ = 0u; // 1: stands still, 2: may
