@@ -593,6 +593,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     unsafe { host.device.GetDeviceRemovedReason() }.expect("the device");
     crate::submitzones::report(measured as f64);
     crate::submitzones::texture_report(measured as f64);
+    let settles = crate::shadow::MERGE_SETTLES.each_ref().map(|n| n.swap(0, Relaxed));
+    eprintln!("HEAVY {kind} settles for the title's bytes under shader writes: not watched, not said, no snapshot, too many: {settles:?}");
     eprintln!("HEAVY {kind} | microseconds:            median       p99      most");
     eprintln!("HEAVY {kind} | the whole frame      {}", whole.say());
     eprintln!("HEAVY {kind} | recorded and sent    {}", drawn.say());
