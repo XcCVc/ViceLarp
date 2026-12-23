@@ -924,6 +924,24 @@ fn a_second_with_a_freeze_in_it_is_not_the_runs_usual() {
 }
 
 #[test]
+fn the_run_as_it_usually_goes_is_the_worlds_quick_seconds() {
+    let mut run = Played::new();
+    run.play(5.0, 12_500, &[(Counter::Draws, 30)]);
+    assert_eq!(run.rec.usual_now(), None, "a menu");
+    run.play(20.0, 20_000, &[WORLD]);
+    let now = run.rec.usual_now().expect("the world at 50 fps");
+    assert!((19_000..=21_000).contains(&now.us), "{now:?}");
+    assert!((17_000..=20_100).contains(&now.played_ms), "{now:?}");
+    assert!((23_000..=25_100).contains(&now.at_ms), "{now:?}");
+    run.play(10.0, 66_600, &[WORLD]);
+    assert_eq!(run.rec.usual_now(), None, "a slow stretch");
+    run.play(5.0, 20_000, &[WORLD]);
+    let later = run.rec.usual_now().expect("the world again");
+    // (The second the rate came back in may count on either side.)
+    assert!((3_000..=6_100).contains(&(later.played_ms - now.played_ms)), "{later:?}");
+}
+
+#[test]
 fn slow_lines_are_read_leniently() {
     let read = parse(
         "version=1\nslow_stretches=2\nslow_ms=oops\nslow=from_ms=1000|frames=60|at_ms=5000|us=66600|draws=4000|new=1\n\

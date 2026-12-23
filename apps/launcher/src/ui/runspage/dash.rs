@@ -229,6 +229,13 @@ impl App {
             });
         }
 
+        // What the graphics card did in its frames, where it timed some.
+        let timed = if newest { self.card_samples_of(run) } else { Vec::new() };
+        let picked = cardbar::picked(&timed);
+        if !picked.is_empty() {
+            gw::card_with(ui, "Graphics card", |_| {}, |ui| cardbar::body(ui, &picked));
+        }
+
         // What changed against the other run: whether the two compare, and
         // the switches that differ; the other run can be picked.
         gw::card_with(ui, "What changed", |ui| {
@@ -268,7 +275,7 @@ impl App {
         if newest {
             let items = advice::advise_on(run, against, found.map(|f| &f.times), self.refresh_hz);
             let items = crate::buildwatch::told(items, kept, &self.settings.mod_runs);
-            let items = stuttermap::told(items, &read, kept, run, &self.found_slow_times());
+            let items = stuttermap::told(items, &read, kept, run, &timed);
             if !items.is_empty() {
                 gw::card_with(ui, "What to try next", |_| {}, |ui| {
                     if let Some(apply) = glassview::advice_rows(ui, &items, &self.settings) {

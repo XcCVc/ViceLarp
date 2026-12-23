@@ -1,8 +1,8 @@
 //! Where the card's time goes: as zones in the profiler (builds that are
 //! its client, `larp_tracy::ON`), and in any build with
 //! `LARP_CARD_TIMES` set as sums by what ran, printed with the frame
-//! line ([`report`]). Without it, the same sums over some frames of a
-//! stretch the card holds at a low frame rate ([`slow`]). Nothing otherwise.
+//! line ([`report`]). Without it, the same sums over a few frames of the
+//! run, once in a while ([`samples`]). Nothing otherwise.
 //!
 //! A host list recorded while a profiler is connected, or with the sums
 //! on, takes a timestamp
@@ -96,14 +96,14 @@
 //! close in [`PROBE_EVERY`] reads its timestamps back twice with a
 //! timestamp between, and the report scales what the first took.
 
-mod slow;
+mod samples;
 
-pub(crate) use slow::look as slow_look;
+pub(crate) use samples::look as sample_look;
 
 use crate::host::HostList;
 use std::borrow::Cow;
 use std::cell::{Cell, RefCell};
-use std::sync::atomic::{AtomicU8, AtomicU16, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Graphics::Direct3D12::{
     D3D12_HEAP_FLAG_NONE, D3D12_HEAP_PROPERTIES, D3D12_HEAP_TYPE_READBACK, D3D12_QUERY_HEAP_DESC,
@@ -133,12 +133,14 @@ static WORD: AtomicU8 = AtomicU8::new(0);
 const READ: u8 = 1;
 /// It is on: the whole run is timed, with everything [`report`] says.
 const ASKED: u8 = 2;
-/// It is off by name: a slow stretch is not timed either.
+/// It is off by name: no sample is taken either.
 const NEVER: u8 = 4;
-/// A slow stretch's frames are timed now ([`slow`]).
-const SLOW: u8 = 8;
+/// A sample's frames are timed now ([`samples`]).
+const SAMPLED: u8 = 8;
 /// One was or is: lists may hold marks of it, on their way or left over.
 const LEFT: u8 = 16;
+/// One comes: lists taken into use are given their heaps.
+const READY: u8 = 32;
 
 #[inline(always)]
 fn word() -> u8 {
@@ -167,10 +169,10 @@ pub(crate) fn times() -> bool {
 }
 
 /// Whether lists' time is summed by what ran now: the whole run's, or a
-/// slow stretch's.
+/// sample's.
 #[inline(always)]
 fn summing() -> bool {
-    word() & (ASKED | SLOW) != 0
+    word() & (ASKED | SAMPLED) != 0
 }
 
 /// Whether lists take timestamps now.
@@ -179,11 +181,10 @@ pub fn on() -> bool {
     larp_tracy::ON || summing()
 }
 
-/// Whether a list may hold timestamps: [`on`], and from a slow stretch's
-/// frames on.
+/// Whether a list may hold timestamps: [`on`], and from the first sample on.
 #[inline(always)]
 pub(crate) fn may_hold() -> bool {
-    larp_tracy::ON || word() & (ASKED | SLOW | LEFT) != 0
+    larp_tracy::ON || word() & (ASKED | LEFT) != 0
 }
 
 /// Whether a draw is marked by its pipeline and not by its targets.
@@ -197,7 +198,7 @@ pub(crate) fn draws_by_pipeline() -> bool {
 fn limit() -> usize {
     match word() {
         w if w & ASKED != 0 => 4095,
-        w if w & SLOW != 0 => slow::MARKS_LEAST,
+        w if w & SAMPLED != 0 => samples::MARKS_LEAST,
         _ => 255,
     }
 }
@@ -217,7 +218,7 @@ pub(crate) fn frame() {
     if w & ASKED != 0 {
         FRAMES.fetch_add(1, Ordering::Relaxed);
     } else if w & LEFT != 0 {
-        slow::frame();
+        samples::frame();
     }
 }
 
@@ -294,6 +295,7 @@ impl OnList {
         let mut m = self.marks();
         m.marks.clear();
         (m.on, m.closed, m.probed) = (false, 0, false);
+        samples::heap_of(&mut m.stamps);
     }
 }
 
@@ -390,7 +392,7 @@ fn stamps(count: u32) -> Option<Stamps> {
         }
     }
     crate::hostmem::committed(crate::hostmem::Pool::Diagnostics, &readback, back.as_ref()?);
-    slow::stamps_made(began.elapsed());
+    samples::stamps_made(began.elapsed());
     Some(Stamps { heap: heap?, back: back?, at: at.cast(), count })
 }
 

@@ -47,7 +47,7 @@
 
 mod slow;
 
-pub use slow::{KEPT as SLOWS_KEPT, SLOW_US, Slow, slow_words};
+pub use slow::{KEPT as SLOWS_KEPT, SLOW_US, Slow, Usual, slow_words};
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -1389,6 +1389,11 @@ impl Recorder {
         self.slows.lock().unwrap_or_else(|e| e.into_inner()).under_way()
     }
 
+    /// The last second, if it was one of the world at no low rate.
+    pub fn usual_now(&self) -> Option<Usual> {
+        self.slows.lock().unwrap_or_else(|e| e.into_inner()).usual_now()
+    }
+
     /// A look by the watching thread, `since` after the title's first
     /// present: once no frame was presented for [`WATCH_FROM_US`], notes the
     /// waits `waits` finds the layer's threads in. Returns the freeze under
@@ -1512,6 +1517,11 @@ pub(crate) fn frame(since: Duration, us: u32) {
 /// once a second.
 pub fn slow_now() -> Option<Slow> {
     RUN.slow_now()
+}
+
+/// This run's last second, if it went as usual ([`Recorder::usual_now`]).
+pub fn usual_now() -> Option<Usual> {
+    RUN.usual_now()
 }
 
 /// A look by the thread that watches for stalls (`larp_gpu::stall`, every

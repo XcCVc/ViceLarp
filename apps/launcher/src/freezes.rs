@@ -15,7 +15,7 @@ use std::time::{Duration, Instant};
 use larp_core::hitches::{Cause, Mark, Report, Slow, State, classify};
 
 use crate::advice::{Advice, Apply, Tone};
-use crate::cardtimes::{self, CardTimes, SlowTimes};
+use crate::cardtimes::{self, CardTimes, Of, Sample};
 
 /// The file is read again no sooner than this after the last read.
 const EVERY: Duration = Duration::from_secs(3);
@@ -125,12 +125,12 @@ pub fn bad_slow(slows: &[Slow]) -> Option<&Slow> {
 /// the wait has no cause to act on, the next run can be timed; a run that
 /// was (`timed`) has the figures for a report, and so has a stretch the run
 /// timed by itself (`times`), whose heaviest work is said.
-pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool, times: &[SlowTimes]) -> Vec<Advice> {
+pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool, times: &[Sample]) -> Vec<Advice> {
     let Some(slow) = bad_slow(slows) else {
         return items;
     };
     let cause = classify(&slow.mean).cause;
-    let work = times.iter().find(|t| t.from_s == slow.from_ms / 1000).and_then(|t| heaviest(slow, &t.times));
+    let work = times.iter().find(|t| t.of == Of::Slow && t.from_s == slow.from_ms / 1000).and_then(|t| heaviest(slow, &t.times));
     let (next, apply) = match (to_time(cause), work, timed) {
         (true, Some(work), _) => (format!("{work} Send it with Tools, Help, Make a report."), None),
         (true, None, false) => (
@@ -582,7 +582,7 @@ mod tests {
         // The stretch timed itself: what was heaviest, and nothing to play again.
         let entry = |name: &str, ms| Entry { name: name.into(), ms, stretches: None, longest_ms: None };
         let heavy = vec![entry("draws: vertex 1 + pixel 2", 30.2), entry("compute 3", 11.0), entry("layer: FSR upscaling", 8.4)];
-        let times = |from_s| SlowTimes { from_s, times: CardTimes { graphics: Some((52.0, 3)), heaviest: heavy.clone(), ..CardTimes::default() } };
+        let times = |from_s| Sample { of: Of::Slow, from_s, fps: 15.0, times: CardTimes { graphics: Some((52.0, 3)), heaviest: heavy.clone(), ..CardTimes::default() } };
         let out = told(given(), &chase, false, &[times(20), times(751)]);
         assert_eq!(
             out[0].why,
