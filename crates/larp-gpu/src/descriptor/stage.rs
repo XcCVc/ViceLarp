@@ -632,19 +632,24 @@ fn region_changes(region: u64) -> &'static AtomicU32 {
 /// is what `find` gives while it still is. A buffer that holds the ask holds
 /// its address, so every change of what answers it meets the address's region.
 /// (Two counts that only grow: the pair is the same only if neither moved.)
+///
+/// Acquire: pairs with the Release adds in [`stamp_changed`]. A thread that
+/// sees a change's count, or that anything told the change is over, sees the
+/// change in the table.
 pub(crate) fn stamp(address: u64) -> u64 {
-    u64::from(WIDE_CHANGES.load(SeqCst)) << 32 | u64::from(region_changes(address / REGION_BYTES).load(SeqCst))
+    u64::from(WIDE_CHANGES.load(Acquire)) << 32 | u64::from(region_changes(address / REGION_BYTES).load(Acquire))
 }
 
-/// Counts a change of `[start, end)` for [`stamp`].
+/// Counts a change of `[start, end)` for [`stamp`]. Release: pairs with the
+/// Acquire loads there.
 fn stamp_changed(start: u64, end: u64) {
     let (first, last) = (start / REGION_BYTES, (end - 1) / REGION_BYTES);
     if last - first >= REGIONS_TOLD {
-        WIDE_CHANGES.fetch_add(1, SeqCst);
+        WIDE_CHANGES.fetch_add(1, Release);
         return;
     }
     for region in first..=last {
-        region_changes(region).fetch_add(1, SeqCst);
+        region_changes(region).fetch_add(1, Release);
     }
 }
 

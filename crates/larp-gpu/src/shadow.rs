@@ -4254,6 +4254,36 @@ thread_local! {
     static THREAD_ANSWERS: std::cell::RefCell<Answers<Shadow>> = const { std::cell::RefCell::new(Answers::new()) };
 }
 
+/// One ask of a thread for the copy that holds `[address, end)`: begun, then
+/// answered by what the thread keeps ([`Asking::kept`]) or by the table and
+/// kept ([`Asking::keep`]), in that order.
+///
+/// A copy whose buffer was let go, moved or replaced before the ask began is
+/// never given, whichever thread did that: the change moved the stamp before
+/// it was over, and the ask begins with the stamp. The stamp is read before
+/// the table is, too: an answer that a change passes while it is being
+/// looked for is kept with the stamp from before the change, and never given.
+struct Asking {
+    address: u64,
+    end: u64,
+    stamp: u64,
+}
+
+impl Asking {
+    fn begin(address: u64, end: u64, stamp: impl FnOnce(u64) -> u64) -> Self {
+        Asking { address, end, stamp: stamp(address) }
+    }
+
+    fn kept<T>(&self, answers: &std::cell::RefCell<Answers<T>>) -> Option<Arc<T>> {
+        answers.borrow().get(self.address, self.end, self.stamp)
+    }
+
+    /// Keeps `copy`, which the table gave since the ask began.
+    fn keep<T>(&self, answers: &std::cell::RefCell<Answers<T>>, copy: &Arc<T>) {
+        answers.borrow_mut().keep(self.address, self.end, self.stamp, copy);
+    }
+}
+
 /// How the layer registers a title buffer (`crate::wcheap::registering`).
 pub(crate) enum Registered {
     /// Mirrored, as any title memory.
@@ -4881,12 +4911,11 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
         return Some(Found::Kept(copy));
     }
     // A title buffer's copy the thread found before, with nothing changed
-    // where it lies since. (Read before the lookup: a change it does not see
-    // moves the stamp after.)
-    let stamp = crate::descriptor::stage::stamp(address);
-    if let Some(copy) = THREAD_ANSWERS.with_borrow(|a| a.get(address, end, stamp)) {
+    // where it lies since.
+    let asking = Asking::begin(address, end, crate::descriptor::stage::stamp);
+    if let Some(copy) = THREAD_ANSWERS.with(|a| asking.kept(a)) {
         #[cfg(feature = "diagnostics")]
-        answers_check(address, len, end, stamp, &copy);
+        answers_check(address, len, end, asking.stamp, &copy);
         note_small(&copy);
         return Some(Found::Shared(copy));
     }
@@ -4900,7 +4929,7 @@ pub(crate) fn found(address: u64, len: u64) -> Option<Found> {
     });
     let copy = lookup(address, len, end)?;
     if !copy.window && !copy.fed {
-        THREAD_ANSWERS.with_borrow_mut(|a| a.keep(address, end, stamp, &copy));
+        THREAD_ANSWERS.with(|a| asking.keep(a, &copy));
     }
     Some(Found::Shared(copy))
 }
@@ -5970,6 +5999,153 @@ mod tests {
         keep(&mut answers);
         drop(copy);
         assert!(!get(&answers), "its copy is gone");
+    }
+
+    /// What a thread that keeps answers is given while another lets buffers go, moves and
+    /// replaces them: never one whose buffer was gone before the ask began, and what the table
+    /// gives once the other is done.
+    #[test]
+    fn no_kept_answer_outlives_its_buffer_whichever_thread_lets_it_go() {
+        use crate::descriptor::stage::{changed, stamp};
+        const AT: u64 = 0x7C_0000_0000;
+        const PLACES: u64 = 24;
+        /// A buffer's copy, and when its buffer was gone (0: it is not).
+        struct Copy {
+            gone: AtomicU64,
+        }
+        type Table = std::sync::RwLock<BTreeMap<(u64, usize), (u64, Arc<Copy>)>>;
+        let table = Table::default();
+        // Goes up by one as each buffer is gone.
+        let clock = AtomicU64::new(1);
+        let copies = Mutex::new(Vec::<Arc<Copy>>::new());
+        let over = std::sync::atomic::AtomicBool::new(false);
+        let look = |address: u64, end: u64| {
+            table.read().unwrap().range(..=(address, usize::MAX)).rev().find(|(_, b)| b.0 >= end).map(|(_, b)| b.1.clone())
+        };
+        let put = |start: u64, resource: usize, len: u64| {
+            let copy = Arc::new(Copy { gone: AtomicU64::new(0) });
+            copies.lock().unwrap().push(copy.clone());
+            let mut table = table.write().unwrap();
+            let old = table.insert((start, resource), (start + len, copy));
+            let end = old.as_ref().map_or(0, |o| o.0).max(start + len);
+            changed(start, end);
+            old.map(|o| o.1)
+        };
+        let take = |start: u64, resource: usize| {
+            let mut table = table.write().unwrap();
+            let old = table.remove(&(start, resource));
+            if let Some(old) = &old {
+                changed(start, old.0);
+            }
+            old.map(|o| o.1)
+        };
+        let gone = |old: Option<Arc<Copy>>| {
+            if let Some(old) = old {
+                old.gone.store(clock.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
+            }
+        };
+        let asks: Vec<(u64, u64)> = std::thread::scope(|s| {
+            let askers: Vec<_> = (0..3u64)
+                .map(|n| {
+                    let (clock, over, look) = (&clock, &over, &look);
+                    s.spawn(move || {
+                        let answers = std::cell::RefCell::new(Answers::new());
+                        let (mut kept, mut asked, mut i) = (0u64, 0u64, n);
+                        let mut done = false;
+                        loop {
+                            // Once more over all the places when the other thread is done.
+                            let last = over.load(Ordering::SeqCst);
+                            for _ in 0..PLACES * 2 {
+                                i += 1;
+                                let address = AT + i % PLACES * 0x1_0000 + i / PLACES % 2 * 0x4000;
+                                let end = address + 0x1000;
+                                let before = clock.load(Ordering::SeqCst);
+                                let asking = Asking::begin(address, end, stamp);
+                                let was_kept = asking.kept(&answers);
+                                let answer = was_kept.clone().or_else(|| {
+                                    let copy = look(address, end)?;
+                                    asking.keep(&answers, &copy);
+                                    Some(copy)
+                                });
+                                asked += 1;
+                                kept += u64::from(was_kept.is_some());
+                                if let Some(answer) = &answer {
+                                    let gone = answer.gone.load(Ordering::SeqCst);
+                                    assert!(gone == 0 || gone > before, "{address:#x}: gone at {gone}, asked at {before}");
+                                }
+                                if last {
+                                    let now = look(address, end);
+                                    assert_eq!(answer.map(|a| Arc::as_ptr(&a)), now.map(|a| Arc::as_ptr(&a)), "{address:#x}");
+                                }
+                            }
+                            if done {
+                                return (asked, kept);
+                            }
+                            done = last;
+                        }
+                    })
+                })
+                .collect();
+            let mut random = 0x9E37_79B9_7F4A_7C15u64;
+            for _ in 0..30_000 {
+                random ^= random << 13;
+                random ^= random >> 7;
+                random ^= random << 17;
+                let start = AT + random % PLACES * 0x1_0000;
+                match random >> 32 & 3 {
+                    // Let go, the one below or the one over it.
+                    0 => gone(take(start, (random >> 40 & 1) as usize)),
+                    // Moved: the same object at another place.
+                    1 => {
+                        let resource = (random >> 40 & 1) as usize;
+                        gone(take(start, resource));
+                        gone(put(AT + (random >> 48) % PLACES * 0x1_0000, resource, 0x8000));
+                    }
+                    // Replaced, or made: by one that may hold the places after it, too.
+                    _ => gone(put(start, (random >> 40 & 1) as usize, 0x4000 << (random >> 44 & 3))),
+                }
+            }
+            over.store(true, Ordering::SeqCst);
+            askers.into_iter().map(|a| a.join().unwrap()).collect()
+        });
+        let (asked, kept) = asks.iter().fold((0, 0), |t, a| (t.0 + a.0, t.1 + a.1));
+        assert!(kept > 1000, "{kept} of {asked} answers were kept ones");
+    }
+
+    /// Every order of one ask after another and a buffer replaced by another thread meanwhile.
+    #[test]
+    fn a_replaced_buffer_is_not_answered_in_any_order_of_two_threads() {
+        loom::model(|| {
+            use loom::sync::atomic::AtomicU64;
+            use loom::sync::{Arc, Mutex};
+            // The table's one entry, the count of its changes, and whether the change is over.
+            let shared = Arc::new((Mutex::new(1u32), AtomicU64::new(0), AtomicU64::new(0)));
+            let other = shared.clone();
+            let replacing = loom::thread::spawn(move || {
+                let (table, count, over) = &*other;
+                {
+                    let mut table = table.lock().unwrap();
+                    *table = 2;
+                    // (As `crate::descriptor::stage::changed`: after the change, the table locked.)
+                    count.fetch_add(1, Ordering::Release);
+                }
+                over.store(1, Ordering::Release);
+            });
+            let copies = [std::sync::Arc::new(1u32), std::sync::Arc::new(2u32)];
+            let answers = std::cell::RefCell::new(Answers::new());
+            let (table, count, over) = &*shared;
+            for _ in 0..3 {
+                let was_over = over.load(Ordering::Acquire) == 1;
+                let asking = Asking::begin(0x1000, 0x2000, |_| count.load(Ordering::Acquire));
+                let answer = asking.kept(&answers).unwrap_or_else(|| {
+                    let copy = copies[*table.lock().unwrap() as usize - 1].clone();
+                    asking.keep(&answers, &copy);
+                    copy
+                });
+                assert!(!was_over || *answer == 2, "the old copy after its buffer was replaced");
+            }
+            replacing.join().unwrap();
+        });
     }
 
     /// What `find` gives by the thread's kept answers against the table asked each time, over
