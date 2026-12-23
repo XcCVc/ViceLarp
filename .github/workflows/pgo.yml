@@ -1,0 +1,53 @@
+# Measurements on a Windows runner. Not for the main branch.
+name: Profile-guided build
+on:
+  push:
+    branches: [pgo-dec23]
+permissions:
+  contents: read
+jobs:
+  build:
+    if: contains(github.event.head_commit.message, '[measure]')
+    runs-on: windows-latest
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: Build, count, build with the counts
+        shell: bash
+        run: cp -r .github/perf ../perf && bash ../perf/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: exes
+          path: |
+            exes
+            profiles
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-notes
+          path: "*.txt"
+  measure:
+    needs: build
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [none, tenth, title300]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v4
+        with:
+          name: exes
+      - shell: bash
+        run: ls -l exes && bash .github/perf/rounds.sh ${{ matrix.part }} 7200
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: runs-${{ matrix.part }}
+          path: runs
