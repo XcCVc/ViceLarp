@@ -1106,8 +1106,8 @@ fn shelf_info(v: &Vetted, found: Option<&Entry>, mods: &[modman::ModEntry]) -> V
     }
     put("Licence", v.license.to_owned(), SOFT);
     match lib::need_met(needs, mods) {
-        Some(true) => put("Needs", format!("{}: installed", needs.about().trim_end_matches('.')), GOOD),
-        Some(false) => put("Needs", format!("{}: not installed", needs.about().trim_end_matches('.')), BAD),
+        Some(true) => put("Needs", format!("{}. Installed.", needs.about().trim_end_matches('.')), GOOD),
+        Some(false) => put("Needs", format!("{}. Not installed.", needs.about().trim_end_matches('.')), BAD),
         None => put("Needs", needs.about().to_owned(), SOFT),
     }
     if let Some(e) = found {

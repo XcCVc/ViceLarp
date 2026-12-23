@@ -32,6 +32,14 @@ pub(super) fn run_of(written: u64, kept: &[Run]) -> Option<&Run> {
     kept.iter().rev().find(|r| written > 0 && r.ended > 0 && r.ended.abs_diff(written) <= 600)
 }
 
+/// The slow stretches of `run`, where the file read is of it.
+pub(super) fn slows_of<'a>(read: &'a freezes::Read, kept: &[Run], run: &Run) -> &'a [larp_core::hitches::Slow] {
+    read.map
+        .as_ref()
+        .filter(|m| run_of(m.written, kept).is_some_and(|r| (r.number, r.ended) == (run.number, run.ended)))
+        .map_or(&[], |m| &m.slows)
+}
+
 /// What the tooltip of `m` says.
 fn mark_tip(ui: &mut egui::Ui, m: &Mark) {
     ui.set_max_width(360.0);
@@ -83,7 +91,7 @@ impl App {
                         None,
                     );
                 }
-                Some(map) if map.marks.is_empty() => {
+                Some(map) if map.is_clear() => {
                     let played = if map.played_s > 0 { format!(" in {}", fmt::play_time(map.played_s)) } else { String::new() };
                     rows::empty_state(
                         ui,
@@ -189,6 +197,12 @@ pub(super) fn map_body(ui: &mut egui::Ui, map: &Map, summary: Option<&freezes::S
             &detail,
         );
     }
+    // The stretches the frame rate sank and stayed: the worst few.
+    if let Some(s) = summary {
+        for slow in &s.slows {
+            icon_line(ui, Icon::Warn, slow, g::SODIUM);
+        }
+    }
     let mut notes: Vec<String> = Vec::new();
     match map.coverage {
         Coverage::Every => {}
@@ -208,7 +222,7 @@ pub(super) fn map_body(ui: &mut egui::Ui, map: &Map, summary: Option<&freezes::S
     ui.label(
         RichText::new(
             "Red: a freeze, half a second or more. Amber: a shorter stutter. Faint: at a loading screen or a menu. \
-             Hover a mark for what happened; each one is in logs\\freezes.txt.",
+             Shaded: the frame rate sank and stayed low. Hover a mark for what happened; each one is in logs\\freezes.txt.",
         )
             .font(g::body(g::CAPTION))
             .color(g::TEXT_3),
@@ -229,6 +243,16 @@ pub(super) fn map_body(ui: &mut egui::Ui, map: &Map, summary: Option<&freezes::S
         let x = band.left() + step * i as f32;
         let cell = egui::Rect::from_min_max(pos2(x, band.top()), pos2((x + step).min(band.right()), band.bottom()));
         shapes.push(egui::Shape::rect_filled(cell, 0.0, g::fade(g::ALERT, (0.22 + 0.68 * h) * grow)));
+    }
+    // The stretches held at a low frame rate: a wash behind the marks, over
+    // the time they took.
+    for s in &map.slows {
+        let left = x_of(s.from_ms);
+        let right = x_of(s.mean.at_ms).max(left + 3.0).min(rect.right().max(left + 3.0));
+        let wash = egui::Rect::from_min_max(pos2(left, base - MARK_H * grow), pos2(right, band.bottom()));
+        shapes.push(egui::Shape::rect_filled(wash, g::corner(4.0), g::fade(g::SODIUM, 0.16)));
+        let cap = egui::Rect::from_min_max(wash.min, pos2(wash.right(), wash.top() + 2.0));
+        shapes.push(egui::Shape::rect_filled(cap, g::corner(1.0), g::fade(g::SODIUM, 0.75 * grow)));
     }
     // A guide under the mark the pointer is on, or the one picked.
     for (m, alpha) in [(picked, 0.22), (hovered, 0.35)] {
@@ -277,6 +301,17 @@ mod tests {
         run.ended = ended;
         run.number = number;
         run
+    }
+
+    #[test]
+    fn slow_stretches_are_only_said_of_the_run_they_are_of() {
+        let report = larp_core::hitches::parse(freezes::PREVIEW_FILE).unwrap();
+        let read = freezes::Read { summary: None, map: freezes::map(&report) };
+        let runs = [kept(report.written - 90_000, 1), kept(report.written + 4, 2)];
+        assert_eq!(slows_of(&read, &runs, &runs[1]).len(), 1);
+        assert!(slows_of(&read, &runs, &runs[0]).is_empty(), "an earlier run");
+        assert!(slows_of(&read, &runs[..1], &runs[0]).is_empty(), "a file of no run kept");
+        assert!(slows_of(&freezes::Read::default(), &runs, &runs[1]).is_empty());
     }
 
     #[test]

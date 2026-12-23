@@ -5,8 +5,8 @@
 //! quiet line and Play (Resume and Prepare shaders when they apply, Safe
 //! mode quiet beside it). Along the foot, the ready checks in one strip; at
 //! the right, a glass panel with what the next start will be and the last
-//! run kept; at the top left, the newest notice. Soft dark scrims keep
-//! every word over the scene at 4.5:1 whatever the sky (the tests below).
+//! run kept; at the top left, the newest notice. The night along the scene's
+//! foot keeps every word over it at 4.5:1 whatever the sky (the tests below).
 //! The page goes on under it in the usual column, its top showing at the
 //! foot of the window.
 //!
@@ -51,22 +51,18 @@ const ROW_GAP: f32 = 10.0;
 const WORDS_GAP: f32 = 22.0;
 const ABOVE_STRIP: f32 = 28.0;
 
-/// The darkness of the scrim under the words and the buttons, and how far
-/// past them it fades out.
-pub const WORDS_SCRIM: f32 = 0.8;
-pub const WORDS_FADE: f32 = 240.0;
-/// The soft shade round the panel, and how far it reaches.
-pub const PANEL_SCRIM: f32 = 0.5;
-pub const PANEL_FADE: f32 = 96.0;
+/// The night along the scene's foot, whole under the words and the buttons:
+/// how dark it is there, how far over them it rises, how far past them it
+/// thins out, and how much of it is left along the rest of the foot. One
+/// dusk over the whole width (a dark patch round the words had edges to see).
+pub const WORDS_SCRIM: f32 = 0.82;
+pub const WORDS_RISE: f32 = 230.0;
+pub const WORDS_FADE: f32 = 620.0;
+pub const FOOT_LEFT: f32 = 0.34;
 /// The glass under the panel's words, the strip's and the notices'.
 pub const PANEL_GROUND: f32 = 0.82;
 pub const STRIP_GROUND: f32 = 0.8;
 pub const NOTICE_GROUND: f32 = 0.86;
-/// The shade over the sky at the top, under the top bar's words, and how
-/// far past the bar it fades out.
-pub const TOP_SHADE: f32 = 0.66;
-pub const TOP_FADE: f32 = 110.0;
-
 // ---------------------------------------------------------------- layout ---
 
 fn ago(ui: &mut Ui, ended: u64) {
@@ -253,25 +249,25 @@ pub fn strip_places(room: f32, items: &[Item], fold_w: f32) -> Strip {
     lay(true, 0.0).0
 }
 
-/// The darkness at `p` of a scrim `dark` within `core`, easing out to none
-/// `fade_out` past it.
-pub fn scrim_at(p: Pos2, core: Rect, dark: f32, fade_out: f32) -> f32 {
-    let dx = (core.left() - p.x).max(p.x - core.right()).max(0.0);
-    let dy = (core.top() - p.y).max(p.y - core.bottom()).max(0.0);
-    let t = ((dx * dx + dy * dy).sqrt() / fade_out.max(1.0)).clamp(0.0, 1.0);
-    dark * (1.0 - t * t * (3.0 - 2.0 * t))
+/// From 1 to 0 as `t` goes from 0 to 1, level at both ends.
+fn ease_away(t: f32) -> f32 {
+    let t = t.clamp(0.0, 1.0);
+    1.0 - t * t * (3.0 - 2.0 * t)
 }
 
-/// The scrim under the words and the buttons: round both, a margin wide.
-pub fn words_core(s: &Screen) -> Rect {
-    s.words.union(s.buttons).expand2(vec2(40.0, 28.0))
+/// The darkness at `p` of the night along the scene's foot: whole within
+/// `core` and under it, thinning out over it and to its right.
+pub fn foot_shade_at(p: Pos2, core: Rect) -> f32 {
+    let up = ease_away((core.top() - p.y) / WORDS_RISE);
+    let across = egui::lerp(FOOT_LEFT..=1.0, ease_away((p.x - core.right()) / WORDS_FADE));
+    WORDS_SCRIM * up * across
 }
 
-/// The top shade's darkness `y` points under the scene's top: whole under
-/// the top bar, gone [`TOP_FADE`] past it.
-pub fn top_shade_at(y: f32) -> f32 {
-    let t = ((y - TOP_BAR_H) / TOP_FADE).clamp(0.0, 1.0);
-    TOP_SHADE * (1.0 - t * t * (3.0 - 2.0 * t))
+/// What the night along the foot is whole under: the words and the buttons,
+/// a margin wide, `used` points of their block wide.
+pub fn words_core(s: &Screen, used: f32) -> Rect {
+    let r = s.words.union(s.buttons);
+    r.with_max_x(r.left() + used.min(r.width())).expand2(vec2(40.0, 28.0))
 }
 
 // --------------------------------------------------------------- drawing ---
@@ -281,28 +277,19 @@ fn night(a: f32) -> Color32 {
     fade(BAY_NIGHT, a)
 }
 
-/// A scrim as a mesh over `clip`: black, `dark` within `core`, easing out
-/// `fade_out` past it.
-fn scrim(p: &egui::Painter, clip: Rect, core: Rect, dark: f32, fade_out: f32) {
-    const STEPS: [f32; 6] = [0.0, 0.16, 0.34, 0.54, 0.76, 1.0];
-    let line = |lo: f32, hi: f32, from: f32, to: f32| {
-        let mut v: Vec<f32> = Vec::with_capacity(2 * STEPS.len());
-        v.extend(STEPS.iter().rev().map(|s| lo - s * fade_out));
-        v.extend(STEPS.iter().map(|s| hi + s * fade_out));
-        let mut v: Vec<f32> = v.into_iter().map(|x| x.clamp(from, to)).collect();
-        v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
-        v
-    };
-    let xs = line(core.left(), core.right(), clip.left(), clip.right());
-    let ys = line(core.top(), core.bottom(), clip.top(), clip.bottom());
+/// How many steps a shade's slope is drawn in: enough that no step shows.
+const SLOPE: usize = 12;
+
+/// A shade as a mesh, the night at `dark` of each crossing of the lines `xs`
+/// and `ys`.
+fn shade(p: &egui::Painter, xs: &[f32], ys: &[f32], dark: impl Fn(Pos2) -> f32) {
     if xs.len() < 2 || ys.len() < 2 {
         return;
     }
     let mut m = Mesh::default();
-    for &y in &ys {
-        for &x in &xs {
-            let a = scrim_at(pos2(x, y), core, dark, fade_out);
-            m.colored_vertex(pos2(x, y), Color32::from_black_alpha((255.0 * a).round() as u8));
+    for &y in ys {
+        for &x in xs {
+            m.colored_vertex(pos2(x, y), night(dark(pos2(x, y))));
         }
     }
     let n = xs.len() as u32;
@@ -316,21 +303,22 @@ fn scrim(p: &egui::Painter, clip: Rect, core: Rect, dark: f32, fade_out: f32) {
     p.add(Shape::mesh(m));
 }
 
-/// The shade over the sky at the scene's top ([`top_shade_at`]).
-fn top_shade(p: &egui::Painter, scene: Rect) {
-    let mut m = Mesh::default();
-    let ys = [0.0, TOP_BAR_H].into_iter().chain([0.2, 0.4, 0.6, 0.8, 1.0].map(|k| TOP_BAR_H + k * TOP_FADE)).collect::<Vec<_>>();
-    for &y in &ys {
-        let c = Color32::from_black_alpha((255.0 * top_shade_at(y)).round() as u8);
-        m.colored_vertex(pos2(scene.left(), scene.top() + y), c);
-        m.colored_vertex(pos2(scene.right(), scene.top() + y), c);
-    }
-    for k in 0..ys.len() as u32 - 1 {
-        let a = 2 * k;
-        m.add_triangle(a, a + 1, a + 3);
-        m.add_triangle(a, a + 3, a + 2);
-    }
-    p.add(Shape::mesh(m));
+/// The lines of a slope from `from` to `to` within `lo..=hi`, with both ends
+/// of that range.
+fn slope(lo: f32, hi: f32, from: f32, to: f32) -> Vec<f32> {
+    let steps = (0..=SLOPE).map(|k| egui::lerp(from..=to, k as f32 / SLOPE as f32).clamp(lo, hi));
+    let mut v: Vec<f32> = [lo].into_iter().chain(steps).chain([hi]).collect();
+    v.sort_by(f32::total_cmp);
+    v.dedup_by(|a, b| (*a - *b).abs() < 0.01);
+    v
+}
+
+/// The night along the scene's foot ([`foot_shade_at`]).
+fn foot_shade(p: &egui::Painter, scene: Rect, core: Rect) {
+    let top = (core.top() - WORDS_RISE).max(scene.top());
+    let xs = slope(scene.left(), scene.right(), core.right(), core.right() + WORDS_FADE);
+    let ys = slope(top, scene.bottom(), core.top() - WORDS_RISE, core.top());
+    shade(p, &xs, &ys, |at| foot_shade_at(at, core));
 }
 
 /// A text's width in `font`.
@@ -347,10 +335,12 @@ fn ground(p: &egui::Painter, slot: egui::layers::ShapeIdx, rect: Rect, a: f32) {
 }
 
 /// What the first screen keeps from frame to frame: the heights its parts
-/// took (the next frame places them by these), and the notices that took
-/// theirs.
+/// took (the next frame places them by these), how wide the state's words
+/// ran (the night along the foot is whole under them), and the notices that
+/// took theirs.
 #[derive(Clone, Debug)]
 struct Kept {
+    words_w: f32,
     words_h: f32,
     panel_h: f32,
     notice_h: f32,
@@ -430,7 +420,7 @@ impl App {
         play::land(ui, READY);
         let kept: Option<Kept> = ctx.data(|d| d.get_temp(kept_id()));
         let runs = !self.settings.runs.is_empty();
-        let kept = kept.unwrap_or(Kept { words_h: 86.0, panel_h: panel_guess(runs), notice_h: 0.0, notices: Default::default() });
+        let kept = kept.unwrap_or(Kept { words_w: BLOCK_W, words_h: 86.0, panel_h: panel_guess(runs), notice_h: 0.0, notices: Default::default() });
         let page = Rect::from_min_size(ui.cursor().min, view);
         let w = block_w(page.width());
 
@@ -454,13 +444,10 @@ impl App {
         }
         let rows = self.ready_rows_now(ctx.input(|i| i.time));
         let p = ui.painter().with_clip_rect(scene.intersect(ui.clip_rect()));
-        top_shade(&p, scene);
-        scrim(&p, scene, words_core(&screen), WORDS_SCRIM, WORDS_FADE);
-        if let Some(r) = screen.panel {
-            scrim(&p, scene, r, PANEL_SCRIM, PANEL_FADE);
-        }
+        let row = places.iter().map(|r| r.right()).fold(0.0, f32::max);
+        foot_shade(&p, scene, words_core(&screen, kept.words_w.max(row)));
         self.play_strip(ui, screen.strip, margin(page.width()), &rows);
-        let words_h = self.play_words(ui, screen.words, &rows);
+        let (words_w, words_h) = self.play_words(ui, screen.words, &rows);
         self.play_buttons(ui, screen.buttons.min, &places, looks);
         let panel_h = match screen.panel {
             Some(r) => self.play_panel(ui, r),
@@ -478,8 +465,8 @@ impl App {
             // Opened, and too tall for here: the page goes where they are.
             play::jump_to(&ctx, NOTICES);
         }
-        let now = Kept { words_h, panel_h, notice_h, notices };
-        if (now.words_h - kept.words_h).abs() > 0.5 || (now.panel_h - kept.panel_h).abs() > 0.5 || (now.notice_h - kept.notice_h).abs() > 0.5 {
+        let now = Kept { words_w, words_h, panel_h, notice_h, notices };
+        if (now.words_w - kept.words_w).abs() > 0.5 || (now.words_h - kept.words_h).abs() > 0.5 || (now.panel_h - kept.panel_h).abs() > 0.5 || (now.notice_h - kept.notice_h).abs() > 0.5 {
             ctx.request_repaint();
         }
         ctx.data_mut(|d| {
@@ -490,8 +477,8 @@ impl App {
 
     /// The state's words over the scene, large, and the one quiet line
     /// under them (and, while it goes on, how far a move, a sweep or a
-    /// download is). Gives their height.
-    fn play_words(&mut self, ui: &mut Ui, at: Rect, rows: &[ReadyRow]) -> f32 {
+    /// download is). Gives how wide they ran, and their height.
+    fn play_words(&mut self, ui: &mut Ui, at: Rect, rows: &[ReadyRow]) -> (f32, f32) {
         let (title, detail) = play::hero_title(self.hero_words(), rows);
         let moving = self.moving_percent().or_else(|| self.wait_percent());
         let sweeping = self.detect_busy() && !self.game_ok();
@@ -512,14 +499,16 @@ impl App {
         if t < 1.0 {
             ctx.request_repaint();
         }
-        ui.scope(|ui| {
+        let title = ui.scope(|ui| {
             ui.multiply_opacity(t);
-            ui.add(Label::new(RichText::new(&title).font(display(STATE_FONT)).color(TEXT)).wrap());
+            ui.add(Label::new(RichText::new(&title).font(display(STATE_FONT)).color(TEXT)).wrap()).rect.width()
         });
-        ui.add(Label::new(RichText::new(detail.as_str()).font(body(BODY)).color(hero::SOFT)).wrap());
+        let detail = ui.add(Label::new(RichText::new(detail.as_str()).font(body(BODY)).color(hero::SOFT)).wrap());
         let w = at.width().min(420.0);
+        let mut used = title.inner.max(detail.rect.width());
         if let Some(pct) = moving {
             pages::progress(ui, w, pct);
+            used = used.max(w);
         } else if sweeping {
             let text = if scanned > 0 {
                 format!("Scanning your drives for the game… {} folders", fmt::count(scanned as u64))
@@ -527,9 +516,10 @@ impl App {
                 "Scanning your drives for the game…".to_owned()
             };
             classic::scan_line(ui, w);
-            ui.label(RichText::new(text).font(body(FOOTNOTE)).color(hero::SOFT));
+            let line = ui.label(RichText::new(text).font(body(FOOTNOTE)).color(hero::SOFT));
+            used = used.max(w).max(line.rect.width());
         } else if let Some((busy, words)) = fetch {
-            ui.horizontal(|ui| {
+            let line = ui.horizontal(|ui| {
                 if busy {
                     let (r, _) = ui.allocate_exact_size(vec2(18.0, 18.0), Sense::hover());
                     classic::spinner(ui.painter(), r.center(), 7.0, ui.input(|i| i.time), accent());
@@ -537,8 +527,9 @@ impl App {
                 }
                 ui.add(Label::new(RichText::new(words).font(body(FOOTNOTE)).color(hero::SOFT)).truncate());
             });
+            used = used.max(line.response.rect.width());
         }
-        ui.min_rect().height()
+        (used, ui.min_rect().height())
     }
 
     /// The buttons at `at`, in `places`: the first large, the rest quiet.
@@ -790,6 +781,13 @@ impl App {
         if averages.len() >= 2 {
             ui.add_space(6.0);
             glass::spark(ui, &averages, 4.0, vec2(w, 34.0), TIDE).on_hover_text(format!("Average fps of your last {} runs", averages.len()));
+        }
+        if let Some(b) = crate::buildwatch::beside(&self.settings.runs, &self.settings.mod_runs)
+            && b.judged == crate::buildwatch::Judged::Slower
+        {
+            ui.add_space(4.0);
+            let word = RichText::new("Slower since the last update. Runs says more.").font(body(FOOTNOTE)).color(super::super::theme::WARN);
+            ui.add(Label::new(word).wrap()).on_hover_text(b.advice().why);
         }
     }
 
@@ -1067,10 +1065,10 @@ mod tests {
                 }
                 for under in &unders {
                     let at = format!("{sky:?} on {under:?}");
-                    // The state and its line, on the words' scrim.
-                    let scrimmed = over(*under, [0.0; 3], WORDS_SCRIM);
+                    // The state and its line, on the night along the foot.
+                    let shaded = over(*under, rgb(BAY_NIGHT), WORDS_SCRIM);
                     for ink in [TEXT, hero::SOFT, TEXT_2] {
-                        let k = contrast(rgb(ink), scrimmed);
+                        let k = contrast(rgb(ink), shaded);
                         assert!(k >= 4.5, "words {ink:?} {k:.2} {at}");
                     }
                     // The strip's, the panel's and the notices' words on
@@ -1083,45 +1081,48 @@ mod tests {
                             assert!(k >= 4.5, "{what} {ink:?} {k:.2} {at}");
                         }
                     }
-                    // The buttons' words on their own glass over the scrim.
-                    let button = over(scrimmed, rgb(BAY_NIGHT), hero::BUTTON_ALPHA).map(|v| v * 0.84 + 255.0 * 0.16);
+                    // The buttons' words on their own glass over it.
+                    let button = over(shaded, rgb(BAY_NIGHT), hero::BUTTON_ALPHA).map(|v| v * 0.84 + 255.0 * 0.16);
                     assert!(contrast(rgb(TEXT), button) >= 4.5, "button {at}");
                 }
-                // The top bar's words over the sky at the top, on its
-                // shade: the sky there and the clouds' light, no lamps.
-                let mut y = 0.0;
-                while y <= TOP_BAR_H {
-                    for h in [580.0, 1020.0, 1380.0] {
-                        let bg = sky_at(sky, y / h);
-                        let under = [0, 1, 2].map(|i| (bg[i] + lit[i]).min(255.0));
-                        let g = over(under, [0.0; 3], top_shade_at(y));
-                        let k = contrast(rgb(TEXT_2), g);
-                        assert!(k >= 4.5, "top {sky:?} at {y}: {k:.2} on {g:?}");
+                // "Saved" at the top right, on its own glass over the sky.
+                for under in &unders {
+                    let g = over(*under, rgb(BAY_NIGHT), super::super::shell::SAVED_GROUND);
+                    for ink in [TEXT, TEXT_2] {
+                        let k = contrast(rgb(ink), g);
+                        assert!(k >= 4.5, "saved {ink:?} {k:.2} {sky:?} on {under:?}");
                     }
-                    y += 4.0;
                 }
             }
         }
     }
 
     #[test]
-    fn the_scrim_is_whole_under_the_words_and_buttons_and_fades_out() {
+    fn the_night_is_whole_under_the_words_and_buttons_and_has_no_edge() {
         for (w, h) in [(728.0, 640.0), (1048.0, 800.0), (1688.0, 1080.0), (2328.0, 1440.0)] {
             let s = arrange(page(w, h), need(84.0, 64.0, 470.0));
-            let core = words_core(&s);
+            let core = words_core(&s, 640.0);
             for r in [s.words, s.buttons] {
                 for c in [r.left_top(), r.right_top(), r.left_bottom(), r.right_bottom(), r.center()] {
-                    assert_eq!(scrim_at(c, core, WORDS_SCRIM, WORDS_FADE), WORDS_SCRIM, "{w}x{h}");
+                    assert_eq!(foot_shade_at(c, core), WORDS_SCRIM, "{w}x{h}");
                 }
             }
-            let far = pos2(core.right() + WORDS_FADE + 1.0, core.top() - WORDS_FADE - 1.0);
-            assert_eq!(scrim_at(far, core, WORDS_SCRIM, WORDS_FADE), 0.0);
-            let mid = scrim_at(pos2(core.right() + WORDS_FADE / 2.0, core.center().y), core, WORDS_SCRIM, WORDS_FADE);
-            assert!(mid > 0.0 && mid < WORDS_SCRIM);
+            // High in the sky there is none, and along the foot some is left.
+            assert_eq!(foot_shade_at(pos2(core.left(), core.top() - WORDS_RISE - 1.0), core), 0.0);
+            let far = foot_shade_at(pos2(core.right() + WORDS_FADE, s.scene.bottom()), core);
+            assert!((far - FOOT_LEFT * WORDS_SCRIM).abs() < 1e-4);
+            // No edge to see: 32 points along the foot change it by a
+            // twentieth at most, and 32 up from the words by under a fifth.
+            let mut d = 0.0;
+            while d < 1200.0 {
+                for step in [vec2(1.0, 0.0), vec2(0.0, -1.0)] {
+                    let from = pos2(core.right(), core.top());
+                    let (a, b) = (foot_shade_at(from + d * step, core), foot_shade_at(from + (d + 32.0) * step, core));
+                    assert!(a >= b && a - b < 0.18 * step.y.abs() + 0.06 * step.x, "{w}x{h} {step:?} at {d}: {a} then {b}");
+                }
+                d += 8.0;
+            }
         }
-        assert_eq!(top_shade_at(0.0), TOP_SHADE);
-        assert_eq!(top_shade_at(TOP_BAR_H), TOP_SHADE);
-        assert_eq!(top_shade_at(TOP_BAR_H + TOP_FADE), 0.0);
     }
 
     #[test]

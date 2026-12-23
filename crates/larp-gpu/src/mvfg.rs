@@ -14,17 +14,23 @@
 //! it is made, or after a reset, has no frame before: nothing is generated to it, and [`Context::generate`] says so.
 //!
 //! The passes are recorded on [`crate::dlssfg`]'s list, with a root signature, pipelines and a shader-visible heap of
-//! their own; the shaders are compiled by `D3DCompile` when the first context is made (`crate::host::compile`,
-//! cs_5_1). A failure there makes no context, and [`crate::dlssfg`] says why.
+//! their own; the shaders are compiled by `D3DCompile` (`crate::host::compile`, cs_5_1), once: ahead, on a thread of
+//! their own ([`make_ahead`]), or by the first use where that comes sooner. A failure there makes no context, and
+//! [`crate::dlssfg`] says why.
 //!
 //! [`interface`] is a pass of the same shader for any generator given the title's picture without its interface
 //! ([`crate::hudless`]): it puts the interface back, unmoved, over the frames generated from such pictures.
 
-use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
+use windows::Win32::System::Threading::{
+    GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY, THREAD_PRIORITY_BELOW_NORMAL,
+};
 
 use crate::host::transition;
 
@@ -68,6 +74,7 @@ const F_DEPTH_INVERTED: u32 = 1;
 const F_HDR: u32 = 2;
 const F_ANEW: u32 = 4;
 const F_PQ: u32 = 512;
+const F_CUT: u32 = 1024;
 
 fn pq_with(format: DXGI_FORMAT, hdr_active: bool) -> bool {
     read_format(format) == DXGI_FORMAT_R10G10B10A2_UNORM && hdr_active
@@ -78,9 +85,90 @@ fn pq(format: DXGI_FORMAT) -> bool {
 }
 
 #[cfg(test)]
-mod pictures;
+pub(crate) mod pictures;
 #[cfg(test)]
 mod scenes;
+
+#[cfg(test)]
+mod made_once_tests {
+    use std::sync::mpsc::channel;
+
+    use super::*;
+
+    fn fresh() -> &'static MadeOnce<u32> {
+        Box::leak(Box::new(MadeOnce::new()))
+    }
+
+    fn soon(what: &str, mut is: impl FnMut() -> bool) {
+        let started = Instant::now();
+        while !is() {
+            assert!(started.elapsed() < Duration::from_secs(20), "{what}");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+
+    #[test]
+    fn made_ahead_the_first_use_finds_it_there() {
+        let once = fresh();
+        assert!(!once.being_made(), "nobody has begun");
+        let (go, goes) = channel();
+        once.ahead(move || {
+            goes.recv().unwrap();
+            7
+        });
+        assert!(once.being_made());
+        go.send(()).unwrap();
+        soon("the thread makes it", || once.made.get().is_some());
+        assert!(!once.being_made());
+        once.ahead(|| panic!("asked again, made again"));
+        let (made, waited) = once.get(|| panic!("made twice"));
+        assert_eq!(*made, 7);
+        assert!(waited.is_some(), "the first use says how long it waited");
+        assert_eq!(once.get(|| panic!("made twice")), (&7, None), "the next ones have nothing to say");
+    }
+
+    #[test]
+    fn a_first_use_that_comes_sooner_waits_for_the_thread_at_its_own_priority() {
+        // SAFETY: a plain call on our own thread's pseudo handle.
+        let priority = || unsafe { GetThreadPriority(GetCurrentThread()) };
+        let ours = priority();
+        let once = fresh();
+        let (begun, begins) = channel();
+        once.ahead(move || {
+            // Below the title's threads while nobody waits; the waiting one's when it does.
+            soon("lowered", || priority() == THREAD_PRIORITY_BELOW_NORMAL.0);
+            begun.send(()).unwrap();
+            soon("raised again", || priority() == ours);
+            std::thread::sleep(Duration::from_millis(50));
+            7
+        });
+        begins.recv().unwrap();
+        let (made, waited) = once.get(|| panic!("made twice"));
+        assert_eq!(*made, 7);
+        assert!(waited.unwrap() >= Duration::from_millis(50), "{waited:?}");
+    }
+
+    #[test]
+    fn what_no_thread_makes_is_not_waited_for() {
+        // The thread could not be started; or it ended without the thing.
+        let once = fresh();
+        once.thread.set(None).unwrap();
+        assert!(!once.being_made());
+        assert_eq!(*once.get(|| 7).0, 7, "the first use makes it, as without a thread");
+        let once = fresh();
+        once.ahead(|| panic!("(the test's own panic)"));
+        soon("the thread ends", || !once.being_made());
+        assert_eq!(*once.get(|| 7).0, 7);
+    }
+
+    #[test]
+    fn a_first_use_before_anything_makes_it_and_starts_no_thread() {
+        let once = fresh();
+        assert_eq!(*once.get(|| 7).0, 7);
+        once.ahead(|| panic!("made twice"));
+        assert!(once.thread.get().is_none());
+    }
+}
 
 #[cfg(test)]
 mod hdr_tests {
@@ -204,7 +292,8 @@ impl Between {
 
 /// The camera's move to the frame before, from the one before that: `known`, or where that is not known (a cut or the
 /// first frame came before) the move since, `now`: a turn under way goes on much as it went. Taken for a camera that
-/// stood still, the whole move of the picture was each thing's own, and was added to the camera's again.
+/// stood still, the whole move of the picture was each thing's own, and was added to the camera's again. (Where a turn
+/// only began since, the shader finds that out: `F_CUT`.)
 fn move_before(known: Option<[[f32; 4]; 3]>, now: Between) -> [[f32; 4]; 3] {
     known.unwrap_or(now.to_before)
 }
@@ -260,9 +349,105 @@ unsafe impl Send for Shared {}
 // SAFETY: as above.
 unsafe impl Sync for Shared {}
 
+/// The passes on the host's device, or why there are none.
+static SHARED: MadeOnce<Result<Shared, String>> = MadeOnce::new();
+
 fn shared(device: &ID3D12Device) -> Result<&'static Shared, String> {
-    static SHARED: OnceLock<Result<Shared, String>> = OnceLock::new();
-    SHARED.get_or_init(|| Shared::new(device, SOURCE)).as_ref().map_err(Clone::clone)
+    let (made, waited) = SHARED.get(|| Shared::new(device, SOURCE));
+    if let Some(waited) = waited {
+        let ms = format_args!("{:.1}", waited.as_secs_f64() * 1e3);
+        tracing::info!(ms, "MVFG frame generation: the first use waited for its passes");
+    }
+    made.as_ref().map_err(Clone::clone)
+}
+
+/// Makes the passes on `device`, the host's, on a thread of their own, so that the first use finds them made: it is on
+/// the thread that presents, and compiling them takes most of a second. They are made once, however often this is asked
+/// for. A failure is kept for the first use, which says it.
+pub(crate) fn make_ahead(device: &ID3D12Device) {
+    let device = device.clone();
+    SHARED.ahead(move || Shared::new(&device, SOURCE));
+}
+
+/// Whether the passes are being made on their thread now: nothing can be generated with them yet, and whoever asks for
+/// them waits. No once they are there or could not be made, and where no thread is at it: their first use makes them.
+pub(crate) fn being_made() -> bool {
+    SHARED.being_made()
+}
+
+/// What is made once for the run: by its first use, or before that by a thread of its own ([`MadeOnce::ahead`]). No
+/// lock is held while it is made but the one of the thing itself, on which only its uses wait.
+struct MadeOnce<T: 'static> {
+    made: OnceLock<T>,
+    /// The thread, once one was asked for; none where it could not be started (the first use makes it then).
+    thread: OnceLock<Option<JoinHandle<()>>>,
+    used: AtomicBool,
+}
+
+impl<T: Send + Sync> MadeOnce<T> {
+    const fn new() -> MadeOnce<T> {
+        MadeOnce { made: OnceLock::new(), thread: OnceLock::new(), used: AtomicBool::new(false) }
+    }
+
+    /// Has `make` run on a thread of its own, below the title's threads, unless it is made or one was asked for
+    /// already. Nobody joins the thread: the end of the process takes it with it.
+    fn ahead(&'static self, make: impl FnOnce() -> T + Send + 'static) {
+        if self.made.get().is_some() {
+            return;
+        }
+        self.thread.get_or_init(|| {
+            let started = std::thread::Builder::new().name("larp-mvfg-passes".into()).spawn(move || {
+                self.made.get_or_init(make);
+            });
+            match started {
+                Ok(thread) => {
+                    // (From here and not on the thread: [`MadeOnce::get`] may raise it as soon as it is kept.)
+                    set_priority(&thread, THREAD_PRIORITY_BELOW_NORMAL);
+                    Some(thread)
+                }
+                Err(e) => {
+                    tracing::warn!("MVFG frame generation: no thread to make its passes ahead ({e}): the first use does");
+                    None
+                }
+            }
+        });
+    }
+
+    /// Whether the thread is at it. (One load once it is made. A thread that ended without it, by a panic, is not.)
+    fn being_made(&self) -> bool {
+        self.made.get().is_none() && matches!(self.thread.get(), Some(Some(thread)) if !thread.is_finished())
+    }
+
+    /// What is made, by `make` here where nobody has begun it; and to the first who asks, how long that took them. A
+    /// thread still at it goes on at the caller's priority, so that nothing keeps it from its core that would not keep
+    /// the caller from its own.
+    fn get(&self, make: impl FnOnce() -> T) -> (&T, Option<Duration>) {
+        if self.used.load(Relaxed)
+            && let Some(made) = self.made.get()
+        {
+            return (made, None);
+        }
+        let started = Instant::now();
+        if self.made.get().is_none()
+            && let Some(Some(thread)) = self.thread.get()
+        {
+            // SAFETY: a plain call on our own thread's pseudo handle.
+            let ours = unsafe { GetThreadPriority(GetCurrentThread()) };
+            // (THREAD_PRIORITY_ERROR_RETURN is i32::MAX: left alone.)
+            if ours != i32::MAX {
+                set_priority(thread, THREAD_PRIORITY(ours));
+            }
+        }
+        let made = self.made.get_or_init(make);
+        let first = !self.used.swap(true, Relaxed);
+        (made, first.then(|| started.elapsed()))
+    }
+}
+
+fn set_priority(thread: &JoinHandle<()>, priority: THREAD_PRIORITY) {
+    use std::os::windows::io::AsRawHandle;
+    // SAFETY: the handle is the live JoinHandle's. (A thread that has ended takes it too.)
+    let _ = unsafe { SetThreadPriority(windows::Win32::Foundation::HANDLE(thread.as_raw_handle()), priority) };
 }
 
 impl Shared {
@@ -573,6 +758,8 @@ impl Context {
         }
         if anew {
             flags |= F_ANEW;
+        } else if history.to_before.is_none() && f.camera.is_some() {
+            flags |= F_CUT;
         }
         let a_render = if history.valid { history.render } else { f.render };
         let a_jitter = if history.valid { history.jitter } else { f.jitter };
@@ -677,6 +864,12 @@ impl Context {
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
+            if flags & F_CUT != 0 {
+                // One group each: the first keys cleared, then the places counted there whose motion says that the
+                // camera went on as it did.
+                dispatch(CLEAR, tables[0], &base, [8, 8]);
+                dispatch(PREP, tables[0], &Constants { level: 1, ..base }, [8, 8]);
+            }
             // (Also what the next generation needs of this frame; and, of the frame before, what this one does, which
             // may be of another size.)
             dispatch(PREP, tables[0], &base, [0, 1].map(|i| base.rsz[i].max(base.rsz_a[i])));
@@ -725,9 +918,10 @@ impl Context {
     }
 }
 
-/// Whether [`interface`] can run: its shader compiled (the first call compiles it).
+/// Whether [`interface`] can run now: its shader is compiled, here if nobody has begun to. Not while [`being_made`]:
+/// that is not waited for, and is not never.
 pub(crate) fn interface_ready() -> bool {
-    crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
+    !being_made() && crate::host::host().is_some_and(|host| shared(&host.device).is_ok())
 }
 
 /// Records on `list` the title's interface put back over `outputs`, frames generated from its pictures without it:

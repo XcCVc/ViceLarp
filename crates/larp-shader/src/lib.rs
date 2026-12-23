@@ -191,9 +191,14 @@ pub fn aux_sources() -> &'static [&'static str] {
 
 mesh_emulation_items! {
     /// The sources of the mesh emulation alone: a mesh program as a compute program
-    /// (`emit/mesh_cs.rs`) and the vertex stage that reads what it stored (`emit/mesh_vs.rs`).
+    /// (`emit/mesh_cs.rs`) and the vertex stage that reads what it stored (`emit/mesh_vs.rs`);
+    /// and compute programs on such a card's waves of 64 lanes (`emit/bitcode/idle.rs`).
     pub fn mesh_emulation_sources() -> &'static [&'static str] {
-        &[include_str!("emit/mesh_cs.rs"), include_str!("emit/mesh_vs.rs")]
+        &[
+            include_str!("emit/mesh_cs.rs"),
+            include_str!("emit/mesh_vs.rs"),
+            include_str!("emit/bitcode/idle.rs"),
+        ]
     }
 
     /// The emulation's sources no translation runs: the programs its tests draw, and the test

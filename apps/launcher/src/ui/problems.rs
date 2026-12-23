@@ -406,6 +406,8 @@ impl App {
         let tail = p.tail.clone();
         let sending = p.job.is_some();
         let checking = p.check.is_some();
+        let can_zip = p.can_zip();
+        let report_words = self.report_words();
         let mut act = None;
         card_with(
             ui,
@@ -426,15 +428,23 @@ impl App {
                     ui,
                     "Problems log",
                     &format!(
-                        "{logged} Each crash, freeze, failed start, failed update and Autopilot warning is written \
-                         to logs\\ProblemsLog.txt, your user name, folders, e-mail and tokens taken out first."
+                        "{logged} To send them, Make a report saves a zip. Each crash, freeze, failed start, failed \
+                         update and Autopilot warning is written to logs\\ProblemsLog.txt, your user name, folders, \
+                         e-mail and tokens taken out first."
                     ),
                     |ui| {
+                        if button(ui, Some(Icon::Folder), "Make a report", true, can_zip)
+                            .on_hover_text(report_words.as_str())
+                            .clicked()
+                        {
+                            act = Some(Act::Zip);
+                        }
                         if button(ui, Some(Icon::Log), "Open ProblemsLog.txt", false, has_log).clicked() {
                             act = Some(Act::OpenLog);
                         }
                     },
                 );
+                self.problems_zip_line(ui);
                 // The token's row once one is kept (and for the rest of the
                 // session after Clear, so it can be saved again), with
                 // "Show advanced options", or as the palette leads to it.
@@ -449,8 +459,9 @@ impl App {
                         upload::REPO
                     ),
                     None => format!(
-                        "Paste a fine-grained GitHub token for {} only, with Contents: Read and write. It stays on \
-                         this PC: never in a zip, a backup or a release.",
+                        "For ViceLarp's owner only. Leave it empty and use Make a report above. The owner's token is a \
+                         fine-grained one for {} only, with Contents: Read and write; it stays on this PC, never in a \
+                         zip, a backup or a release.",
                         upload::REPO
                     ),
                 };
@@ -505,7 +516,7 @@ impl App {
                 } else if let Some(Ok(w)) = &p.last {
                     ok_line(ui, &format!("{w} {waiting}"));
                 } else if tail.is_none() && p.queued > 0 {
-                    icon_line(ui, Icon::Info, &format!("{waiting} With no token, Make a report (Help) makes a zip."), SOFT);
+                    icon_line(ui, Icon::Info, "You need no token: Make a report above saves a zip to send.", SOFT);
                 } else {
                     icon_line(ui, Icon::Info, &waiting, WEAK);
                 }
@@ -513,6 +524,7 @@ impl App {
         );
         match act {
             Some(Act::OpenLog) => crate::run::edit(&log),
+            Some(Act::Zip) => self.problems_zip(),
             Some(Act::Save) => self.problems_save_token(),
             Some(Act::Clear) => self.problems_clear_token(),
             Some(Act::Check) => self.problems_check(),
@@ -525,7 +537,7 @@ impl App {
         send_words(self.problems.clips, self.settings.runs.len(), self.problems.tests)
     }
 
-    /// Under Make a report: the zip being made, or where it was saved.
+    /// Under either Make a report: the zip being made, or where it was saved.
     pub(super) fn problems_zip_line(&self, ui: &mut egui::Ui) {
         if self.problems.zipping.is_some() {
             icon_line(ui, Icon::Clock, "Making the zip…", SOFT);
@@ -591,6 +603,7 @@ impl App {
 /// What a click on the card asks for, done once it is drawn.
 enum Act {
     OpenLog,
+    Zip,
     Save,
     Clear,
     Check,
@@ -628,6 +641,17 @@ fn send_words(clips: usize, runs: usize, tests: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Who isn't the owner is not asked for a token, and has the zip's button in the same card.
+    #[test]
+    fn the_card_asks_only_the_owner_for_a_token() {
+        let src = include_str!("problems.rs");
+        let card = src.split_once("fn problems_card(").and_then(|(_, r)| r.split_once("fn report_words(")).unwrap().0;
+        let zip = card.find("\"Make a report\"").expect("the zip's button");
+        let token = card.find("For ViceLarp's owner only. Leave it empty").expect("whose the token is");
+        assert!(zip < token && card.contains("Act::Zip) => self.problems_zip()"));
+        assert!(!card.contains("Paste a"));
+    }
 
     fn round(sent: usize, stop: Stop, error: Option<&str>) -> Round {
         Round {

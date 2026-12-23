@@ -832,30 +832,41 @@ fn badge(p: &Painter, right_center: Pos2, count: usize) -> Rect {
 }
 
 /// The dock's long shadow on the page beside it: painted over the page and
-/// the bar at its foot, after them, strongest at the dock's edge.
+/// the bar at its foot, after them, strongest at the dock's edge. It comes
+/// in down the window's first part, so it has no corner on a bright sky.
 pub fn cast_shadow(ui: &Ui) {
     let ctx = ui.ctx();
     let Some(d) = ctx.data(|m| m.get_temp::<Dock>(key())) else { return };
     let edge = d.edge;
     let window = ctx.content_rect();
     let reach = 64.0;
-    let top = window.top() + 22.0;
     let mut m = Mesh::default();
-    const STEPS: usize = 5;
-    for k in 0..=STEPS {
-        let u = k as f32 / STEPS as f32;
-        let x = edge + reach * u;
-        let c = shadow(0.42 * (1.0 - u) * (1.0 - u));
-        m.colored_vertex(pos2(x, top), c);
-        m.colored_vertex(pos2(x, window.bottom()), c);
+    const STEPS: u32 = 6;
+    let rows = SHADOW_ROWS.map(|(y, share)| (window.top() + y, share));
+    let down = rows.into_iter().chain([(window.bottom().max(rows[rows.len() - 1].0), 1.0)]);
+    let mut count = 0;
+    for (y, share) in down {
+        for k in 0..=STEPS {
+            let u = k as f32 / STEPS as f32;
+            m.colored_vertex(pos2(edge + reach * u, y), shadow(SHADOW_DARK * share * (1.0 - u) * (1.0 - u)));
+        }
+        count += 1;
     }
-    for k in 0..STEPS as u32 {
-        let o = 2 * k;
-        m.add_triangle(o, o + 1, o + 2);
-        m.add_triangle(o + 1, o + 3, o + 2);
+    let wide = STEPS + 1;
+    for row in 0..count - 1 {
+        for k in 0..STEPS {
+            let o = row * wide + k;
+            m.add_triangle(o, o + 1, o + wide);
+            m.add_triangle(o + 1, o + wide + 1, o + wide);
+        }
     }
     ui.painter().add(Shape::mesh(m));
 }
+
+/// The shadow at the dock's edge, and how much of it there is at each
+/// height down the window (points, share): eased in, whole from the last on.
+const SHADOW_DARK: f32 = 0.34;
+const SHADOW_ROWS: [(f32, f32); 5] = [(0.0, 0.0), (70.0, 0.1), (150.0, 0.4), (240.0, 0.8), (320.0, 1.0)];
 
 #[cfg(test)]
 mod tests {

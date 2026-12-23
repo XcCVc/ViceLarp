@@ -134,7 +134,7 @@ fn sources_holds_every_source_but_the_data_entries_once() {
             } else if in_emulation {
                 // Code no translation runs but one for a host without mesh shaders.
                 assert!(
-                    name.starts_with("emit/mesh_"),
+                    name.starts_with("emit/mesh_") || name == "emit/bitcode/idle.rs",
                     "{name}: in `mesh_emulation_sources` but not the emulation's"
                 );
             } else if in_aux {

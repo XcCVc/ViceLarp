@@ -11,6 +11,7 @@
 //! | 15 GB and up           | under 100 Hz     | Max quality |
 //! | 15 GB and up           | 100 to 143 Hz    | Balanced    |
 //! | 15 GB and up           | 144 Hz and up    | High FPS    |
+//! | an RX 9070 (Windows)   | 120 Hz and up    | Smooth frame gen, with MVFG |
 //!
 //! The maker decides the values inside the profile (`perfprofile::Machine`):
 //! DLSS on an NVIDIA RTX card, FSR on every other (AMD, Intel, an NVIDIA
@@ -20,11 +21,11 @@
 //! and frame generation on async compute, which no profile turns on (larp
 //! keeps both off by default under Wine).
 //!
-//! When it acts ([`offer`]): on a first start whose graphics were never
-//! picked, the profile is applied by itself (with Undo), except Potato mode,
-//! which always asks first; otherwise it is only
-//! suggested, Apply or Not now, once for each PC it has seen
-//! ([`fingerprint`]).
+//! When it acts ([`offer`]): it only suggests, Apply or Not now, once for
+//! each PC it has seen ([`fingerprint`]). One exception, asked for: on an RX
+//! 9070, a first start whose graphics were never picked, here or in F10,
+//! begins with its profile ([`is_default`]), and the first start's card says
+//! so. Settings a player has are never changed by it.
 
 use crate::gpu;
 use crate::perfprofile::{Machine, Profile};
@@ -34,6 +35,10 @@ use crate::potato;
 pub fn recommend(m: &Machine) -> Profile {
     match m.vram_mb {
         Some(mb) if potato::suits(mb) => Profile::Potato,
+        // Half of a 120 Hz display is the 60 that generated frames need.
+        Some(mb) if mb >= gpu::SERIES_X_FROM_MB && m.rx9070() && m.refresh_hz.is_some_and(|hz| hz >= 120) => {
+            Profile::FrameGen
+        }
         Some(mb) if mb >= gpu::SERIES_X_FROM_MB => match m.refresh_hz {
             Some(hz) if hz >= 144 => Profile::HighFps,
             Some(hz) if hz >= 100 => Profile::Balanced,
@@ -48,6 +53,22 @@ pub fn recommend(m: &Machine) -> Profile {
 /// whatever memory it has, so the lightest profile suits it.
 pub fn recommend_on(m: &Machine, old: bool) -> Profile {
     if old { Profile::Potato } else { recommend(m) }
+}
+
+/// Whether `p` is what a new install begins with on `m`, not only suggested:
+/// Smooth frame gen on an RX 9070.
+pub fn is_default(p: Profile, m: &Machine) -> bool {
+    p == Profile::FrameGen && m.rx9070()
+}
+
+/// Whether F10's file (`text`; none: no file) leaves the picture's settings
+/// a profile sets as the game has them. One the player picked there is
+/// theirs, so nothing is applied over it.
+pub fn f10_untouched(text: Option<&str>) -> bool {
+    let Some(text) = text else { return true };
+    ["upscaler", "upscaler_mode", "fsr_version", "frame_generation", "frame_generator", "frame_rate", "even_pacing"]
+        .iter()
+        .all(|key| crate::holdswitch::value_of(text, key).is_none_or(|v| matches!(v.trim(), "" | "default")))
 }
 
 /// The PC in a few words: `AMD Radeon RX 9070 XT, 16 GB, 165 Hz, Windows`.
@@ -90,20 +111,33 @@ pub fn fingerprint(m: &Machine, card_name: Option<&str>) -> String {
 pub enum Offer {
     /// Nothing to show.
     Quiet,
-    /// Show the card: Apply or Not now. Nothing is applied by itself, a
-    /// first start's included.
+    /// Show the card: Apply or Not now. Nothing is applied by itself.
     Suggest(Profile),
+    /// A first start on a PC this is the default of ([`is_default`]): apply
+    /// it, and say so.
+    Begin(Profile),
+}
+
+/// Whose start this is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Player {
+    /// Graphics were picked before: they are the player's.
+    Installed,
+    /// A first start whose graphics were never picked
+    /// (`crate::firstrun::wants_recommended`).
+    New,
+    /// The same, with nothing picked in F10 either ([`f10_untouched`]), on a
+    /// PC the recommended profile is the default of ([`is_default`]).
+    NewOnDefault,
 }
 
 /// The auto-tune decision for this start.
 /// - `card_known`: a card was found (nothing is decided without one).
-/// - `new_player`: a first start whose graphics were never picked
-///   (`crate::firstrun::wants_recommended`).
 /// - `asked`: "Detect again" was pressed: suggest even where answered.
 /// - `seen`: `autotune_seen`; `print`: this PC's [`fingerprint`].
 pub fn offer(
     card_known: bool,
-    new_player: bool,
+    player: Player,
     asked: bool,
     seen: &str,
     print: &str,
@@ -113,8 +147,12 @@ pub fn offer(
     if !card_known {
         return Offer::Quiet;
     }
-    if new_player && seen != print {
-        return Offer::Suggest(recommended);
+    if seen != print {
+        match player {
+            Player::NewOnDefault => return Offer::Begin(recommended),
+            Player::New => return Offer::Suggest(recommended),
+            Player::Installed => {}
+        }
     }
     if asked || (seen != print && current != recommended) {
         return Offer::Suggest(recommended);
@@ -235,6 +273,10 @@ mod tests {
             for &(gb, hz, want) in table {
                 for wine in [false, true] {
                     let m = pc(vendor, device, gb, hz, wine);
+                    // An RX 9070 under Windows on 120 Hz and up: generated frames.
+                    let rx9070 = (vendor, device, wine) == (gpu::AMD, 0x7550, false);
+                    let fast = gb.is_some_and(|g| g >= 16) && hz.is_some_and(|h| h >= 120);
+                    let want = if rx9070 && fast { Profile::FrameGen } else { want };
                     assert_eq!(recommend(&m), want, "{vendor:#x}/{device:#x} {gb:?} GB {hz:?} Hz wine {wine}");
                 }
             }
@@ -280,7 +322,7 @@ mod tests {
     fn the_pc_is_named_in_a_few_words_with_its_pick() {
         let m = pc(gpu::AMD, 0x7550, Some(16), Some(165), false);
         assert_eq!(detected(&m, Some("AMD Radeon RX 9070 XT")), "AMD Radeon RX 9070 XT, 16 GB, 165 Hz, Windows");
-        assert_eq!(recommend(&m).name(), "High FPS");
+        assert_eq!(recommend(&m).name(), "Smooth frame gen");
         let w = pc(gpu::NVIDIA, 0x2184, Some(6), None, true);
         assert_eq!(detected(&w, Some(" GTX 1660 ")), "GTX 1660, 6 GB, Wine/Proton");
         assert_eq!(recommend(&w).name(), "Potato");
@@ -305,23 +347,60 @@ mod tests {
         use Profile::*;
         let print = "pc";
         // No card: nothing.
-        assert_eq!(offer(false, true, false, "", print, Custom, HighFps), Offer::Quiet);
+        assert_eq!(offer(false, Player::New, false, "", print, Custom, HighFps), Offer::Quiet);
         // A first start with graphics never picked: suggested, Apply or Not now.
-        assert_eq!(offer(true, true, false, "", print, Custom, HighFps), Offer::Suggest(HighFps));
+        assert_eq!(offer(true, Player::New, false, "", print, Custom, HighFps), Offer::Suggest(HighFps));
         // Potato mode too.
-        assert_eq!(offer(true, true, false, "", print, Custom, Potato), Offer::Suggest(Potato));
+        assert_eq!(offer(true, Player::New, false, "", print, Custom, Potato), Offer::Suggest(Potato));
         // A first start answered with Not now: quiet, as for anyone.
-        assert_eq!(offer(true, true, false, print, print, Custom, HighFps), Offer::Quiet);
+        assert_eq!(offer(true, Player::New, false, print, print, Custom, HighFps), Offer::Quiet);
         // An installed player: suggested, never applied.
-        assert_eq!(offer(true, false, false, "", print, Custom, HighFps), Offer::Suggest(HighFps));
+        assert_eq!(offer(true, Player::Installed, false, "", print, Custom, HighFps), Offer::Suggest(HighFps));
         // Answered for this PC: quiet, until the PC changes or Detect again.
-        assert_eq!(offer(true, false, false, print, print, Custom, HighFps), Offer::Quiet);
-        assert_eq!(offer(true, false, false, "old pc", print, Custom, HighFps), Offer::Suggest(HighFps));
-        assert_eq!(offer(true, false, true, print, print, Custom, HighFps), Offer::Suggest(HighFps));
+        assert_eq!(offer(true, Player::Installed, false, print, print, Custom, HighFps), Offer::Quiet);
+        assert_eq!(offer(true, Player::Installed, false, "old pc", print, Custom, HighFps), Offer::Suggest(HighFps));
+        assert_eq!(offer(true, Player::Installed, true, print, print, Custom, HighFps), Offer::Suggest(HighFps));
         // Already on the recommended profile: nothing to suggest.
-        assert_eq!(offer(true, false, false, "", print, HighFps, HighFps), Offer::Quiet);
+        assert_eq!(offer(true, Player::Installed, false, "", print, HighFps, HighFps), Offer::Quiet);
         // Detect again says so even then.
-        assert_eq!(offer(true, false, true, print, print, HighFps, HighFps), Offer::Suggest(HighFps));
+        assert_eq!(offer(true, Player::Installed, true, print, print, HighFps, HighFps), Offer::Suggest(HighFps));
+    }
+
+    /// A new install on an RX 9070 begins with its profile, once; a player's
+    /// own settings, picked here or in F10, and every other card do not.
+    #[test]
+    fn a_new_install_on_an_rx_9070_begins_with_smooth_frame_gen() {
+        use Profile::*;
+        let m = pc(gpu::AMD, 0x7550, Some(16), Some(165), false);
+        assert!(is_default(recommend(&m), &m));
+        assert_eq!(offer(true, Player::NewOnDefault, false, "", "pc", Custom, FrameGen), Offer::Begin(FrameGen));
+        // Answered or begun on this PC before: quiet.
+        assert_eq!(offer(true, Player::NewOnDefault, false, "pc", "pc", Custom, FrameGen), Offer::Quiet);
+        // An installed player: suggested only.
+        assert_eq!(offer(true, Player::Installed, false, "", "pc", Custom, FrameGen), Offer::Suggest(FrameGen));
+        for other in [
+            pc(gpu::AMD, 0x7550, Some(16), Some(60), false),
+            pc(gpu::AMD, 0x7550, Some(16), Some(165), true),
+            pc(gpu::AMD, 0x7590, Some(16), Some(165), false),
+            pc(gpu::AMD, 0x744c, Some(24), Some(165), false),
+            pc(gpu::NVIDIA, 0x2684, Some(24), Some(240), false),
+        ] {
+            assert!(!is_default(recommend(&other), &other), "{other:?}");
+        }
+        // What it sets: FSR (4, the newest), MVFG at 2x, 80 fps: 160 on 165 Hz.
+        let got = targets(recommend(&m), &m);
+        for want in [(Field::Upscaler, "fsr"), (Field::FsrVersion, "default"), (Field::FrameGeneration, "2x"), (Field::FrameGenerator, "mvfg"), (Field::FrameRate, "80")] {
+            assert!(got.contains(&want), "{want:?} in {got:?}");
+        }
+    }
+
+    #[test]
+    fn a_pick_made_in_f10_is_the_players() {
+        assert!(f10_untouched(None) && f10_untouched(Some("")));
+        assert!(f10_untouched(Some("[picture]\nhdr = off\nframe_rate = default\n")));
+        assert!(!f10_untouched(Some("[picture]\nframe_rate = 120\n")));
+        assert!(!f10_untouched(Some("[picture]\nframe_generation = 4x\n")));
+        assert!(!f10_untouched(Some("[picture]\nupscaler = fsr\n")));
     }
 
     #[test]

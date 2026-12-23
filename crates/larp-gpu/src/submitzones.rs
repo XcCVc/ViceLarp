@@ -22,6 +22,8 @@ pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
     Lock,
+    /// Where to cut the title's submission into groups (`crate::host::sendprep`).
+    Split,
     /// `plan_card_order`.
     Plan,
     /// `late_blocked` and the settle or wait it asks for.
@@ -47,7 +49,8 @@ pub(crate) enum Place {
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
     Execute,
-    /// After the send: the ranges the flight declares, until the return.
+    /// After the send: the ranges the flight declares and its joining the
+    /// line, until the next group or the return.
     After,
     /// A submission that is waited for: from its execute to the return.
     Sync,
@@ -88,17 +91,115 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
-    /// With `LARP_CARD_TIMES`: the stage of `Host::submit` this thread is
-    /// in and when it began ([`STAGE_US`]).
+    /// With `LARP_CARD_TIMES`: the stage of a submission this thread is
+    /// in and when it began ([`STAGE_NS`]).
     static TIMED: Cell<Option<(Place, std::time::Instant)>> = const { Cell::new(None) };
+    /// With `LARP_CARD_TIMES`: nanoseconds the submission this thread is in
+    /// has spent in each stage so far.
+    static STAGE_SO_FAR: Cell<[u64; STAGES]> = const { Cell::new([0; STAGES]) };
 }
 
-/// The stages of `Host::submit` up to [`Place::Sync`].
+/// The stages of a submission up to [`Place::Sync`].
 const STAGES: usize = Place::Sync as usize + 1;
 
-/// With `LARP_CARD_TIMES`: microseconds the submissions spent in each
-/// stage since the last line, on whatever thread prepared them ([`report`]).
-static STAGE_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+/// With `LARP_CARD_TIMES`: nanoseconds the submissions spent in each
+/// stage since the last line, on whatever thread prepared them ([`report`]),
+/// and the most one of them did.
+static STAGE_NS: [Seen; STAGES] = [const { Seen::new() }; STAGES];
+
+/// A number of each submission: all of them together, and the most in one.
+struct Seen(AtomicU64, AtomicU64);
+
+impl Seen {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0), AtomicU64::new(0))
+    }
+
+    fn add(&self, all: u64, most: u64) {
+        self.0.fetch_add(all, Ordering::Relaxed);
+        self.1.fetch_max(most, Ordering::Relaxed);
+    }
+
+    /// Both since the last time.
+    fn take(&self) -> (u64, u64) {
+        (self.0.swap(0, Ordering::Relaxed), self.1.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// What preparing a group of lists looks through ([`looked`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Looked {
+    /// The lists' steps, and of them the refreshes of host copies and the
+    /// ranges their shaders are declared to write.
+    pub(crate) steps: u64,
+    pub(crate) refreshes: u64,
+    pub(crate) writes: u64,
+    /// The ranges flights in the air may write, joined per host copy: each
+    /// refresh is held against them.
+    pub(crate) in_the_air: u64,
+    /// The ranges shaders may be writing in the copy refreshed, over all
+    /// the refreshes, and the most in one copy.
+    pub(crate) pending: u64,
+    pub(crate) most_pending: u64,
+}
+
+/// [`Looked`] of the groups prepared since the last line, in its order
+/// (`most_pending` as the most of `pending`), and how many groups.
+static LOOKED: [Seen; 5] = [const { Seen::new() }; 5];
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+
+/// In a submission that is timed (`LARP_CARD_TIMES`): what preparing the
+/// next group of its lists looks through. The time counting it takes is not
+/// the submission's.
+pub(crate) fn looked(count: impl FnOnce() -> Looked) {
+    let Some((place, since)) = TIMED.with(|t| t.get()) else { return };
+    let began = std::time::Instant::now();
+    let l = count();
+    for (seen, (all, most)) in LOOKED.iter().zip([
+        (l.steps, l.steps),
+        (l.refreshes, l.refreshes),
+        (l.writes, l.writes),
+        (l.in_the_air, l.in_the_air),
+        (l.pending, l.most_pending),
+    ]) {
+        seen.add(all, most);
+    }
+    GROUPS.fetch_add(1, Ordering::Relaxed);
+    TIMED.with(|t| t.set(Some((place, since + began.elapsed()))));
+}
+
+/// With `LARP_CARD_TIMES`: since the last line, the submissions that settled
+/// the flights because title bytes could not be put in beside what they
+/// write, by why (`crate::shadow::MERGE_SETTLES`), and the nanoseconds they
+/// waited.
+static MERGE_SETTLED: [(AtomicU64, Seen); 4] = [const { (AtomicU64::new(0), Seen::new()) }; 4];
+
+/// In a submission that is timed (`LARP_CARD_TIMES`): it settled the flights
+/// for reason `why` of [`MERGE_SETTLED`], for so long.
+pub(crate) fn merge_settled(why: usize, waited: std::time::Duration) {
+    if TIMED.with(|t| t.get()).is_none() {
+        return;
+    }
+    let (count, ns) = &MERGE_SETTLED[why];
+    count.fetch_add(1, Ordering::Relaxed);
+    let waited = waited.as_nanos() as u64;
+    ns.add(waited, waited);
+}
+
+/// With `LARP_CARD_TIMES`: since the last line, the submissions that asked the
+/// write watch again, with nothing to wait for, because flights had landed:
+/// those that wrote the source of a step taken off the card's plan
+/// (`crate::host`'s `recheck_plan`); those that wrote a copy while the title's
+/// bytes were put in beside them (`Shadow::merge_under_writes`).
+static ASKED_AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+/// In a submission that is timed (`LARP_CARD_TIMES`): counts it in a place
+/// of [`ASKED_AGAIN`].
+pub(crate) fn asked_again(why: usize) {
+    if TIMED.with(|t| t.get()).is_some() {
+        ASKED_AGAIN[why].fetch_add(1, Ordering::Relaxed);
+    }
+}
 
 /// Submissions timed since the last line.
 static TIMED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
@@ -165,8 +266,38 @@ fn time_to(next: Option<Place>) {
     if let Some((place, since)) = TIMED.with(|t| t.replace(next.map(|p| (p, now)))) {
         let i = place as usize;
         if i < STAGES {
-            STAGE_US[i].fetch_add(now.duration_since(since).as_micros() as u64, Ordering::Relaxed);
+            STAGE_SO_FAR.with(|s| {
+                let mut ns = s.get();
+                ns[i] += now.duration_since(since).as_nanos() as u64;
+                s.set(ns);
+            });
         }
+    }
+    if next.is_none() {
+        for (seen, ns) in STAGE_NS.iter().zip(STAGE_SO_FAR.with(|s| s.replace([0; STAGES]))) {
+            seen.add(ns, ns);
+        }
+    }
+}
+
+/// How many submissions were timed since the last line, and nanoseconds of
+/// them in `place`.
+#[cfg(test)]
+pub(crate) fn timed(place: Place) -> (u64, u64) {
+    (TIMED_SUBMISSIONS.load(Ordering::Relaxed), STAGE_NS[place as usize].0.load(Ordering::Relaxed))
+}
+
+/// What the groups prepared since the last line looked through, together.
+#[cfg(test)]
+pub(crate) fn looked_through() -> Looked {
+    let all = |i: usize| LOOKED[i].0.load(Ordering::Relaxed);
+    Looked {
+        steps: all(0),
+        refreshes: all(1),
+        writes: all(2),
+        in_the_air: all(3),
+        pending: all(4),
+        most_pending: LOOKED[4].1.load(Ordering::Relaxed),
     }
 }
 
@@ -174,6 +305,7 @@ fn time_to(next: Option<Place>) {
 fn stage_words(i: usize) -> &'static str {
     [
         "the submission lock",
+        "splitting it",
         "plan_card_order",
         "late_blocked",
         "sweep",
@@ -193,28 +325,70 @@ fn stage_words(i: usize) -> &'static str {
     ][i]
 }
 
-/// With `LARP_CARD_TIMES`: an INFO line of the CPU time the submissions
-/// took per frame, by stage, the heaviest first.
+/// The CPU time the submissions took since the last line, over the `frames`
+/// presented since: by stage, the heaviest first, each with the most in one
+/// submission; what preparing them looked through ([`Looked`]); their
+/// settles for title bytes ([`MERGE_SETTLED`]), each reason's longest beside
+/// its milliseconds a frame; and [`ASKED_AGAIN`].
+pub(crate) fn by_stage(frames: f64) -> String {
+    let ns: [(u64, u64); STAGES] = std::array::from_fn(|i| STAGE_NS[i].take());
+    let count = TIMED_SUBMISSIONS.swap(0, Ordering::Relaxed);
+    let total: u64 = ns.iter().map(|n| n.0).sum();
+    let mut order: Vec<usize> = (0..STAGES).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(ns[i].0));
+    let parts: Vec<String> = order
+        .iter()
+        .filter(|&&i| ns[i].0 > 0)
+        .map(|&i| format!("{} {:.2} ({:.2})", stage_words(i), ns[i].0 as f64 / 1e6 / frames, ns[i].1 as f64 / 1e6))
+        .collect();
+    let groups = GROUPS.swap(0, Ordering::Relaxed);
+    let looked: [(u64, u64); 5] = std::array::from_fn(|i| LOOKED[i].take());
+    // Per group of lists, the last per refresh.
+    let of = [groups, groups, groups, groups, looked[1].0];
+    let words = [
+        "steps",
+        "of them refreshes",
+        "declared shader writes",
+        "ranges flights in the air may write",
+        "ranges shaders may be writing in the copy a refresh is of",
+    ];
+    let looked: Vec<String> = (0..5)
+        .map(|i| format!("{} {:.1} ({})", words[i], looked[i].0 as f64 / of[i].max(1) as f64, looked[i].1))
+        .collect();
+    let settled: Vec<String> = MERGE_SETTLED
+        .iter()
+        .zip(["not write-watched", "the journal could not say", "no snapshot", "too many changed runs"])
+        .map(|((count, ns), why)| {
+            let (count, (all, most)) = (count.swap(0, Ordering::Relaxed), ns.take());
+            format!("{why} {count} times, {:.2} ({:.2})", all as f64 / 1e6 / frames, most as f64 / 1e6)
+        })
+        .collect();
+    format!(
+        "{:.2} in all, {:.1} submissions a frame; {}; prepared in {:.1} groups of lists a frame, each against \
+         on average (at most): {}; flights settled for the title's bytes under shader writes: {}; the write watch \
+         asked again for flights landed under a step taken off the card's plan {} times, under the title's bytes \
+         going in {} times",
+        total as f64 / 1e6 / frames,
+        count as f64 / frames,
+        parts.join(", "),
+        groups as f64 / frames,
+        looked.join(", "),
+        settled.join(", "),
+        ASKED_AGAIN[0].swap(0, Ordering::Relaxed),
+        ASKED_AGAIN[1].swap(0, Ordering::Relaxed)
+    )
+}
+
+/// With `LARP_CARD_TIMES`: INFO lines of the submissions' CPU time by stage
+/// ([`by_stage`]) and of the title's present by part.
 pub(crate) fn report(frames: f64) {
     if !crate::cardzones::times() || frames <= 0.0 {
         return;
     }
-    let us: [u64; STAGES] = std::array::from_fn(|i| STAGE_US[i].swap(0, Ordering::Relaxed));
-    let count = TIMED_SUBMISSIONS.swap(0, Ordering::Relaxed);
-    let total: u64 = us.iter().sum();
-    let mut order: Vec<usize> = (0..STAGES).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(us[i]));
-    let parts: Vec<String> = order
-        .iter()
-        .filter(|&&i| us[i] > 0)
-        .map(|&i| format!("{} {:.2}", stage_words(i), us[i] as f64 / 1e3 / frames))
-        .collect();
     tracing::info!(
-        "the submissions' CPU time by stage (LARP_CARD_TIMES), ms per frame over {frames:.0} frames: {:.2} in all, \
-         {:.1} submissions a frame; {}",
-        total as f64 / 1e3 / frames,
-        count as f64 / frames,
-        parts.join(", ")
+        "the submissions' CPU time by stage (LARP_CARD_TIMES), ms per frame over {frames:.0} frames (the most in one \
+         submission): {}",
+        by_stage(frames)
     );
     let p: [f64; PRESENT_PARTS] =
         std::array::from_fn(|i| PRESENT_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
@@ -241,6 +415,7 @@ fn of(place: Place) -> Zone {
     }
     Zone::at(match place {
         Place::Lock => at!("submit: the submission lock"),
+        Place::Split => at!("submit: where to split it"),
         Place::Plan => at!("submit: plan_card_order"),
         Place::Blocked => at!("submit: late_blocked"),
         Place::Sweep => at!("submit: sweep"),
@@ -288,7 +463,8 @@ pub(crate) fn enter(place: Place) -> Opened {
     Opened { zone: Some(zone), outer, timed: false }
 }
 
-/// `Host::submit` until the guard goes: its first stage is the lock.
+/// A submission, the title's (`Host::send_late`) or one of the layer's own
+/// (`Host::submit`), until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     if crate::cardzones::times() {
         TIMED_SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
@@ -321,7 +497,8 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
-    if (place as usize) < STAGES && TIMED.with(|t| t.get().is_some()) {
+    // (A place that is no stage ends the stage before it and is not counted.)
+    if TIMED.with(|t| t.get().is_some()) {
         time_to(Some(place));
     }
     if !larp_tracy::ON {

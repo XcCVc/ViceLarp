@@ -2260,7 +2260,7 @@ fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -
 
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };

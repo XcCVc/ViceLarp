@@ -4,8 +4,8 @@
 //! frame's jitter puts it, the vectors from this frame to the one before, without the jitter.
 //!
 //! Time runs from 0, the older frame A, to 1, the newer one B; every body and the camera move evenly between.
-//! Lengths are in meters. What the title's motion vectors do not describe (a shadow, glass, the interface) is in the
-//! picture alone.
+//! Lengths are in meters. What the title's motion vectors do not describe (a shadow, glass, rain, what a mirror shows,
+//! the interface) is in the picture alone.
 
 pub(super) type V3 = [f32; 3];
 
@@ -46,6 +46,10 @@ pub(super) enum Paint {
     Wall(V3),
     /// One color, a little mottled.
     Plain(V3),
+    /// A wheel's side: a dark tire round a bright rim of five spokes.
+    Spokes,
+    /// Shows what a ray thrown back from it meets.
+    Mirror,
 }
 
 #[derive(Clone, Copy)]
@@ -54,15 +58,34 @@ pub(super) enum Shape {
     Box(V3),
     /// Its radius on each axis.
     Ball(V3),
+    /// A flat fence along z: half its length and height, and of every `every` meters `wide` are a board. A rail runs
+    /// along its top.
+    Fence { long: f32, high: f32, every: f32, wide: f32 },
 }
 
-/// A solid thing: its middle at time 0 and its move to time 1.
+/// A solid thing: its middle at time 0, its move to time 1, and how far it turns about its z axis by then (radians; a
+/// wheel: its shape has to be round there).
 #[derive(Clone, Copy)]
 pub(super) struct Body {
     pub shape: Shape,
     pub at: V3,
     pub moves: V3,
+    pub spin: f32,
     pub paint: Paint,
+}
+
+impl Body {
+    /// Where the point of the body that is at `p` in the world at the time `t` is at the time `to`.
+    fn carried(&self, p: V3, t: f32, to: f32) -> V3 {
+        let own = sub(p, add(self.at, scale(self.moves, t)));
+        add(add(self.at, scale(self.moves, to)), turned(own, self.spin * (to - t)))
+    }
+}
+
+/// `a` turned about the z axis.
+fn turned(a: V3, by: f32) -> V3 {
+    let (s, c) = by.sin_cos();
+    [a[0] * c - a[1] * s, a[0] * s + a[1] * c, a[2]]
 }
 
 /// A shadow on the ground, `dark` at its middle.
@@ -91,6 +114,8 @@ pub(super) struct Scene {
     pub shadows: Vec<Shadow>,
     /// A pane of tinted glass (a body that covers without depth or motion of its own).
     pub glass: Option<(Body, f32)>,
+    /// Rain: how far it falls from A to B.
+    pub rain: Option<f32>,
     /// The interface drawn over the picture, unmoved.
     pub hud: bool,
     /// A sight's dot at the middle, unmoved: so many pixels each way.
@@ -185,6 +210,12 @@ fn meet(body: &Body, t: f32, from: V3, ray: V3) -> Option<(f32, V3, V3)> {
             let n = [at[0] / (r[0] * r[0]), at[1] / (r[1] * r[1]), at[2] / (r[2] * r[2])];
             Some((z, at, scale(n, 1.0 / dot(n, n).sqrt())))
         }
+        Shape::Fence { long, high, every, wide } => {
+            let z = -o[0] / if ray[0].abs() < 1e-9 { 1e-9 } else { ray[0] };
+            let at = add(o, scale(ray, z));
+            let solid = at[2].rem_euclid(every) < wide || at[1] > high - 0.1;
+            (z >= NEAR && at[1].abs() < high && at[2].abs() < long && solid).then_some((z, at, [-ray[0].signum(), 0.0, 0.0]))
+        }
     }
 }
 
@@ -251,6 +282,12 @@ fn color(paint: Paint, hit: &Hit, foot: f32) -> V3 {
             mix(scale(c, brick), [0.16, 0.22, 0.30], pane)
         }
         Paint::Plain(c) => scale(c, 0.8 + 0.4 * mottle(uv, 1.6, foot)),
+        Paint::Spokes => {
+            let far = hit.at[0].hypot(hit.at[1]);
+            let spoke = (hit.at[1].atan2(hit.at[0]) * 5.0).cos() > 0.2;
+            if far < 0.05 || (0.21..0.25).contains(&far) || (far < 0.21 && spoke) { [0.78, 0.78, 0.80] } else { [0.05; 3] }
+        }
+        Paint::Mirror => [0.0; 3],
     };
     let sun = 0.62 + 0.38 * dot(hit.normal, [0.45, 0.77, -0.45]).max(0.0);
     scale(base, sun)
@@ -329,7 +366,15 @@ impl Scene {
             let slant = (dot(ray, hit.normal).abs() / dot(ray, ray).sqrt()).max(0.02);
             let foot = hit.z * wide * 2.0 * view.half[1] / slant.sqrt();
             let paint = if hit.id == GROUND { self.ground } else { self.bodies[hit.id].paint };
-            let mut c = color(paint, &hit, foot);
+            if matches!(paint, Paint::Mirror) {
+                let back = sub(ray, scale(hit.normal, 2.0 * dot(ray, hit.normal)));
+                return self.reflected(add(view.at, scale(ray, hit.z)), back, t, wide * 2.0 * view.half[1]);
+            }
+            let painted = match hit.id {
+                GROUND => hit,
+                id => Hit { at: turned(hit.at, -self.bodies[id].spin * t), ..hit },
+            };
+            let mut c = color(paint, &painted, foot);
             if hit.id == GROUND {
                 for s in &self.shadows {
                     let d = [0, 1].map(|i| ((hit.at[i * 2] - s.at[i] - s.moves[i] * t) / s.half[i]).abs());
@@ -347,7 +392,40 @@ impl Scene {
             let Paint::Plain(tint) = pane.paint else { return c };
             c = mix(c, tint, *share);
         }
+        if let Some(fall) = self.rain {
+            c = mix(c, [0.80, 0.84, 0.90], Self::drops(ray, fall * t, wide * 2.0 * view.half[1]) * 0.45);
+        }
         scale(c, self.light)
+    }
+
+    /// What a mirror at `from` shows along `ray`, of the bodies' and the ground's own paint; `foot`: a sample's width
+    /// a meter ahead.
+    fn reflected(&self, from: V3, ray: V3, t: f32, foot: f32) -> V3 {
+        let ahead = scale(ray, 1.0 / dot(ray, ray).sqrt());
+        let behind = View { at: from, right: [1.0, 0.0, 0.0], up: [0.0, 1.0, 0.0], ahead, half: [1.0, 1.0] };
+        let hit = self.hit(&behind, t, ahead);
+        let c = match hit.id {
+            SKY => Self::sky(ahead),
+            GROUND => color(self.ground, &hit, hit.z * foot * 4.0),
+            id => color(self.bodies[id].paint, &hit, hit.z * foot),
+        };
+        scale(c, self.light * 0.9)
+    }
+
+    /// How much of a sample `ray` looks through is a falling drop's streak: three sheets of them round the camera,
+    /// `fallen` meters down since time 0.
+    fn drops(ray: V3, fallen: f32, foot: f32) -> f32 {
+        let turn = ray[0].atan2(ray[2]);
+        let up = ray[1] / ray[0].hypot(ray[2]);
+        let one = |k: i32| {
+            let far = 2.0 + 2.5 * k as f32;
+            let (x, thick) = (turn * far / 0.11, (0.004f32).max(foot * far * 0.7) / 0.11);
+            let column = x.floor() as i32;
+            let y = (up * far + fallen) / 1.4 + hash(column, 40 + k);
+            let hit = (x.rem_euclid(1.0) - 0.5).abs() < thick / 2.0 && y.rem_euclid(1.0) < 0.22 && hash(column, y.floor() as i32) > 0.35;
+            f32::from(u8::from(hit))
+        };
+        one(0).max(one(1)).max(one(2))
     }
 
     /// The picture at time `t`, `samples` squared of them a pixel, before the interface and noise.
@@ -470,7 +548,7 @@ impl Scene {
                 let was = match hit.id {
                     SKY => ray,
                     GROUND => sub(hit.at, before.at),
-                    id => sub(sub(add(now.at, scale(ray, hit.z)), scale(self.bodies[id].moves, share)), before.at),
+                    id => sub(self.bodies[id].carried(add(now.at, scale(ray, hit.z)), t, t - share), before.at),
                 };
                 let (from, _) = before.place(was);
                 // Inverted depth: 1 at the near plane, 0 at the far one.
@@ -497,7 +575,7 @@ impl Scene {
                     let d = match hit.id {
                         SKY => ray,
                         GROUND => sub(hit.at, view.at),
-                        id => sub(add(add(views[0].at, scale(ray, hit.z)), scale(self.bodies[id].moves, at - t)), view.at),
+                        id => sub(self.bodies[id].carried(add(views[0].at, scale(ray, hit.z)), t, at), view.at),
                     };
                     let (p, z) = view.place(d);
                     if z <= 0.0 || !(0.0..1.0).contains(&p[0]) || !(0.0..1.0).contains(&p[1]) {
@@ -528,7 +606,7 @@ impl Scene {
 }
 
 fn body(shape: Shape, at: V3, moves: V3, paint: Paint) -> Body {
-    Body { shape, at, moves, paint }
+    Body { shape, at, moves, spin: 0.0, paint }
 }
 
 /// A street: houses on both sides, posts along the road, a few cars that stand.
@@ -580,6 +658,7 @@ pub(super) fn all() -> Vec<Scene> {
         bodies: street(),
         shadows: Vec::new(),
         glass: None,
+        rain: None,
         hud: false,
         dot: 0,
         light: 1.0,
@@ -685,5 +764,76 @@ pub(super) fn all() -> Vec<Scene> {
             s.light = 0.035;
             s.noise = 5.0;
         }),
+        with("fence", &|s| past_a_fence(s, 0.6)),
+        with("fence and interface", &|s| {
+            past_a_fence(s, 0.6);
+            s.hud = true;
+        }),
+        with("wheels", &|s| {
+            // A car beside, a little faster than the camera with it.
+            s.path = Path { at: [[0.0, 1.2, 0.0], [0.55, 1.2, 0.0]], yaw: [0.0, 0.0], pitch: -0.06 };
+            on_wheels(s, car, [-0.6, 0.0, 6.0]);
+        }),
+        with("wheels, crossing", &|s| {
+            // The same car going by before a standing camera: its wheels move as far as they turn.
+            s.path = Path { at: [[0.0, 1.2, 0.0]; 2], yaw: [0.0, 0.0], pitch: -0.06 };
+            on_wheels(s, car, [-0.6, 0.0, 6.0]);
+        }),
+        with("wheels, aslant", &|s| {
+            // From beside and before it: the wheels are narrower than high.
+            s.path = Path { at: [[0.0, 1.2, 0.0], [0.60, 1.2, 0.0]], yaw: [-0.75, -0.75], pitch: -0.06 };
+            on_wheels(s, car, [-5.0, 0.0, 5.0]);
+        }),
+        with("rain", &|s| {
+            s.path = Path { at: [eye, [0.0, 1.7, 0.25]], yaw: [0.0, turn(0.02)], pitch: 0.0 };
+            s.rain = Some(0.16);
+        }),
+        with("wires", &|s| {
+            // Under the wires along and across a street, looking up at them.
+            s.path = Path { at: [eye, [0.18, 1.7, 0.35]], yaw: [0.0, turn(0.03)], pitch: 0.22 };
+            for k in 0..4 {
+                let at = [-4.5 + 2.6 * k as f32, 7.0 + 0.35 * (k % 3) as f32, 40.0];
+                s.bodies.push(body(Shape::Box([0.012, 0.012, 38.0]), at, [0.0; 3], Paint::Plain([0.05; 3])));
+            }
+            for k in 0..5 {
+                let at = [0.0, 6.6 + 0.3 * (k % 2) as f32, 9.0 + 6.0 * k as f32];
+                s.bodies.push(body(Shape::Box([9.0, 0.012, 0.012]), at, [0.0; 3], Paint::Plain([0.05; 3])));
+            }
+        }),
+        with("mirror", &|s| {
+            // From the driver's seat: the mirror and the dashboard go with the camera, the street goes by, and the
+            // mirror shows the houses and the car behind.
+            let moves = [0.0, 0.0, 0.7];
+            s.path = Path { at: [[0.0, 1.3, 0.0], [0.0, 1.3, 0.7]], yaw: [0.0, 0.0], pitch: -0.02 };
+            s.bodies.push(body(Shape::Box([0.17, 0.09, 0.01]), [0.38, 1.20, 0.75], moves, Paint::Plain([0.06; 3])));
+            s.bodies.push(body(Shape::Box([0.15, 0.075, 0.01]), [0.38, 1.20, 0.735], moves, Paint::Mirror));
+            s.bodies.push(body(Shape::Box([1.2, 0.12, 0.25]), [0.0, 0.85, 0.85], moves, Paint::Plain([0.10, 0.09, 0.09])));
+            s.bodies.push(body(Shape::Box([5.0, 9.0, 14.0]), [19.0, 9.0, -17.0], [0.0; 3], Paint::Wall([0.62, 0.50, 0.40])));
+            s.bodies.push(body(Shape::Box([0.95, 0.7, 2.2]), [5.4, 0.75, -11.0], [0.0, 0.0, 0.9], Paint::Plain([0.80, 0.70, 0.12])));
+        }),
     ]
+}
+
+/// A car at `at` going 0.62 meters a frame along x, on wheels that turn with it.
+fn on_wheels(s: &mut Scene, car: impl Fn(V3, V3, V3) -> [Body; 2], at: V3) {
+    let moves = [0.62, 0.0, 0.0];
+    s.bodies.extend(car(at, moves, [0.70, 0.12, 0.10]));
+    for side in [-1.4, 1.4] {
+        let wheel = body(Shape::Ball([0.34, 0.34, 0.12]), add(at, [side, 0.34, -0.95]), moves, Paint::Spokes);
+        s.bodies.push(Body { spin: -moves[0] / 0.34, ..wheel });
+    }
+    s.shadows.push(Shadow { at: [at[0], at[2]], moves: [moves[0], 0.0], half: [2.4, 1.2], dark: 0.55 });
+}
+
+/// The view out of a car's side window: a fence of boards 5 m away, houses and trees behind it, `by` meters a frame.
+fn past_a_fence(s: &mut Scene, by: f32) {
+    let side = std::f32::consts::FRAC_PI_2;
+    s.path = Path { at: [[0.0, 1.5, 20.0], [0.0, 1.5, 20.0 + by]], yaw: [side, side], pitch: 0.0 };
+    let fence = Shape::Fence { long: 60.0, high: 0.8, every: 0.42, wide: 0.16 };
+    s.bodies.push(body(fence, [5.0, 0.8, 20.0], [0.0; 3], Paint::Plain([0.50, 0.36, 0.22])));
+    for k in 0..6i32 {
+        let at = [10.0 + 2.0 * hash(k, 3), 1.7, 8.0 + 4.5 * k as f32];
+        s.bodies.push(body(Shape::Ball([1.3, 1.5, 1.3]), add(at, [0.0, 1.6, 0.0]), [0.0; 3], Paint::Plain([0.12, 0.30, 0.10])));
+        s.bodies.push(body(Shape::Box([0.12, 1.2, 0.12]), sub(at, [0.0, 0.5, 0.0]), [0.0; 3], Paint::Plain([0.20, 0.14, 0.09])));
+    }
 }

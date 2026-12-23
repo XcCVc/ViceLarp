@@ -21,7 +21,7 @@ cbuffer Constants : register(b0)
     uint2 osz;      // the picture's size
     float2 vscale;  // B's motion vectors to render pixels
     float t;        // this generated frame's time, 0 (A) to 1 (B)
-    uint level;     // passes 4 and 5: the finer level of the two
+    uint level;     // passes 4 and 5: the finer level of the two; pass 1: 1 to ask whether the camera went on (F_CUT)
     uint flags;
     float nearp;    // the near and far plane distances
     float farp;
@@ -47,6 +47,7 @@ cbuffer Constants : register(b0)
 #define F_NOBOTH 128u
 #define F_MVFLIP 256u  // the title's vectors point the other way
 #define F_PQ 512u      // the picture is HDR10 PQ (R10G10B10A2_UNORM)
+#define F_CUT 1024u    // A is right behind a cut: the camera's move to it is not known
 #define F_NOFRINGE 0x80000000u
 
 float3 pq_encode(float3 lin)
@@ -79,6 +80,9 @@ RWTexture2D<uint> still : register(u11);
 SamplerState linearClamp : register(s0);
 
 static const float FILLED = 0.75;
+// Past the most of 1 + `ratio`: what is there turns on the screen, a wheel (`turn_at`). `dil` has how it moves as a
+// whole then, and `lvl` how far it has come from B.
+static const float TURNS = 16.0;
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
 float meters(float rz)
@@ -109,11 +113,55 @@ float share(float k) { return (1.0 - t) * k / ((1.0 - t) * k + t); }
 bool inside(float2 q) { return all(q >= float2(0.0, 0.0)) && all(q < float2(osz)); }
 int2 texelB(float2 c) { return clamp(int2(floor(c * float2(rsz) / float2(osz) + jitter)), int2(0, 0), int2(rsz) - 1); }
 int2 texelA(float2 c) { return clamp(int2(floor(c * float2(rszA) / float2(osz) + jitterA)), int2(0, 0), int2(rszA) - 1); }
+#if PASS == 1 || PASS == 2 || PASS == 3 || PASS == 6 // ---------------- what turns ----------------
+#if PASS == 1
+float2 motionB(int2 q) { return mB(q); }
+#else
+float2 motionB(int2 q) { return ownB[clamp(q, int2(0, 0), int2(rsz) - 1)].xy; }
+#endif
+// How a motion changes to a texel beside, from how it does two texels on, `a`, and from two texels back, `b`: on both
+// sides, or, at the edge of a thing, on the side that is of the same one.
+float2 change(float2 a, float2 b)
+{
+    return 0.5 * (length(a - b) < 1.0 + 0.25 * length(a) ? 0.5 * (a + b) : dot(a, a) < dot(b, b) ? a : b);
+}
+// What turns goes along arcs, and its vectors are their chords: half way along those a wheel would have shrunk.
+// `to_A`: how what is round the texel `o` of B is turned from B to A; `angle` by how much, 0 where it is no turn (the
+// ground slides or grows, but nothing there goes round).
+float turn_at(int2 o, float2 m, out float2x2 to_A)
+{
+    to_A = float2x2(1.0, 0.0, 0.0, 1.0);
+    // (One look is enough for most: on what turns no two places move alike.)
+    const float2 right = motionB(o + int2(2, 0)) - m;
+    [branch] if (dot(right, right) < 0.04)
+        return 0.0;
+    const float2 x = change(right, m - motionB(o - int2(2, 0)));
+    const float2 y = change(motionB(o + int2(0, 2)) - m, m - motionB(o - int2(0, 2)));
+    to_A = float2x2(1.0 + x.x, y.x, x.y, 1.0 + y.y);
+    const float d = determinant(to_A), c = 0.5 * (to_A[0][0] + to_A[1][1]);
+    return d > 0.4 && d < 2.0 && c * c < 0.94 * d ? acos(c / sqrt(d)) : 0.0;
+}
+// The turn `to_A`, by `angle`, at the share `u` of its way.
+float2x2 part_of(float2x2 to_A, float angle, float u)
+{
+    const float size = sqrt(determinant(to_A));
+    const float a = sin(u * angle) / sin(angle) / size, b = sin((1.0 - u) * angle) / sin(angle);
+    return pow(size, u) *
+           float2x2(a * to_A[0][0] + b, a * to_A[0][1], a * to_A[1][0], a * to_A[1][1] + b);
+}
+// From the middle of what turns to the place that moves by `m`, where it all moves by `whole`.
+float2 from_middle(float2x2 to_A, float2 m, float2 whole)
+{
+    const float2 r = m - whole;
+    const float4 j = float4(to_A[0][0] - 1.0, to_A[0][1], to_A[1][0], to_A[1][1] - 1.0);
+    return float2(j.w * r.x - j.y * r.y, j.x * r.y - j.z * r.x) / (j.x * j.w - j.y * j.z);
+}
+#endif
 #if PASS == 1 // ---------------- prep: dilate B's motion by nearest depth ----------------
 // What is in A's texel `o` moves from B to A by this, in B's render pixels: as the camera moved it since, and as it
 // moved itself up to A, over level ground (its motion then gives how far, and how far away, unless it is near the
 // height of the eye).
-float2 follow(int2 o, float4 a)
+float2 as_before(int2 o, float4 a)
 {
     const float2 at = (float2(o) + 0.5 - jitterA) / float2(rszA);
     const float z = min(meters(a.z), 1e4);
@@ -138,9 +186,67 @@ float2 follow(int2 o, float4 a)
     const float w = max(q.z, 1e-3);
     return (at - float2(q.x / w * 0.5 + 0.5, 0.5 - q.y / w * 0.5)) * float2(rsz);
 }
+// Right behind a cut the camera's move to A is not known, and taken for the one since (`beforeA`). Whether A's own
+// motion says so too at the `n`th of 64 places over the picture, for what stands still in the world there.
+static const uint AGREE = 16; // of 64: the camera went on as it did
+uint agrees(uint2 n)
+{
+    const int2 o = int2((n * 2 + 1) * rszA / 16);
+    const float4 a = ownA[o];
+    const float2 at = (float2(o) + 0.5 - jitterA) / float2(rszA);
+    const float4 p = float4(float3(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 1.0) * min(meters(a.z), 1e4), 1.0);
+    const float3 stood = float3(dot(beforeA[0], p), dot(beforeA[1], p), dot(beforeA[2], p));
+    const float2 swept = (float2(stood.x, -stood.y) / max(stood.z, 1e-3) * 0.5 + 0.5 - at) * float2(rszA);
+    return length(a.xy - swept) < 1.0 + 0.1 * length(swept) ? 1u : 0u;
+}
+// What is in A's texel `o` moves from B to A by this. Where the camera did not go on as it did, as what stands still in
+// the world moves, unless B's own motion where it leads to says as before (it stands still on the screen).
+float2 follow(int2 o, float4 a)
+{
+    const float2 m = as_before(o, a);
+    [branch] if ((flags & F_CUT) == 0u)
+        return m;
+    [branch] if (keys[0] >= AGREE)
+        return m;
+    const float2 at = (float2(o) + 0.5 - jitterA) / float2(rszA);
+    const float z = min(meters(a.z), 1e4);
+    const int2 there = int2(floor(at * float2(rsz) + jitter - m));
+    [branch] if (length(mB(there) - m) < 1.0 + 0.05 * length(m) && abs(meters(rzB(there)) - z) < 0.2 * z + 0.3)
+        return m;
+    const float4 p = float4(float3(at.x * 2.0 - 1.0, 1.0 - at.y * 2.0, 1.0) * z, 1.0);
+    const float3 q = float3(dot(toB[0], p), dot(toB[1], p), dot(toB[2], p));
+    const float w = max(q.z, 1e-3);
+    return (at - float2(q.x / w * 0.5 + 0.5, 0.5 - q.y / w * 0.5)) * float2(rsz);
+}
+// How what turns at B's texel `o` moves as a whole: as the first thing over it that does not turn and is about as far
+// away does, a wheel's car. `change` is how much the motion changes there from a texel to the next.
+bool moves_as(int2 o, float change, out float2 whole)
+{
+    const float z = meters(rzB(o));
+    float up = 3.0;
+    whole = float2(0.0, 0.0);
+    for (int i = 0; i < 14 && float(o.y) >= up; ++i, up *= 1.4)
+    {
+        const int2 q = o - int2(0, int(up));
+        whole = mB(q);
+        if (length(mB(q + int2(2, 0)) - whole) < 0.7 * change)
+            return abs(meters(rzB(q)) - z) < 0.1 * z + 0.2;
+    }
+    return false;
+}
+// The places round a texel: 0 is itself, 1 to 8 those beside it, 9 to 16 the same twice as far.
+static const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1),
+                              int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
+static const int ROWS[9] = { 6, 7, 8, 5, 0, 1, 4, 3, 2 };
+int2 around(int i) { return i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)); }
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);
+    [branch] if (level != 0u) // (one group, right behind a cut, before the pass itself)
+    {
+        InterlockedAdd(keys[0], agrees(id.xy));
+        return;
+    }
     if ((flags & F_ANEW) == 0u && o.x < int(rszA.x) && o.y < int(rszA.y))
     {
         const float4 a = ownA[o];
@@ -148,59 +254,72 @@ float2 follow(int2 o, float4 a)
     }
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
+    // How near what is round the texel is: itself and the eight beside it (row by row: of the equally near the first
+    // counts), then the eight twice as far. (Unrolled: `ds` is 17 registers then, not memory read at a moving index.)
+    float ds[17];
     float bd = -1.0;
-    float2 bm = float2(0.0, 0.0);
-    for (int dy = -1; dy <= 1; ++dy)
-        for (int dx = -1; dx <= 1; ++dx)
+    int nearest = 0;
+    [unroll] for (int n = 0; n < 9; ++n)
+    {
+        const int i = ROWS[n];
+        ds[i] = rzB(o + around(i));
+        if (ds[i] > bd)
         {
-            const int2 q = o + int2(dx, dy);
-            const float d = rzB(q);
-            if (d > bd)
-            {
-                bd = d;
-                bm = mB(q);
-            }
+            bd = ds[i];
+            nearest = i;
         }
+    }
+    const float2 mo = mB(o);
+    float2 bm = nearest == 0 ? mo : mB(o + around(nearest));
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
     // beside it as a streak in the object's color. Where something clearly farther is within 2 texels, take, of the
     // texels about as near as the nearest, the one whose motion differs most from that farther thing's.
-    if (bd > 0.0 && (flags & F_NOEDGE) == 0u)
+    [branch] if (bd > 0.0 && (flags & F_NOEDGE) == 0u)
     {
-        const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1), int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
-        float2 ms[17];
-        float ds[17];
         float fd = 1e30;
-        float2 fm = float2(0.0, 0.0);
-        for (int i = 0; i < 17; ++i)
+        int farthest = 0;
+        [unroll] for (int i = 1; i < 17; ++i)
         {
-            const int2 q = o + (i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)));
-            ms[i] = mB(q);
-            ds[i] = rzB(q);
-            if (i > 0 && max(ds[i], 0.0) < fd)
+            if (i > 8)
+                ds[i] = rzB(o + around(i));
+            if (max(ds[i], 0.0) < fd)
             {
                 fd = max(ds[i], 0.0);
-                fm = ms[i];
+                farthest = i;
             }
         }
         const float zn = meters(bd), zf = meters(fd);
-        if (zf > zn * 1.2 + 0.1)
+        [branch] if (zf > zn * 1.2 + 0.1)
         {
+            const float2 fm = mB(o + around(farthest));
             float best = -1.0;
             for (int j = 0; j < 17; ++j)
-                if (ds[j] > bd * 0.9)
+                [branch] if (ds[j] > bd * 0.9)
                 {
-                    const float e = length(ms[j] - fm);
+                    const float2 m = mB(o + around(j));
+                    const float e = length(m - fm);
                     if (e > best)
                     {
                         best = e;
-                        bm = ms[j];
+                        bm = m;
                     }
                 }
         }
     }
     bd = max(bd, 0.0);
     dil[o] = float4(bm, bd, 1.0 + ratio((float2(o) + 0.5 - jitter) / float2(rsz), bd));
-    ownB[o] = float4(mB(o), rzB(o), max(max(rzB(o + int2(1, 0)), rzB(o - int2(1, 0))), max(rzB(o + int2(0, 1)), rzB(o - int2(0, 1)))));
+    [branch] if (bd > 0.0 && dot(mo, mo) > 4.0)
+    {
+        float2x2 to_A;
+        const float angle = turn_at(o, mo, to_A);
+        [branch] if (angle > 0.0)
+        {
+            float2 whole;
+            if (moves_as(o, length(float2(to_A[0][0] - 1.0, to_A[1][0])), whole))
+                dil[o] = float4(whole, max(ds[0], 0.0), TURNS);
+        }
+    }
+    ownB[o] = float4(mo, ds[0], max(max(ds[1], ds[5]), max(ds[3], ds[7])));
 }
 #elif PASS == 0 // ---------------- clear: keys and level 0 ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -239,19 +358,31 @@ void splat(float2 pos, uint key, float4 v)
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
-    const float4 v = dil[o];
+    float4 v = dil[o];
     if (v.w < 0.5)
         return;
+    float k = v.w - 1.0;
+    float2 gone = share(k) * v.xy;
+    [branch] if (v.w >= TURNS)
+    {
+        k = 1.0;
+        float2x2 to_A;
+        const float2 m = ownB[o].xy;
+        const float angle = turn_at(o, m, to_A);
+        const float2 r = from_middle(to_A, m, v.xy);
+        gone = (1.0 - t) * v.xy + mul(part_of(to_A, angle, 1.0 - t), r) - r;
+        v.xy = gone;
+    }
     // The nearest texel at the time t wins a place (the road just behind a car has come nearer by B). Depths of one
     // band tie (2 %; at 20 % a wall's near part lost to its far one in a turn), and of those the slower texel wins -
     // what stands still on screen is what was in front. The low bits are the texel's own place, so that one alone
     // matches `keys[i] == key` in PASS == 3 (two would write in no order, a shimmer on outlines).
-    const float k = v.w - 1.0, zt = v.z / ((1.0 - t) * k + t);
+    const float zt = v.z / ((1.0 - t) * k + t);
     const uint inv_speed = 255u - uint(min(int(length(v.xy)), 255));
     const uint tie = ((uint(o.y) & 0x7Fu) << 7) | (uint(o.x) & 0x7Fu);
     const uint band = zt > 0.0 ? (uint(clamp(int(floor((log2(zt) + 24.0) * DEPTH_BANDS)), 0, 1020)) + 2u) : 1u;
     const uint key = (band << 22) | (inv_speed << 14) | tie;
-    splat(float2(o) - jitter + share(v.w - 1.0) * v.xy, key, v);
+    splat(float2(o) - jitter + gone, key, v);
 }
 #elif PASS == 4 // ---------------- pyramid down: each cell = its farthest valid child ----------------
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
@@ -277,7 +408,7 @@ void splat(float2 pos, uint key, float4 v)
         if (q.x >= int(active_src.x) || q.y >= int(active_src.y))
             continue;
         const float4 v = lvl[level][q];
-        if (v.w > 0.5 && v.z < bd)
+        if (v.w > 0.5 && v.w < TURNS && v.z < bd)
         {
             bd = v.z;
             best = v;
@@ -333,6 +464,7 @@ float4 behind(float2 c, float4 v, float u)
 {
     const float2 sc = float2(osz) / float2(rsz), lim = float2(osz);
     float2 cm = v.xy;
+    float cz = v.z; // the depth of what moves by `cm`
     float3 best = v.xyz, near_ = v.xyz;
     float best_z = -1.0, near_r = 1e30;
     for (int it = 0; it < 5; ++it)
@@ -342,20 +474,77 @@ float4 behind(float2 c, float4 v, float u)
         const float4 a = ownA[iq];
         const float2 am = a.xy;
         const float rr = length(am - cm);
-        if (inside(q) && rr < near_r)
+        const bool nearer = rr < near_r, valid = rr < max(2.0, 0.25 * length(cm)) && meters(a.z) > best_z;
+        [branch] if (inside(q) && (nearer || valid))
         {
-            near_r = rr;
-            near_ = float3(cm, a.z);
-        }
-        if (inside(q) && rr < max(2.0, 0.25 * length(cm)) && meters(a.z) > best_z)
-        {
-            best_z = meters(a.z);
-            best = float3(cm, a.z);
+            // (Were it as assumed, B would show the same where it leads, or something nearer over it. Farther: it is
+            // not. So a fence's board is not taken for what is behind the gap beside it.)
+            const float2 qb = c - u * cm * sc;
+            if (!inside(qb) || meters(ownB[texelB(qb)].z) <= meters(a.z) * 1.05 + 0.1)
+            {
+                if (nearer)
+                {
+                    near_r = rr;
+                    // (What A shows there may be what hides it.)
+                    near_ = float3(cm, min(cz, a.z));
+                }
+                if (valid)
+                {
+                    best_z = meters(a.z);
+                    best = float3(cm, a.z);
+                }
+            }
         }
         cm = am;
+        cz = a.z;
         u = share(ratio(c / lim, a.z));
     }
     return best_z >= 0.0 ? float4(best, 1.0) : float4(near_, 0.0);
+}
+// Does A at `qA` or B at `qB` show something farther than `z`, with nothing nearer beside it? Its color then.
+bool farther(float2 qA, float2 qB, float z, out float4 o)
+{
+    const float4 a = ownA[texelA(qA)], b = ownB[texelB(qB)];
+    o = float4(0.0, 0.0, 0.0, 0.0);
+    if (inside(qA) && meters(max(a.z, a.w)) > z)
+    {
+        o = bilinear(frameA, qA);
+        return true;
+    }
+    if (inside(qB) && meters(max(b.z, b.w)) > z)
+    {
+        o = bilinear(frameB, qB);
+        return true;
+    }
+    return false;
+}
+// The background where neither frame shows it (the gap in a fence, hidden by one board in A and by the next in B), from
+// what is beside it: from where it would be in each frame, `qA` and `qB`, out both ways along `way` (how what hides it
+// moves) to the first place clearly farther than that is (`cover`, meters); the two by their nearness. False where
+// there is none.
+bool beside(float2 qA, float2 qB, float2 way, float cover, out float4 o)
+{
+    const float z = cover * 1.2 + 0.3;
+    const float2 d = dot(way, way) > 1.0 ? normalize(way) : float2(1.0, 0.0);
+    float4 one = float4(0.0, 0.0, 0.0, 0.0), other = one, there;
+    float to_one = 0.0, to_other = 0.0; // 0: not found yet
+    for (int k = 1; k < 13 && (to_one == 0.0 || to_other == 0.0); ++k)
+    {
+        const float s = 1.0 + 0.5 * float(k * k);
+        if (to_one == 0.0 && farther(qA + s * d, qB + s * d, z, there))
+        {
+            to_one = s;
+            one = there;
+        }
+        if (to_other == 0.0 && farther(qA - s * d, qB - s * d, z, there))
+        {
+            to_other = s;
+            other = there;
+        }
+    }
+    const float w1 = to_one > 0.0 ? 1.0 / to_one : 0.0, w2 = to_other > 0.0 ? 1.0 / to_other : 0.0;
+    o = (one * w1 + other * w2) / max(w1 + w2, 1e-6);
+    return w1 + w2 > 0.0;
 }
 float off(float3 a, float3 b)
 {
@@ -397,11 +586,24 @@ bool same_thing(float4 there, float2 m, float rz, float2 mine)
 {
     return meters(max(there.z, there.w)) > meters(rz) * 0.8 - 0.1 && length(m - mine) < 0.25 * length(mine) + 2.0;
 }
-// `want` against what is at `q`, a pixel of play each way: an edge that comes a little beside its place is the same.
-float differs(Texture2D<float4> tex, float2 q, float3 want)
+// Is all of A round the place `c` as far away as `z`? Beside an edge a pixel can be of the one thing and the motion it
+// is followed with the other's.
+bool all_as_far(float2 c, float z)
 {
-    float e = off(want, bilinear(tex, q).rgb);
-    for (int k = 0; k < 4 && e > 12.0; ++k)
+    bool same = true;
+    for (int k = 0; k < 4; ++k)
+    {
+        const float s = (k & 1) != 0 ? 1.0 : -1.0;
+        const float2 d = (k > 1 ? float2(0.0, s) : float2(s, 0.0)) * float2(osz) / float2(rsz);
+        same = same && abs(meters(ownA[texelA(c + d)].z) - z) < 0.1 * z + 0.1;
+    }
+    return same;
+}
+// `want` against what is at `q`, a pixel of play each way: an edge that comes a little beside its place is the same.
+// `e`: how far off it is at `q` itself; under `enough` it is no matter how far.
+float differs(Texture2D<float4> tex, float2 q, float3 want, float e, float enough)
+{
+    for (int k = 0; k < 4 && e > enough; ++k)
         e = min(e, off(want, bilinear(tex, q + float2((k & 1) != 0 ? 1.0 : -1.0, k > 1 ? 1.0 : -1.0)).rgb));
     return e;
 }
@@ -429,15 +631,51 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
             const float same = off(a, b);
             if (same < 24.0)
             {
+                // (What decides below: over 12 and five times `same`, or, for `go`, half of it where that is over 8.
+                // Where the colors are less apart there is no need to know whose the place is.)
+                const float counts = same > 8.0 ? 0.5 * same : max(12.0, 5.0 * same), enough = max(12.0, counts);
                 float differ = 0.0;
-                const float4 ah = ownA[texelA(c)];
-                const float2 ma = ah.xy;
-                const float2 to = c + mb, from = c - ma * sc;
-                const float4 at_a = ownA[texelA(to)], at_b = ownB[texelB(from)];
-                if (inside(to) && same_thing(at_a, at_a.xy, bh.z, bh.xy))
-                    differ = differs(frameA, to, b);
-                if (inside(from) && same_thing(at_b, at_b.xy, ah.z, ma))
-                    differ = max(differ, differs(frameB, from, a));
+                const float2 to = c + mb;
+                [branch] if (inside(to))
+                {
+                    const float e = off(b, bilinear(frameA, to).rgb);
+                    [branch] if (e >= counts)
+                    {
+                        const float4 at_a = ownA[texelA(to)];
+                        if (same_thing(at_a, at_a.xy, bh.z, bh.xy))
+                            differ = differs(frameA, to, b, e, enough);
+                    }
+                }
+                // (Decided by B's thing alone, A's changes nothing.)
+                [branch] if (differ <= 12.0 || same >= 0.2 * differ)
+                {
+                    // Only B's vectors say where A's thing went: from the place its move before that leads to, the one
+                    // whose own vector comes back here. (Where that place shows its color, it did go there.)
+                    const float4 ah = ownA[texelA(c)];
+                    float2 mf = ah.xy, from = c - mf * sc;
+                    float e = 255.0;
+                    [branch] if (inside(from))
+                        e = off(a, bilinear(frameB, from).rgb);
+                    [branch] if (e >= counts)
+                    {
+                        float4 at_b = ownB[texelB(from)];
+                        bool of_it = length(at_b.xy - mf) < max(float(rsz.y) / 120.0, 1.0);
+                        [branch] if (!of_it)
+                        {
+                            mf = at_b.xy;
+                            from = c - mf * sc;
+                            at_b = ownB[texelB(from)];
+                            [branch] if (inside(from) && length(at_b.xy - mf) < 1.0)
+                            {
+                                e = off(a, bilinear(frameB, from).rgb);
+                                [branch] if (e >= counts)
+                                    of_it = all_as_far(c, meters(ah.z));
+                            }
+                        }
+                        [branch] if (of_it && inside(from) && same_thing(at_b, at_b.xy, ah.z, ah.xy))
+                            differ = max(differ, differs(frameB, from, a, e, enough));
+                    }
+                }
                 if (differ > 12.0 && same < 0.2 * differ)
                     is_ = 1u;
                 else if (same < 2.5)
@@ -463,15 +701,21 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
         return;
     const float2 sc = float2(osz) / float2(rsz);
     const float2 c = float2(p) + 0.5, lim = float2(osz);
-    // what B and A have at this place
-    const float4 bh = ownB[texelB(c)], ah = ownA[texelA(c)];
+    const float4 b0 = fetch(frameB, p);
+    // what stands still on the screen is where it was
+    [branch] if (still[p] != 0u)
+    {
+        outImg[p] = out_of((fetch(frameA, p) * (1.0 - t) + b0 * t).rgb, b0.a);
+        return;
+    }
     float4 v = lvl[0][clamp(int2(c / sc), int2(0, 0), int2(rsz) - 1)];
     // no motion found at any pyramid level (a band wider than the coarsest cell where the scene enters the frame while
     // turning): B's own motion here
-    if (v.w < 0.5)
-        v = float4(bh.xyz, FILLED);
+    [branch] if (v.w < 0.5)
+        v = float4(ownB[texelB(c)].xyz, FILLED);
     const bool hole = v.w < 0.9;
-    float u = hole ? share(ratio(c / lim, v.z)) : share(v.w - 1.0);
+    const bool turns = v.w >= TURNS;
+    float u = hole ? share(ratio(c / lim, v.z)) : turns ? 1.0 - t : share(v.w - 1.0);
     // A gap because B's part has left the frame, not because something covers it (at speed: a line and a box along the
     // bottom and right): B's own motion continued past the frame edge, followed back to the last place inside the frame.
     bool offB = false;
@@ -522,6 +766,29 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
         u = share(ratio(c / lim, v.z));
     float2 m = v.xy * sc;
     float2 qA = c + (1.0 - u) * m, qB = c - u * m;
+    [branch] if (turns)
+    {
+        // The texel of B that landed here lies up to a texel off (`aside`): from its own place that much, turned back
+        // to B and on to A.
+        qB = c - m;
+        const int2 from = texelB(qB);
+        const float2 mt = ownB[from].xy, whole = dil[from].xy;
+        qA = qB + mt * sc;
+        float2x2 to_A;
+        const float angle = dil[from].w >= TURNS ? turn_at(from, mt, to_A) : 0.0;
+        if (angle > 0.0)
+        {
+            const float2 at = float2(from) + 0.5 - jitter, r = from_middle(to_A, mt, whole);
+            const float2x2 part = part_of(to_A, angle, u);
+            const float2 d = c / sc - at - u * whole + r - mul(part, r);
+            const float2 aside = float2(part[1][1] * d.x - part[0][1] * d.y, part[0][0] * d.y - part[1][0] * d.x) /
+                                 determinant(part);
+            qB = (at + aside) * sc;
+            qA = (at + mt + mul(to_A, aside)) * sc;
+        }
+        m = qA - qB;
+        v.xy = m / sc;
+    }
     float zP = meters(v.z);
     const float thing_z = zP;
     float4 al = ownA[texelA(qA)], bl = ownB[texelB(qB)];
@@ -540,6 +807,14 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
         al = ownA[texelA(qA)];
         bl = ownB[texelB(qB)];
         seenB = meters(bl.z) > zP * 0.8 - 0.1;
+        // (Something nearer that moves alike, a post before its wall, is what is here, unless A shows what is farther.)
+        if (!seenB && inside(qB) && length(bl.xy - v.xy) < 1.0 + 0.05 * length(v.xy) &&
+            meters(bl.z) > thing_z * 1.2 + 0.3 && (!inside(qA) || meters(al.z) < meters(bl.z) * 1.2 + 0.3))
+        {
+            seenB = true;
+            v.z = bl.z;
+            zP = meters(v.z);
+        }
         // (nor does A show it there: between two legs, both frames have a leg where it leads)
         if (!seenB && (!inside(qA) || meters(al.z) < zP * 0.97 - 0.05 || meters(al.z) > zP * 1.3 + 1.0))
         {
@@ -589,8 +864,13 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
     const float4 cB = bilinear(frameB, qB);
     const bool inA = inside(qA), inB = inside(qB);
     // A sample that lands on what stands still over the scene is not of the scene.
-    const bool apart = off(cA.rgb, cB.rgb) > 48.0;
-    const bool overA = apart && inA && still[int2(qA)] != 0u, overB = apart && inB && still[int2(qB)] != 0u;
+    const float dw = off(cA.rgb, cB.rgb);
+    bool overA = false, overB = false;
+    [branch] if (dw > 48.0)
+    {
+        overA = inA && still[int2(qA)] != 0u;
+        overB = inB && still[int2(qB)] != 0u;
+    }
     bool visA = inA && !overA && !onlyB, visB = seenB && inB && !overB;
     float softA = 1.0; // A's share, lowered step by step as A's own motion disagrees (a hard switch showed as outlines)
     const float2 mA_land = inA ? al.xy : float2(1e4, 1e4); // how A's sample moves (unknown: huge)
@@ -629,11 +909,12 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
     const float wNone = (inA && !overA) != (inB && !overB) ? (inA && !overA ? 1.0 : 0.0) : 1.0 - t;
     const float wA = (shA + shB) > 0.0 ? shA / (shA + shB) : wNone;
     float4 o = cA * wA + cB * (1.0 - wA);
-    const float4 a0 = fetch(frameA, p), b0 = fetch(frameB, p);
-    const float4 here = a0 * (1.0 - t) + b0 * t;
-    const float du = off(a0.rgb, b0.rgb), dw = off(cA.rgb, cB.rgb);
-    // B's and A's own motion at this place, in the picture's pixels: whether what is here moves with it
-    const float2 mbh = bh.xy * sc, mah = ah.xy * sc;
+    [branch] if (!visA && !visB && !overA && !overB)
+    {
+        float4 found;
+        if (beside(qA, qB, al.xy * sc - m, min(meters(al.z), meters(bl.z)), found))
+            o = found;
+    }
     // Shading that stays in place on screen while the ground under it moves (the car's shadow, its contact strip): the
     // title's motion is the ground's, so the warp carries lit road into the shadow and the dark strip down the road.
     // Where only one frame gives the sample, or the two disagree, and the same place is about equally bright in both
@@ -662,55 +943,68 @@ float differs(Texture2D<float4> tex, float2 q, float3 want)
                     want = !inside(c - u * bl.xy * sc);
             }
         }
+        float4 a0 = b0, here = b0;
+        [branch] if (want)
+        {
+            a0 = fetch(frameA, p);
+            here = a0 * (1.0 - t) + b0 * t;
+        }
+        const float du = off(a0.rgb, b0.rgb);
         // (Two frames this far apart at the pixel itself are not the same place: see `unlike` below.)
         if (want && du < 24.0 && off(o.rgb, here.rgb) > 2.0)
         {
-            // (Looked at where all of lp5's places are in the picture.)
-            const float2 pc = clamp(c, 8.5, lim - 8.5);
-            float3 A0, B0;
-            float unlike;
-            lp5_both(pc, A0, B0, unlike);
-            float kst = kdis * (1.0 - saturate((off(A0, B0) - 6.0) / 6.0));
-            // (Where an edge goes by the sums meet once, though what is around is not alike: a line in a wall.)
-            kst *= 1.0 - saturate((max(unlike, du) - 14.0) / 10.0);
+            // B's and A's own motion at this place, in the picture's pixels: whether what is here moves with it
+            const float2 mbh = ownB[texelB(c)].xy * sc, mah = ownA[texelA(c)].xy * sc;
             // Only what the title's motion does not describe: followed with it, the pixel is not the same (a post not far
             // from it is in one of the sums below and not in the other). That says nothing where a sample is of what
-            // stands still over the scene: between letters.
-            if (kst > 0.0 && !(inA && still[int2(qA)] != 0u) && !(inB && still[int2(qB)] != 0u))
+            // stands still over the scene: between letters. (Asked first: mostly it does describe it, and that is all.)
+            float unsaid = 1.0;
+            [branch] if (!(inA && still[int2(qA)] != 0u) && !(inB && still[int2(qB)] != 0u))
             {
                 float own = 1e4;
-                if (inside(c + mbh))
+                [branch] if (inside(c + mbh))
                     own = off(b0.rgb, bilinear(frameA, c + mbh).rgb);
-                if (inside(c - mah))
+                [branch] if (own > du + 2.0 && inside(c - mah))
                     own = min(own, off(a0.rgb, bilinear(frameB, c - mah).rgb));
-                kst *= saturate((own - du - 2.0) / 6.0);
+                unsaid = saturate((own - du - 2.0) / 6.0);
             }
-            // nor is what is around it
-            if (kst > 0.0)
+            [branch] if (unsaid > 0.0)
             {
-                const float2 pA = pc + mbh, pB = pc - mah;
-                float moves = 1e4;
-                if (all(pA >= 8.0) && all(pA < lim - 8.0))
-                    moves = off(B0, lp5(frameA, pA));
-                if (all(pB >= 8.0) && all(pB < lim - 8.0))
-                    moves = min(moves, off(A0, lp5(frameB, pB)));
-                kst *= moves < 1e4 ? saturate((moves - off(A0, B0) - 3.0) / 6.0) : 0.0;
-            }
-            if (kst > 0.0 && (flags & F_NOCORE) == 0u)
-                o.rgb = lerp(o.rgb, here.rgb, kst);
-            else if (kst > 0.0)
-            {
-                const float3 Aw = lp5(frameA, qA), Bw = lp5(frameB, qB);
-                o.rgb = clamp(o.rgb + kst * ((A0 * (1.0 - t) + B0 * t) - (Aw * wA + Bw * (1.0 - wA))), 0.0, 255.0);
+                // (Looked at where all of lp5's places are in the picture.)
+                const float2 pc = clamp(c, 8.5, lim - 8.5);
+                float3 A0, B0;
+                float unlike;
+                lp5_both(pc, A0, B0, unlike);
+                float kst = kdis * (1.0 - saturate((off(A0, B0) - 6.0) / 6.0));
+                // (Where an edge goes by the sums meet once, though what is around is not alike: a line in a wall.)
+                kst *= 1.0 - saturate((max(unlike, du) - 14.0) / 10.0);
+                kst *= unsaid;
+                // nor is what is around it
+                [branch] if (kst > 0.0)
+                {
+                    const float2 pA = pc + mbh, pB = pc - mah;
+                    float moves = 1e4;
+                    if (all(pA >= 8.0) && all(pA < lim - 8.0))
+                        moves = off(B0, lp5(frameA, pA));
+                    if (all(pB >= 8.0) && all(pB < lim - 8.0))
+                        moves = min(moves, off(A0, lp5(frameB, pB)));
+                    kst *= moves < 1e4 ? saturate((moves - off(A0, B0) - 3.0) / 6.0) : 0.0;
+                }
+                if (kst > 0.0 && (flags & F_NOCORE) == 0u)
+                    o.rgb = lerp(o.rgb, here.rgb, kst);
+                else if (kst > 0.0)
+                {
+                    const float3 Aw = lp5(frameA, qA), Bw = lp5(frameB, qB);
+                    o.rgb = clamp(o.rgb + kst * ((A0 * (1.0 - t) + B0 * t) - (Aw * wA + Bw * (1.0 - wA))), 0.0, 255.0);
+                }
             }
         }
     }
     // B's part is past the frame edge and A, where the sample lands, shows something that stands still on screen (the
     // car): neither frame has this place, so the same place in both
-    if (offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy))
-        o = here;
-    if (still[p] != 0u || ((overA || overB) && !visA && !visB))
-        o = here;
+    [branch] if ((offB && inA && length(mA_land) * sc.x < 24.0 && length(mA_land - v.xy) > 0.6 * length(v.xy)) ||
+                 ((overA || overB) && !visA && !visB))
+        o = fetch(frameA, p) * (1.0 - t) + b0 * t;
     outImg[p] = out_of(o.rgb, b0.a);
 }
 #endif

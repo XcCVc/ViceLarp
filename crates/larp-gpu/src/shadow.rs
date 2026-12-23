@@ -264,6 +264,13 @@ pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// takes for copies in the card's memory.
 pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: done once by this thread's next `Shadow::merge_under_writes`,
+    /// between its look at the ranges shaders may be writing and the rest.
+    pub(crate) static BETWEEN_LOOKS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 /// The host copies of big title buffers are in the card's own memory
 /// (since one run showed it holds: the BVH skinning list went from 50.5 to
 /// 4.5 ms on the card).
@@ -2823,6 +2830,11 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// How many ranges of the copy shaders may be writing.
+    pub(crate) fn pending_ranges(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// At submission: a card copy of a flight writes `[address, address +
     /// len)` of this copy from another copy's bytes (`crate::host`'s
     /// refreshes done on the card, its `Closed` ranges). As [`Shadow::writing`]
@@ -3209,6 +3221,14 @@ impl Shadow {
         })
     }
 
+    /// The copy's `len` bytes at `address`, of one the processor maps.
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self, address: u64, len: usize) -> Vec<u8> {
+        assert!(!self.data.is_null() && address >= self.start && address + len as u64 <= self.start + self.len);
+        // SAFETY: inside the copy's mapping; nothing writes it now.
+        unsafe { std::slice::from_raw_parts(self.data.add((address - self.start) as usize), len) }.to_vec()
+    }
+
     /// Where [`Shadow::stale_why`] says yes: puts the bytes the
     /// title changed into the copy, in the ranges shaders may be writing,
     /// and only those bytes, so that what the shaders write beside them
@@ -3222,15 +3242,17 @@ impl Shadow {
     /// snapshot, so the compare after the card ran takes them for the
     /// title's and not the shaders').
     ///
-    /// Whether the caller must still settle the flights: the journal
-    /// cannot say what was written, a snapshot is missing, or `runs_left`
-    /// ran out. Pages done before that stay done.
-    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+    /// The error: why the caller must still settle the flights, a place of
+    /// [`MERGE_SETTLES`]. Pages done before that stay done. Otherwise
+    /// whether flights landed meanwhile that wrote the copy: nothing is to
+    /// be waited for, but they wrote title memory since the submission asked
+    /// the write watch, which it must ask again.
+    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> Result<bool, usize> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         // Memory the GPU owns: the title's bytes are never put in.
         if from >= to || self.owned {
-            return false;
+            return Ok(false);
         }
         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
         // flight writes them over whatever is put in now, and the step
@@ -3244,14 +3266,18 @@ impl Shadow {
                 .collect()
         };
         if busy.is_empty() {
-            return false;
+            return Ok(false);
+        }
+        #[cfg(test)]
+        if let Some(then) = BETWEEN_LOOKS.take() {
+            then();
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
-            return true;
+            return Err(0);
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
+        let mut landed = false;
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3270,8 +3296,7 @@ impl Shadow {
                     .collect();
                 Some((now, stale))
             }) else {
-                MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
-                return true;
+                return Err(1);
             };
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
@@ -3302,8 +3327,7 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = changed_runs(title, held);
                     if runs.len() > *runs_left {
-                        MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
-                        return true;
+                        return Err(3);
                     }
                     *runs_left -= runs.len();
                     for (r, m) in runs {
@@ -3314,8 +3338,26 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
-                        MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
-                        return true;
+                        // The flights that wrote the copy landed since
+                        // `busy` was taken. A landing puts what the card
+                        // changed into title memory first (`relay_merge`),
+                        // then takes the ranges out of `pending`, and with
+                        // the last one drops the snapshot under the same
+                        // hold of that lock (`copy_back_done`). So title
+                        // memory has the card's bytes and the title's, the
+                        // copy has the card's, and the range is open: the
+                        // refresh that follows takes the page whole, by the
+                        // journal's note that brought us here. Only the
+                        // submitting thread, here now, declares a range
+                        // again. Settling for it would wait for every
+                        // flight in the air.
+                        drop(before);
+                        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if pending.iter().any(|r| r.0 < e && r.1 > a && !pending.closed(r)) {
+                            return Err(2);
+                        }
+                        landed = true;
+                        break;
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
                     // bytes at the copy's offsets (`writing`), and these
@@ -3343,7 +3385,7 @@ impl Shadow {
                 }
             }
         }
-        false
+        Ok(landed)
     }
 
     /// At submission: copies what changed of `[address, address + len)`
@@ -4061,7 +4103,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
 /// copies, with a thread that asks no more.
 ///
-/// Why the span answers alike ([`holding_span`]): the buffer that holds an
+/// Why the span answers alike ([`holder`], [`next_start`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
 /// that start at or below it, that ends at or past the ask's end. From
 /// `from` to `until` the buffers that start at or below the address are the
@@ -4765,8 +4807,7 @@ pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
     if crate::pieces::meets_reservation(address, end) {
         return true;
     }
-    let map = buffers();
-    holding_span(&map, address, end).is_some()
+    holding(&buffers(), address, end).is_some()
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -4971,26 +5012,32 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// [`holding`], with the buffer's entry and the lowest address whose asks
+/// ending at or below the holder's end find the same holder while the table
+/// is as it is: the start of the first buffer at or below `address`, or the
+/// furthest end of the buffers passed over if that is higher. The addresses
+/// it holds for end at [`next_start`] ([`Kept`]), which is looked for apart:
+/// only the fed heap's answer is kept, and every search goes down the tree
+/// for both of its ends, on the recording threads, for every buffer a draw
+/// names.
+fn holder(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), &Entry, u64)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, e, from.max(passed)));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// The start of the first title buffer above `address`.
+fn next_start(map: &Buffers, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -5277,10 +5324,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, entry, from)) = holder(&map, address, end) else {
                 return missed(map, address, end, len);
             };
-            let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
@@ -5291,7 +5337,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,
-                        until,
+                        until: next_start(&map, address),
                         end: entry.end,
                         copy: std::rc::Rc::new(shadow.clone()),
                     });
@@ -5790,6 +5836,57 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Title buffers as the title registers them: pools with buffers inside
+    /// them, buffers side by side, two at one start, one across another's
+    /// end.
+    fn table_of_buffers() -> Buffers {
+        let mut map = Buffers::new();
+        let mut put = |start: u64, len: u64, resource: usize| {
+            map.insert((start, resource), Entry { end: start + len, shadow: None, taken: false, upload: false, object: None });
+        };
+        put(0x1000, 0x9000, 1);
+        put(0x2000, 0x1000, 2);
+        put(0x2000, 0x0800, 3);
+        put(0x2400, 0x0100, 4);
+        put(0x2800, 0x2000, 5);
+        put(0x6000, 0x0800, 6);
+        put(0x6800, 0x0800, 7);
+        put(0xC000, 0x0400, 8);
+        put(0xC200, 0x0800, 9);
+        map
+    }
+
+    #[test]
+    fn a_holder_comes_with_its_entry_and_the_span_that_answers_alike() {
+        let map = table_of_buffers();
+        // What the table says, asked without a search: the last buffer in
+        // the table's order that starts at or below the address and ends at
+        // or past the ask's end.
+        let said = |address: u64, end: u64| {
+            map.iter().filter(|(k, e)| k.0 <= address && e.end >= end).map(|(k, _)| *k).next_back()
+        };
+        let mut held = 0;
+        for address in (0x0F00..0xD000u64).step_by(0x80) {
+            for len in [1, 0x80, 0x100, 0x400, 0x1000, 0x3000, 0x9000] {
+                let end = address + len;
+                let found = holder(&map, address, end);
+                assert_eq!(found.map(|f| f.0), said(address, end), "{address:#x}..{end:#x}");
+                assert_eq!(holding(&map, address, end), said(address, end), "{address:#x}..{end:#x}");
+                let Some((key, entry, from)) = found else { continue };
+                held += 1;
+                assert!(std::ptr::eq(entry, &map[&key]));
+                let until = next_start(&map, address);
+                assert!(address < until);
+                // (Past a buffer passed over that ends above the address, the
+                // span begins above it or is empty.)
+                for other in (from..until.min(0xD000)).step_by(0x80) {
+                    assert_eq!(said(other, entry.end), Some(key), "{other:#x}, kept for {address:#x}..{end:#x}");
+                }
+            }
+        }
+        assert!(held > 500, "{held} asks held");
+    }
 
     #[test]
     fn taken_ranges_are_skipped_only_for_non_owned_windows() {

@@ -29,6 +29,8 @@ pub struct Qol {
     pub since_good: Option<(f64, crate::setbackup::SinceGood)>,
     /// The text size last handed to egui as its zoom (0: none yet).
     pub zoom: f32,
+    /// How much of it is the window's own size ([`own_zoom`]).
+    pub own_zoom: f32,
     /// The window was asked to close while this job ran: the question is up.
     pub close_ask: Option<String>,
     /// "Quit anyway" was picked: the next close goes through.
@@ -167,7 +169,11 @@ impl App {
         // The text size, as egui's zoom, as far as the window has room:
         // handed over when it changes only, so Ctrl+Plus and Ctrl+Minus
         // (egui's own) still work until the window is resized.
-        let zoom = fit_zoom(self.settings.prefs.zoom(), ctx.content_rect().size() * ctx.zoom_factor());
+        // In Glass 100% is the size that suits the window (`own_zoom`).
+        let window = ctx.content_rect().size() * ctx.zoom_factor();
+        let own = if glass::on() { own_zoom(window) } else { 1.0 };
+        let zoom = fit_zoom(self.settings.prefs.zoom() * own, window);
+        self.qol.own_zoom = own;
         if (zoom - self.qol.zoom).abs() > 1e-3 {
             ctx.set_zoom_factor(zoom);
             self.qol.zoom = zoom;
@@ -205,7 +211,7 @@ impl App {
             const OPTIONS: [(&str, &str, Option<Icon>); 4] = [("90", "90%", None), ("100", "100%", None), ("115", "115%", None), ("130", "130%", None)];
             let mut size = self.settings.prefs.text_size.to_string();
             let mut picked = super::widgets::segmented(ui, "qol-text-size", &mut size, &OPTIONS);
-            let now = (self.qol.zoom * 100.0).round() as u32;
+            let now = (self.qol.zoom / self.qol.own_zoom.max(0.1) * 100.0).round() as u32;
             if self.qol.zoom > 0.0 && now < self.settings.prefs.text_size {
                 picked = picked.on_hover_text(format!(
                     "This window has room for {now}%: a larger or maximized window shows {}%.",
@@ -270,6 +276,26 @@ pub fn play_clock(ctx: &egui::Context) {
 /// (the window's own minimum, `main.rs`).
 const ROOM: egui::Vec2 = egui::vec2(960.0, 640.0);
 
+/// The window from which the launcher is drawn larger, in the screen's
+/// points: up to it the pages fill the window at their own size.
+const GROWS_FROM: egui::Vec2 = egui::vec2(1920.0, 1080.0);
+/// The most it is drawn larger by itself (a 4K screen at Windows' 100%).
+const GROWS_TO: f32 = 1.75;
+
+/// How much larger than its own size the launcher is drawn in a window of
+/// `window` screen points, in steps of 5%: 1.0 up to 1920x1080, 1.25 at
+/// 2560x1440, 1.75 at 3840x2160. Three quarters of the window's own growth,
+/// so a larger window still shows more as well. (Points are after Windows'
+/// display scaling, so a screen already scaled there is not grown twice.)
+pub fn own_zoom(window: egui::Vec2) -> f32 {
+    if window.x <= 0.0 || window.y <= 0.0 {
+        return 1.0;
+    }
+    let grown = (window.x / GROWS_FROM.x).min(window.y / GROWS_FROM.y) - 1.0;
+    let zoom = 1.0 + 0.75 * grown.max(0.0);
+    ((zoom * 20.0 + 0.05).floor() / 20.0).clamp(1.0, GROWS_TO)
+}
+
 /// The zoom for a text size of `want` (1.0 = 100%) in a window of `window`
 /// screen points: a larger size only as far as the window still holds the
 /// pages' smallest layout, in steps of 5%, never under 100%.
@@ -292,6 +318,34 @@ pub fn screen_points(r: [f32; 4], zoom: f32) -> [f32; 4] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_larger_window_is_drawn_larger_and_a_small_one_as_it_was() {
+        use egui::vec2;
+        for (w, h, want) in [
+            (960.0, 640.0, 1.0),
+            (1180.0, 760.0, 1.0),
+            (1920.0, 1080.0, 1.0),
+            // 2560x1440 at Windows' 125%, and at 100%.
+            (2048.0, 1152.0, 1.05),
+            (2560.0, 1440.0, 1.25),
+            // Its height with a title bar and the taskbar off.
+            (2560.0, 1369.0, 1.2),
+            (3840.0, 2160.0, 1.75),
+            (7680.0, 4320.0, GROWS_TO),
+            // Wide and low: no taller than it has room for.
+            (3440.0, 1080.0, 1.0),
+            (0.0, 0.0, 1.0),
+        ] {
+            assert!((own_zoom(vec2(w, h)) - want).abs() < 1e-4, "{w}x{h}: {}", own_zoom(vec2(w, h)));
+        }
+        // Never so large that a page loses parts a smaller window shows: what
+        // is left at that size is at least a 1920x1080 window's room.
+        for (w, h) in [(2560.0, 1440.0), (3440.0, 1440.0), (3840.0, 2160.0), (2200.0, 1240.0)] {
+            let z = own_zoom(vec2(w, h));
+            assert!(w / z >= 1919.0 && h / z >= 1079.0, "{w}x{h} at {z}");
+        }
+    }
 
     #[test]
     fn the_title_names_the_page_or_the_game_running() {

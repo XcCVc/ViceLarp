@@ -412,6 +412,7 @@ mod tests {
     fn freezes(logs: &Path, state: State, count: u64, written: u64) {
         let mut r = hitches::parse(crate::freezes::PREVIEW_FILE).unwrap();
         (r.state, r.freezes, r.written) = (state, count, written);
+        r.slows.clear();
         std::fs::write(logs.join(hitches::FILE), hitches::text(&r)).unwrap();
     }
 

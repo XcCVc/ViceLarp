@@ -1385,6 +1385,7 @@ impl App {
                     number: self.settings.sessions,
                     ended: fmt::now(),
                     seconds: played,
+                    build: crate::BUILD_SHA.map(|b| crate::update::short(b).to_owned()),
                     report,
                     switches,
                 };

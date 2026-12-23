@@ -606,9 +606,10 @@ fn translator_setters_are_all_hashed_in_translation_settings() {
     for setter in &setters {
         // Not among the settings every card's key is made of (`SettingsKeyInputs`): its record is
         // behind the switch itself, which this file's digest leaves out with its body.
-        if setter == "set_emulate_mesh" || setter == "set_views_unordered" {
+        if ["set_emulate_mesh", "set_views_unordered", "set_waves_of_64_only"].contains(&setter.as_str()) {
             let record = "when_mesh_emulated!{hash_tagged(hash,b\"\",b\"\",larp_shader::mesh_emulation_digest());\
-                          iflarp_shader::emit::views_unordered(){hash_tagged(hash,b\"\",b\"\",&[1]);}}";
+                          iflarp_shader::emit::views_unordered(){hash_tagged(hash,b\"\",b\"\",&[1]);}\
+                          iflarp_shader::emit::waves_of_64_only(){hash_tagged(hash,b\"\",b\"\",&[1]);}}";
             let dense: String = hash.split_whitespace().collect();
             let names = |s: &str| s.replace("b\"opt\"", "").replace(['b', '"'], "");
             assert!(

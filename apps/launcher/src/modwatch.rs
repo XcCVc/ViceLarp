@@ -382,6 +382,7 @@ mod tests {
             number,
             ended: 1_800_000_000 + u64::from(number) * 3_600,
             seconds: 1_200,
+            build: None,
             report: FrameReport {
                 average_fps: average,
                 p99_ms: 12.0,

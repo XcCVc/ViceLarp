@@ -1720,6 +1720,7 @@ impl Spans {
 
 mod copy_stream;
 mod scopes;
+mod writers;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -5522,6 +5523,14 @@ fn create() -> windows::core::Result<Host> {
             );
         }
         larp_shader::emit::set_views_unordered(unordered);
+        let only_64 = emulate && o1.WaveLaneCountMin > 32;
+        if only_64 {
+            tracing::warn!(
+                "host device: no waves of 32 lanes either: compute programs that need them run in half of a wave of \
+                 64 each, and shader replacements that declare them are not used"
+            );
+        }
+        larp_shader::emit::set_waves_of_64_only(only_64);
         let messages = debug
             .then(|| device.cast::<ID3D12InfoQueue>().ok())
             .flatten();
@@ -9393,10 +9402,11 @@ impl ReadSettle {
             let line = line();
             (line.written.clone(), line.by_copy.clone())
         };
+        let writers = writers::Writers::new(&written, &by_copy);
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&writers, std::iter::once(step)).is_some() {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -9713,6 +9723,7 @@ fn plan_card_order(runs: &[&HostList]) {
         }
         (line.written.clone(), line.by_copy.clone(), owners)
     };
+    let writers = writers::Writers::new(&written, &by_copy);
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
@@ -9917,7 +9928,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !writers.touches_other(mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -9981,6 +9992,12 @@ fn plan_card_order(runs: &[&HostList]) {
 /// its flights have landed (`Planned::Wait`); whether a copy or a refresh
 /// was taken off (the submission may then be blocked).
 fn recheck_plan() -> bool {
+    #[cfg(test)]
+    if PLANNED.with(|p| !p.borrow().is_empty())
+        && let Some(then) = AROUND_RECHECK.with(|h| h[0].take())
+    {
+        then();
+    }
     // Whether the source piece `[a, a + n)` of `w` still holds bytes the
     // title changed after the copy took them (`kind`: 0 a copy, 1 a
     // refresh, 2 a fill; counted in `RECHECK`).
@@ -9991,7 +10008,7 @@ fn recheck_plan() -> bool {
         RECHECK[kind * 3 + why].fetch_add(1, Ordering::Relaxed);
         true
     };
-    PLANNED.with(|p| {
+    let taken_off = PLANNED.with(|p| {
         let mut p = p.borrow_mut();
         let before = p.len();
         let mut waits = Vec::new();
@@ -10014,7 +10031,28 @@ fn recheck_plan() -> bool {
         CARD_ORDER[6].fetch_add(dropped as u64, Ordering::Relaxed);
         p.extend(waits);
         before > p.len()
-    })
+    });
+    #[cfg(test)]
+    if taken_off && let Some(then) = AROUND_RECHECK.with(|h| h[1].take()) {
+        then();
+    }
+    taken_off
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: done once by this thread's next submission with steps on
+    /// its plan, before [`recheck_plan`] looks at them, and by its next that
+    /// takes a copy or a refresh off it, right after.
+    pub(crate) static AROUND_RECHECK: [std::cell::Cell<Option<Box<dyn FnOnce()>>>; 2] =
+        const { [const { std::cell::Cell::new(None) }; 2] };
+}
+
+/// For tests: whether the line of flights still says that one writes
+/// title memory in `[at, at + len)`.
+#[cfg(test)]
+pub(crate) fn in_the_air(at: usize, len: usize) -> bool {
+    touches(&line().written, at, at + len)
 }
 
 /// Diagnostics: a title buffer copy whose bytes flights write, said for
@@ -10093,21 +10131,6 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
-/// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
-/// another host copy or to a read-back (`owner == 0`).
-fn touches_other(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
-    copy: usize,
-    from: usize,
-    to: usize,
-) -> bool {
-    touches(written, from, to)
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
-}
-
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
@@ -10139,6 +10162,27 @@ fn join_copy_ranges(
     *ranges = out;
 }
 
+/// With `LARP_CARD_TIMES`: what preparing `runs` looks through.
+fn looked_through(runs: &[&HostList]) -> crate::submitzones::Looked {
+    let mut l = crate::submitzones::Looked { in_the_air: line().by_copy.len() as u64, ..Default::default() };
+    for list in runs {
+        for step in &list.deferred().copies {
+            l.steps += 1;
+            match step {
+                Step::Refresh(copy, ..) | Step::Exact(copy, ..) => {
+                    let pending = copy.pending_ranges() as u64;
+                    l.refreshes += 1;
+                    l.pending += pending;
+                    l.most_pending = l.most_pending.max(pending);
+                }
+                Step::GpuWrite(..) => l.writes += 1,
+                _ => {}
+            }
+        }
+    }
+    l
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -10163,23 +10207,21 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), line.by_copy.clone())
     };
-    blocked_by(&written, &by_copy, runs, true)
+    blocked_by(&writers::Writers::new(&written, &by_copy), runs, true)
 }
 
-/// [`blocked_by`] over one slice of steps against `written` (joined) and
-/// `by_copy` (per owner): `(reason,
+/// [`blocked_by`] over one slice of steps against `writers`: `(reason,
 /// read_stat)`, with `WHY_RUN` taking precedence over an earlier `WHY_READ`.
 /// Merges #191 (aliased refreshes, read-backs, late writes) and #207
 /// (`Step::HostRead`, run-first ordering).
 fn blocked_by_steps<'a>(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    writers: &writers::Writers,
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Option<(usize, Option<usize>)> {
-    if written.is_empty() {
+    if !writers.any() {
         return None;
     }
-    let any_written = |from: usize, to: usize| touches(written, from, to);
+    let any_written = |from: usize, to: usize| writers.touches(from, to);
     let mut read_stat: Option<Option<usize>> = None;
     for step in steps {
         match step {
@@ -10207,7 +10249,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() && !planned(step) {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if writers.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -10217,7 +10259,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if writers.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -10229,22 +10271,21 @@ fn blocked_by_steps<'a>(
     read_stat.map(|stat| (WHY_READ, stat))
 }
 
-/// [`late_blocked`] against `written` (joined) and `by_copy` (per owner);
+/// [`late_blocked`] against `writers`;
 /// `count` whether the kind of read is
 /// counted for the frame line.
 fn blocked_by(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    writers: &writers::Writers,
     runs: &[&HostList],
     count: bool,
 ) -> Option<usize> {
-    if written.is_empty() {
+    if !writers.any() {
         return None;
     }
     let mut read_stat: Option<Option<usize>> = None;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(writers, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
@@ -10268,8 +10309,12 @@ fn blocked_by(
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
-/// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> bool {
+/// the title's bytes there would reach the card a submission late. The bytes
+/// are put in beside the flights' writes; the error: why that could not be
+/// done ([`crate::shadow::MERGE_SETTLES`]) and the flights are to be settled.
+/// Otherwise whether some of them landed meanwhile, and the asking is to be
+/// made again.
+fn stale_under_flights(runs: &[&HostList]) -> Result<bool, usize> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -10299,7 +10344,13 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    let mut landed = false;
+    for (shadow, from, to) in &spans {
+        landed |= shadow.merge_under_writes(*from, *to - *from, &mut runs_left).inspect_err(|&why| {
+            crate::shadow::MERGE_SETTLES[why].fetch_add(1, Ordering::Relaxed);
+        })?;
+    }
+    Ok(landed)
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -14407,8 +14458,12 @@ impl Host {
     /// queue to frame generation's midframe pacer here; that pacer is not
     /// in this fork, so the count `send` returns is not used.)
     fn send_late(&self, _queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+        let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(true);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        crate::submitzones::to(crate::submitzones::Place::Split);
         send(&mut submitted);
     }
 
@@ -14501,7 +14556,7 @@ impl Host {
     /// `Present` / `run_own` calls on the pacer thread cannot race against
     /// graphics queue submissions or signals inside the display driver.
     #[inline]
-    fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
+    pub(crate) fn with_queue<R>(&self, queue: usize, f: impl FnOnce(&ID3D12CommandQueue) -> R) -> R {
         with_graphics_turn(&self.graphics_turn, queue, || f(&self.queues[queue]))
     }
 
@@ -14795,6 +14850,7 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        crate::submitzones::looked(|| looked_through(runs));
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());
@@ -14815,7 +14871,9 @@ impl Host {
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                relay_wait(why, |line| {
+                    blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
+                });
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
@@ -14937,28 +14995,49 @@ impl Host {
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
                 // submission now, the wait it would have had before its steps
-                // (only for the flights that write what it reads), and the
-                // asking again (the landing wrote title memory).
-                if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
-                    let settling = std::time::Instant::now();
-                    {
-                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                // (only for the flights that write what it reads). Then the
+                // asking again: the landing wrote title memory. Also where
+                // nothing blocks: those flights landed since the asking, and
+                // a refresh taken off the plan would miss what they wrote in
+                // pages the title did not write.
+                if late && recheck_plan() {
+                    if late_blocked(runs) == Some(WHY_READ) {
+                        let settling = std::time::Instant::now();
+                        {
+                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                            relay_wait(WHY_READ, |line| {
+                                blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
+                            });
+                        }
+                        let waited = settling.elapsed();
+                        CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                        settled += waited;
+                    } else {
+                        crate::submitzones::asked_again(0);
                     }
-                    let waited = settling.elapsed();
-                    CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                    settled += waited;
                     crate::watch::ask_once(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
                 // may write too, and this submission refreshes it. The flights
                 // are settled, and the asking made again: the copy-back wrote
-                // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
-                    let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
-                    settled += settling.elapsed();
-                    crate::watch::ask_once(ranges);
+                // title memory, which other copies of it must see. Where a
+                // flight landed by itself meanwhile, only the asking is.
+                if behind {
+                    match stale_under_flights(runs) {
+                        Err(why) => {
+                            let settling = std::time::Instant::now();
+                            self.settle(&mut submitted, WHY_STALE);
+                            let waited = settling.elapsed();
+                            settled += waited;
+                            crate::submitzones::merge_settled(why, waited);
+                            crate::watch::ask_once(ranges);
+                        }
+                        Ok(true) => {
+                            crate::submitzones::asked_again(1);
+                            crate::watch::ask_once(ranges);
+                        }
+                        Ok(false) => {}
+                    }
                 }
             });
         }
@@ -17840,6 +17919,14 @@ impl HostList {
                         if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
                             for (source, a, b) in pieces {
                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                    // The source's title bytes, as in
+                                    // [`HostList::copy_on_card`]: where the
+                                    // flight that writes there has landed
+                                    // since the plan was made, nothing says
+                                    // any more that the title wrote there
+                                    // too ([`recheck_plan`]). What is still
+                                    // in the air is left as it is.
+                                    batch.add(source, *a, b - a, *ask);
                                     {
                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
                                         shadow.closing(*a, b - a);
@@ -19273,7 +19360,7 @@ pub(crate) fn frames_generated() {
 
 /// The swap chain's flags, at its making and at every resize (which must
 /// name them again).
-fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
+pub(crate) fn swap_chain_flags() -> DXGI_SWAP_CHAIN_FLAG {
     if TEARING.load(Ordering::Relaxed) { DXGI_SWAP_CHAIN_FLAG_ALLOW_TEARING } else { DXGI_SWAP_CHAIN_FLAG(0) }
 }
 

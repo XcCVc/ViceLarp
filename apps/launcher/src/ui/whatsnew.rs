@@ -60,7 +60,9 @@ pub struct WhatsNewView {
 }
 
 const WIDTH: f32 = 640.0;
-const HEADER: f32 = 132.0;
+/// The header band with a title of one line; a second line adds its own
+/// height ([`Head`]).
+const HEADER: f32 = 144.0;
 const FOOTER: f32 = 66.0;
 /// The room over and under the body's words.
 const BODY_TOP: f32 = 18.0;
@@ -228,9 +230,12 @@ impl App {
                 let entries: &[Entry] = match content {
                     Content::WhatsNew(e) | Content::Update(e, _) => e,
                 };
-                paint_frame(ui, rect, age, reduced);
-                header(ui, rect, content, entries, age, reduced);
-                let words = body(ui, rect, entries, update, age, reduced);
+                let head = Head::of(ui, rect, content, entries);
+                paint_frame(ui, rect, head.height, age, reduced);
+                header(ui, rect, &head, entries, age, reduced);
+                // How tall the card asks to be: its words, and what the
+                // title takes past one line.
+                let words = body(ui, rect, head.height, entries, update, age, reduced) + head.height - HEADER;
                 if ctx.data(|d| d.get_temp::<f32>(words_id)) != Some(words) {
                     ctx.data_mut(|d| d.insert_temp(words_id, words));
                     ctx.request_repaint();
@@ -276,14 +281,14 @@ impl App {
 }
 
 /// The card: its glow, its body and its header band.
-fn paint_frame(ui: &egui::Ui, rect: Rect, age: f32, reduced: bool) {
+fn paint_frame(ui: &egui::Ui, rect: Rect, head: f32, age: f32, reduced: bool) {
     let p = ui.painter();
     if super::glass::on() {
         // Glass: a sheet at the top elevation, its header band a step up,
         // the mark's own glow behind the mark.
         use super::glass::{depth, tokens};
         depth::surface(p, rect, tokens::R_SHEET, 4.0, Color32::from_rgb(0x1C, 0x18, 0x31), depth::Tilt::NONE);
-        let band = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER));
+        let band = Rect::from_min_size(rect.min, vec2(rect.width(), head));
         p.rect_filled(band, CornerRadius { nw: 22, ne: 22, sw: 0, se: 0 }, tokens::white(4));
         p.rect_filled(Rect::from_min_size(pos2(rect.left(), band.bottom() - 1.0), vec2(rect.width(), 1.0)), 0.0, tokens::SEPARATOR);
         let mark = pos2(rect.left() + PAD + 30.0, band.top() + 58.0);
@@ -312,7 +317,7 @@ fn paint_frame(ui: &egui::Ui, rect: Rect, age: f32, reduced: bool) {
         );
     }
     p.rect_filled(rect, 12.0, PANEL);
-    let band = Rect::from_min_size(rect.min, vec2(rect.width(), HEADER));
+    let band = Rect::from_min_size(rect.min, vec2(rect.width(), head));
     p.rect_filled(band, CornerRadius { nw: 12, ne: 12, sw: 0, se: 0 }, RAISED);
     // The streetlight's glow behind the mark.
     let mark = pos2(rect.left() + PAD + 30.0, band.top() + 58.0);
@@ -364,7 +369,61 @@ fn paint_v(p: &egui::Painter, at: Pos2, size: f32, colour: Color32) {
     }
 }
 
-fn header(ui: &egui::Ui, rect: Rect, content: &Content, entries: &[Entry], age: f32, reduced: bool) {
+/// The header's words laid out for a card of one width, and how tall the
+/// band is with them.
+struct Head {
+    eyebrow: &'static str,
+    title: std::sync::Arc<egui::Galley>,
+    line: String,
+    height: f32,
+}
+
+impl Head {
+    fn of(ui: &egui::Ui, rect: Rect, content: &Content, entries: &[Entry]) -> Self {
+        let p = ui.painter();
+        let (eyebrow, title, line) = match content {
+            Content::WhatsNew(_) => {
+                let first = entries.first();
+                (
+                    "What's new",
+                    first.map_or("ViceLarp".to_owned(), |e| e.title.clone()),
+                    format!(
+                        "Build {}  ·  {}",
+                        crate::VERSION,
+                        first.map(|e| whatsnew::date(&e.id)).unwrap_or_default()
+                    ),
+                )
+            }
+            Content::Update(_, offer) => (
+                "Update ready",
+                "A newer ViceLarp is here".to_owned(),
+                format!("{}  ·  {}", offer.name, offer.place),
+            ),
+        };
+        // A title that fits keeps its full size; a longer one takes a second
+        // line a little smaller, and only past two lines is it cut.
+        let room = (rect.width() - 2.0 * PAD - WORDS_IN).max(40.0);
+        let one = p.layout_no_wrap(title.clone(), display(TITLE_SIZE), TEXT);
+        let one_h = one.size().y;
+        let title = if one.size().x <= room {
+            one
+        } else {
+            let mut job = egui::text::LayoutJob::single_section(title, egui::TextFormat::simple(display(TITLE_LONG), TEXT));
+            job.wrap = egui::text::TextWrapping { max_width: room, max_rows: 2, ..Default::default() };
+            p.layout_job(job)
+        };
+        let height = HEADER + (title.size().y - one_h).max(0.0);
+        Self { eyebrow, title, line, height }
+    }
+}
+
+/// How far the header's words stand in from the card's padding, past the mark.
+const WORDS_IN: f32 = 78.0;
+/// The card title's size when it fits on one line, and when it takes two.
+const TITLE_SIZE: f32 = 30.0;
+const TITLE_LONG: f32 = 24.0;
+
+fn header(ui: &egui::Ui, rect: Rect, head: &Head, entries: &[Entry], age: f32, reduced: bool) {
     let p = ui.painter();
     // The mark pops in, a little past its size and back.
     let pop = if reduced { 1.0 } else { motion::overshoot(motion::progress(age - 0.1, 0.5)) };
@@ -375,46 +434,15 @@ fn header(ui: &egui::Ui, rect: Rect, content: &Content, entries: &[Entry], age: 
         let full = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
         p.image(super::logo(ui.ctx()).id(), r, full, Color32::WHITE);
     }
-    let x = rect.left() + PAD + 78.0;
-    let (eyebrow, title, line) = match content {
-        Content::WhatsNew(_) => {
-            let first = entries.first();
-            (
-                "What's new".to_owned(),
-                first.map_or("ViceLarp".to_owned(), |e| e.title.clone()),
-                format!(
-                    "Build {}  ·  {}",
-                    crate::VERSION,
-                    first.map(|e| whatsnew::date(&e.id)).unwrap_or_default()
-                ),
-            )
-        }
-        Content::Update(_, offer) => (
-            "Update ready".to_owned(),
-            "A newer ViceLarp is here".to_owned(),
-            format!("{}  ·  {}", offer.name, offer.place),
-        ),
-    };
+    let x = rect.left() + PAD + WORDS_IN;
     let top = rect.top() + 26.0;
-    let eyebrow_rect = widgets::paint_caps(p, pos2(x, top), Align2::LEFT_TOP, &eyebrow, 11.0, ACCENT);
+    let eyebrow_rect = widgets::paint_caps(p, pos2(x, top), Align2::LEFT_TOP, head.eyebrow, 11.0, ACCENT);
     // A lamp beside the eyebrow, lit.
     widgets::lamp(p, pos2(eyebrow_rect.right() + 10.0, eyebrow_rect.center().y), ACCENT_HI);
-    // A title that fits keeps its full size; a longer one shrinks, then is
-    // cut with "…", so it never runs past the card's edge.
-    let room = rect.right() - PAD - x;
-    let full = p.layout_no_wrap(title.clone(), display(TITLE_SIZE), TEXT);
-    if full.size().x <= room {
-        p.galley(pos2(x - 1.0, top + 18.0), full, TEXT);
-    } else {
-        let size = title_size(full.size().x, room);
-        let mut job = egui::text::LayoutJob::single_section(title, egui::TextFormat::simple(display(size), TEXT));
-        job.wrap = egui::text::TextWrapping::truncate_at_width(room.max(40.0));
-        let galley = p.layout_job(job);
-        // Kept on the full-size line's middle so the line under it does not move.
-        let y = top + 18.0 + (full.size().y - galley.size().y) / 2.0;
-        p.galley(pos2(x - 1.0, y), galley, TEXT);
-    }
-    p.text(pos2(x, top + 58.0), Align2::LEFT_TOP, line, regular(13.0), WEAK);
+    p.galley(pos2(x - 1.0, top + 18.0), head.title.clone(), TEXT);
+    // Under the title, however tall it is.
+    let under = top + 58.0 + head.height - HEADER;
+    p.text(pos2(x, under), Align2::LEFT_TOP, &head.line, regular(13.0), WEAK);
     // How much changed, by kind.
     let mut counts: Vec<(Kind, usize)> = Vec::new();
     for s in entries.iter().flat_map(|e| &e.sections) {
@@ -424,29 +452,16 @@ fn header(ui: &egui::Ui, rect: Rect, content: &Content, entries: &[Entry], age: 
         }
     }
     let mut cx = x;
-    let cy = top + 86.0;
+    let cy = under + 27.0;
     for (kind, n) in counts {
         let text = format!("{n} {}", kind.label());
         let galley = p.layout_job(widgets::caps_job(&text, display_strong(10.0), SOFT));
-        let r = Rect::from_min_size(pos2(cx, cy - 1.0), vec2(galley.size().x + 26.0, 18.0));
+        let r = Rect::from_min_size(pos2(cx, cy), vec2(galley.size().x + 26.0, 18.0));
         p.rect_stroke(r, 9.0, Stroke::new(1.0, kind_colour(kind).gamma_multiply(0.5)), StrokeKind::Inside);
         p.circle_filled(pos2(r.left() + 9.0, r.center().y), 2.5, kind_colour(kind));
         p.galley(pos2(r.left() + 16.0, r.center().y - galley.size().y / 2.0), galley, SOFT);
         cx = r.right() + 8.0;
     }
-}
-
-/// The card title's size when it fits.
-const TITLE_SIZE: f32 = 30.0;
-/// The smallest the title shrinks to before it is cut.
-const TITLE_FLOOR: f32 = 22.0;
-
-/// The title's size, given how wide it is at full size and the room it has.
-fn title_size(width_at_full: f32, room: f32) -> f32 {
-    if width_at_full <= room {
-        return TITLE_SIZE;
-    }
-    (TITLE_SIZE * room / width_at_full).clamp(TITLE_FLOOR, TITLE_SIZE)
 }
 
 fn kind_colour(kind: Kind) -> Color32 {
@@ -468,9 +483,9 @@ fn kind_icon(kind: Kind) -> Icon {
 }
 
 /// The body's words, scrolling; gives how tall they are.
-fn body(ui: &mut egui::Ui, rect: Rect, entries: &[Entry], update: bool, age: f32, reduced: bool) -> f32 {
+fn body(ui: &mut egui::Ui, rect: Rect, head: f32, entries: &[Entry], update: bool, age: f32, reduced: bool) -> f32 {
     let inner = Rect::from_min_max(
-        pos2(rect.left() + PAD, rect.top() + HEADER + BODY_TOP),
+        pos2(rect.left() + PAD, rect.top() + head + BODY_TOP),
         pos2(rect.right() - PAD + 12.0, rect.bottom() - FOOTER - BODY_FOOT),
     );
     let width = inner.width() - 14.0;
@@ -634,15 +649,30 @@ mod tests {
     }
 
     #[test]
-    fn a_long_title_shrinks_to_fit_its_card_and_a_short_one_stays_as_it_was() {
-        // Fits at full size: unchanged, so short titles look exactly as before.
-        assert_eq!(title_size(400.0, 500.0), TITLE_SIZE);
-        assert_eq!(title_size(500.0, 500.0), TITLE_SIZE);
-        // A little too long: shrinks just enough to fit.
-        assert_eq!(title_size(600.0, 500.0), 25.0);
-        // Far too long: stops at the floor and the rest is cut with "…".
-        assert_eq!(title_size(1200.0, 500.0), TITLE_FLOOR);
-        // No room at all never gives a size below the floor.
-        assert_eq!(title_size(600.0, 0.0), TITLE_FLOOR);
+    fn a_long_title_takes_a_second_line_and_a_short_one_stays_as_it_was() {
+        let ctx = egui::Context::default();
+        ctx.set_fonts(crate::ui::theme::classic_fonts());
+        let entry = |title: &str| Entry { id: "2026-12-23.1".into(), title: title.into(), sections: Vec::new() };
+        let rect = Rect::from_min_size(pos2(0.0, 0.0), vec2(WIDTH, 500.0));
+        let head = |title: &str| {
+            let entries = vec![entry(title)];
+            let content = Content::WhatsNew(entries.clone());
+            let mut out = None;
+            let mut pass = ctx.run_ui(egui::RawInput::default(), |ui| out = Some(Head::of(ui, rect, &content, &entries)));
+            pass.textures_delta.clear();
+            out.expect("laid out")
+        };
+        let short = head("Smoother and lighter");
+        assert_eq!((short.title.rows.len(), short.height), (1, HEADER));
+        let long = head("Test build: the game on an RX 580 and other old cards");
+        assert_eq!(long.title.rows.len(), 2, "whole, on two lines");
+        assert!(!long.title.elided);
+        assert!(long.height > HEADER && long.height < HEADER + 40.0, "{}", long.height);
+        // Past two lines the rest is cut, never a third.
+        let more = head(&"A very long title of many words ".repeat(8));
+        assert_eq!(more.title.rows.len(), 2);
+        assert!(more.title.elided);
+        // The chips stand clear of the band's edge.
+        assert!(26.0 + 58.0 + 27.0 + 18.0 + 12.0 <= HEADER);
     }
 }

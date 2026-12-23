@@ -607,15 +607,27 @@ fn a_pages_text_and_cards_stand_on_one_even_column_not_a_patch_each() {
     assert!((dark_at(&m, pos2(l + 40.0, 498.0)) - dark_at(&m, pos2(1700.0, 498.0))).abs() < 0.01);
     // As dark as low text needs from the low zone down.
     assert!(dark_at(&m, pos2(1400.0, zone + 2.0)) >= TEXT_COVER[1] - 0.01);
-    // The backdrop is clear at both sides and well under the last card.
-    for (x, y) in [(l - COLUMN_OUT - 20.0, 498.0), (r + COLUMN_OUT + 20.0, 498.0), (1400.0, 860.0 + COLUMN_OUT + 20.0)] {
+    // The backdrop is clear at both edges of the page and well under the last
+    // card, and nowhere between does the shade step: it is a slope, no box.
+    for (x, y) in [(page.left() + 1.0, 498.0), (page.right() - 1.0, 498.0), (1400.0, page.bottom() - 1.0)] {
         assert_eq!(dark_at(&m, pos2(x, y)), 0.0, "{x} {y}");
+    }
+    let mut x = r;
+    while x + 32.0 < page.right() {
+        let (a, b) = (dark_at(&m, pos2(x, 300.0)), dark_at(&m, pos2(x + 32.0, 300.0)));
+        assert!(a >= b - 0.01 && a - b < 0.12, "{x}: {a} then {b}");
+        x += 32.0;
     }
     // Text away from the column keeps a shade of its own.
     assert!(dark_at(&m, pos2(2500.0, 25.0)) >= TEXT_COVER[0] - 0.01);
     // A page in parts: the shade reaches from the first to the last.
     build_cover(&mut m, &[title, card(180.0, 260.0)], zone, page, Some((620.0, 2280.0)), 1.0);
     for x in [640.0, 1400.0, 2260.0] {
+        assert!(dark_at(&m, pos2(x, 300.0)) >= TEXT_COVER[0] - 0.01, "{x}");
+    }
+    // A strip beside a full page is as dark as the page.
+    build_cover(&mut m, &[title, card(180.0, 260.0)], zone, page, Some((page.left() + 60.0, page.right() - 60.0)), 1.0);
+    for x in [page.left() + 2.0, page.right() - 2.0] {
         assert!(dark_at(&m, pos2(x, 300.0)) >= TEXT_COVER[0] - 0.01, "{x}");
     }
     // And to its foot, with none of its cards among the pieces looked at (a

@@ -7977,6 +7977,12 @@ impl<'a> Lower<'a> {
         let root_uavs = self.s.root_uavs.iter().map(|r| r.0).collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        // (`wave_size` stays what the form asked for: which form is taken depends on it)
+        when_mesh_emulated! {
+            if super::mesh_cs::waves_of_64_only() {
+                self.s.fit_waves_of_64().map_err(|w| unsupported(0, w))?;
+            }
+        }
         #[cfg(all(test, windows))]
         let typed_buffer_accesses = self.s.m.typed_buffer_accesses()
             .map(|(name, props, mask)| (name.to_owned(), props, mask))

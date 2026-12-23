@@ -56,6 +56,9 @@ fn title(page: Page) -> &'static str {
     PAGES.iter().find(|p| p.0 == page).map_or("", |p| p.2)
 }
 
+/// The glass under "Saved" over Play's scene.
+pub const SAVED_GROUND: f32 = 0.82;
+
 impl App {
     /// The whole window in Glass, once a frame.
     pub(in crate::ui) fn glass_frame(&mut self, ui: &mut Ui) {
@@ -300,16 +303,21 @@ impl App {
             Some(_) => ("Not saved", ALERT),
             None => ("Saved", mix(TEXT_3, SIGNAL, fresh)),
         };
-        // Over Play's sky, a little lighter: it reads on the scene's shade.
-        let rest = if over_scene { TEXT_2 } else { TEXT_3 };
-        let at = p.text(
-            pos2(bar.right() - GUTTER, bar.center().y),
-            Align2::RIGHT_CENTER,
-            word,
-            body(FOOTNOTE),
-            mix(rest, TEXT, fresh),
-        );
-        p.circle_filled(pos2(at.left() - 9.0, bar.center().y), 3.0 + fresh, dot);
+        // Over Play's sky it stands on glass of its own, and only while there
+        // is something to say: a change just written, or one that was not.
+        let shown = if !over_scene || self.save_error.is_some() { 1.0 } else { (fresh * 3.0).min(1.0) };
+        if shown <= 0.0 {
+            return;
+        }
+        let ink = mix(if over_scene { TEXT_2 } else { TEXT_3 }, TEXT, fresh);
+        let words = p.layout_no_wrap(word.to_owned(), body(FOOTNOTE), ink);
+        let at = Align2::RIGHT_CENTER.anchor_size(pos2(bar.right() - GUTTER, bar.center().y), words.size());
+        if over_scene {
+            let pill = Rect::from_min_max(pos2(at.left() - 24.0, at.top() - 6.0), pos2(at.right() + 14.0, at.bottom() + 6.0));
+            p.rect_filled(pill, pill.height() / 2.0, fade(BAY_NIGHT, SAVED_GROUND * shown));
+        }
+        p.galley_with_override_text_color(at.min, words, fade(ink, shown));
+        p.circle_filled(pos2(at.left() - 9.0, bar.center().y), 3.0 + fresh, fade(dot, shown));
         ui.interact(at.expand2(vec2(16.0, 8.0)), Id::unique("g-saved"), Sense::hover())
             .on_hover_text(match &self.save_error {
                 Some(e) => e.clone(),

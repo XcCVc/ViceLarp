@@ -305,7 +305,11 @@ pub fn advice(opt: Opt, pc: &Pc) -> Advice {
         }
         Opt::FrameGenerator => (
             Recommended,
-            "Automatic picks your card's own. MVFG is for 3x to 6x; FSR makes 2x.".into(),
+            if pc.rdna4 {
+                "MVFG is what Smooth frame gen picks on an RX 9070: ViceLarp's own, 2x to 6x. Automatic picks FSR, which makes 2x.".into()
+            } else {
+                "Automatic picks your card's own. MVFG is for 3x to 6x; FSR makes 2x.".into()
+            },
             "Which program makes the generated frames. They differ in how many they make and on which cards they run.",
             Picture::Generated,
         ),
@@ -617,6 +621,7 @@ mod tests {
             number: 1,
             ended: 1,
             seconds: 600,
+            build: None,
             report: crate::run::FrameReport {
                 average_fps: avg,
                 p99_ms: 12.0,

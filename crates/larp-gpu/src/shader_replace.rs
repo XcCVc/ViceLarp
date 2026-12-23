@@ -160,6 +160,8 @@ struct File {
     bindings: Vec<Binding>,
     /// Its program uses native 16-bit types ([`uses_native_16bit`]).
     native_16bit: bool,
+    /// The most lanes the waves it declares may have ([`most_lanes`]).
+    most_lanes: u32,
     /// The structure views its `.views` file declares (none without one).
     views: Vec<View>,
     /// Its `.views` file has a `heap` line: it picks structures from the view heap.
@@ -1123,6 +1125,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
     }
     let bindings = bindings(&c)?;
     let native_16bit = uses_native_16bit(&c);
+    let most_lanes = most_lanes(&c);
     let digest = larp_shader::emit::container_digest(&bytes);
     let digest_set = bytes[4..20] != digest;
     if digest_set {
@@ -1134,6 +1137,7 @@ fn load(path: &Path) -> Result<((String, &'static str), File), String> {
         digest_set,
         bindings,
         native_16bit,
+        most_lanes,
         views: Vec::new(),
         heap: false,
         interface: None,
@@ -1168,6 +1172,25 @@ fn device_refusal(uses: bool, device: Option<bool>) -> Option<&'static str> {
     (uses && device == Some(false)).then_some(
         "it uses native 16-bit types (float16_t) and the host device has no native 16-bit shader operations",
     )
+}
+
+/// The most lanes the waves of the container's program may have: what it declares
+/// (`[WaveSize(n)]`, `PSV0`'s largest expected wave, from its runtime info version 1 on), and
+/// `u32::MAX` where it declares nothing.
+fn most_lanes(c: &Container) -> u32 {
+    let word = |d: &[u8], at: usize| d.get(at..at + 4).map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")));
+    c.part(FourCC::PSV0)
+        .filter(|p| word(p.data, 0).is_some_and(|info| info >= 24))
+        .and_then(|p| word(p.data, 24))
+        .filter(|&most| most != 0)
+        .unwrap_or(u32::MAX)
+}
+
+/// Why a replacement whose waves have `most` lanes at most cannot run where all have 64
+/// (`only_64`: an old card the layer lets run, `larp_shader::emit::waves_of_64_only`), if it
+/// cannot. Such a card refuses its pipeline; the translation runs there.
+fn wave_refusal(most: u32, only_64: bool) -> Option<&'static str> {
+    (only_64 && most < 64).then_some("it needs waves of 32 lanes and the host device only has waves of 64")
 }
 
 /// The resources a container binds by register (`PSV0`: the runtime
@@ -1474,7 +1497,10 @@ pub fn apply(hash: &str, stage: &str, host: &mut HostShader) -> Option<&'static 
     } else {
         o3_variant?
     };
-    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops()) {
+    let only_64 = larp_shader::emit::mesh_emulated() && larp_shader::emit::waves_of_64_only();
+    if let Some(why) = device_refusal(file.native_16bit, crate::host::native_16bit_ops())
+        .or_else(|| wave_refusal(file.most_lanes, only_64))
+    {
         REFUSED.fetch_add(1, Relaxed);
         tracing::warn!(
             hash,
@@ -1749,6 +1775,7 @@ mod tests {
             digest_set: false,
             bindings: Vec::new(),
             native_16bit: false,
+            most_lanes: u32::MAX,
             views: Vec::new(),
             heap: false,
             interface: None,
@@ -2285,6 +2312,50 @@ mod native_16bit_tests {
 }
 
 #[cfg(test)]
+mod waves_of_64_tests {
+    use super::{Container, most_lanes, wave_refusal};
+
+    /// A container of one `PSV0` part of `words`.
+    fn with_state(words: &[u32]) -> Vec<u8> {
+        let part = 4 * words.len() as u32;
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"DXBC");
+        bytes.extend_from_slice(&[0; 16]);
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        for w in [44 + part, 1, 36] {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes.extend_from_slice(b"PSV0");
+        for w in std::iter::once(&part).chain(words) {
+            bytes.extend_from_slice(&w.to_le_bytes());
+        }
+        bytes
+    }
+
+    #[test]
+    fn the_waves_a_program_declares_are_read_from_psv0() {
+        // the info's size, 16 bytes of the stage's own, the least and the most lanes, the rest
+        let info = |least, most| [36, 0, 0, 0, 0, least, most, 0, 0, 0];
+        for (least, most, read) in [(32, 32, 32), (64, 64, 64), (16, 64, 64), (0, u32::MAX, u32::MAX), (0, 0, u32::MAX)] {
+            let bytes = with_state(&info(least, most));
+            assert_eq!(most_lanes(&Container::parse(&bytes).unwrap()), read, "{least} to {most}");
+        }
+        // an info too short to say, and none at all
+        for words in [&[16, 0, 0, 0, 0, 32, 32][..], &[]] {
+            assert_eq!(most_lanes(&Container::parse(&with_state(words)).unwrap()), u32::MAX, "{words:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_card_with_nothing_but_waves_of_64_refuses_a_replacement_for_waves_of_32() {
+        assert!(wave_refusal(32, true).is_some_and(|why| why.contains("32 lanes")));
+        for (most, only_64) in [(64, true), (u32::MAX, true), (32, false), (64, false), (u32::MAX, false)] {
+            assert_eq!(wave_refusal(most, only_64), None, "{most} {only_64}");
+        }
+    }
+}
+
+#[cfg(test)]
 mod env_tests {
     use super::{named_folder, off_value};
     use std::ffi::OsStr;
@@ -2329,6 +2400,7 @@ mod entry_identity_tests {
             digest_set: false,
             bindings: Vec::new(),
             native_16bit: false,
+            most_lanes: u32::MAX,
             views: Vec::new(),
             heap: false,
             interface: None,

@@ -30,6 +30,10 @@ pub struct Run {
     pub ended: u64,
     /// How long it was played, in seconds (0: not known).
     pub seconds: u64,
+    /// The build it was played on, by its commit's first letters
+    /// (`crate::update::short`); none for a local build's run and for one
+    /// kept before runs carried it.
+    pub build: Option<String>,
     pub report: FrameReport,
     /// The switches it started with, by [`SWITCHES`] key; none for a run
     /// kept before the launcher kept them.
@@ -66,6 +70,9 @@ impl Run {
             format!("p99={}", r.p99_ms),
             format!("low={}", r.low1_fps),
         ];
+        if let Some(build) = &self.build {
+            parts.push(format!("build={}", clean(build)));
+        }
         for (key, value) in [
             ("screen", r.on_screen_fps),
             ("busy", r.card_busy),
@@ -100,6 +107,7 @@ impl Run {
             number: 0,
             ended: 0,
             seconds: 0,
+            build: None,
             report: FrameReport {
                 average_fps: 0.0,
                 p99_ms: 0.0,
@@ -125,6 +133,7 @@ impl Run {
                 "fps" => average = figure(value),
                 "p99" => p99 = figure(value),
                 "low" => low = figure(value),
+                "build" => run.build = Some(clean(value)).filter(|b| !b.is_empty()),
                 "screen" => run.report.on_screen_fps = figure(value),
                 "busy" => run.report.card_busy = figure(value),
                 "limit" => run.report.card_at_limit = figure(value),
@@ -1032,6 +1041,18 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_runs_line_keeps_the_build_it_was_played_on() {
+        let old = "n=3|ended=9|secs=600|fps=90|p99=14|low=70|frame_rate=144";
+        let mut run = Run::parse_line(old).unwrap();
+        assert_eq!(run.build, None, "kept before runs carried one");
+        assert_eq!(run.to_line(), old);
+        run.build = Some("b6afdefd".into());
+        assert!(run.to_line().contains("|build=b6afdefd|"), "{}", run.to_line());
+        assert_eq!(Run::parse_line(&run.to_line()), Some(run));
+        assert_eq!(Run::parse_line("fps=90|p99=14|low=70|build=").unwrap().build, None);
+    }
+
+    #[test]
     fn a_run_keeps_what_its_frame_generation_made_on_the_card() {
         let f10: BTreeMap<String, String> =
             [("frame_generation", "6x")].iter().map(|(k, v)| ((*k).to_owned(), (*v).to_owned())).collect();
@@ -1048,6 +1069,7 @@ mod tests {
             number: 1,
             ended: 0,
             seconds: 0,
+            build: None,
             report: crate::run::parse_short("60.0 fps average · 99th percentile 20.00 ms · 1% low 50.0 fps").unwrap(),
             switches: s,
         };
@@ -1073,6 +1095,7 @@ mod tests {
             number,
             ended: 1_796_774_000 + u64::from(number) * 3600,
             seconds: 1500,
+            build: None,
             report: report_with(average, 11.4, 84.1),
             switches: switches
                 .iter()
@@ -1099,6 +1122,7 @@ mod tests {
             number: 41,
             ended: 1_796_774_399,
             seconds: 2520,
+            build: None,
             report: FrameReport {
                 average_fps: 125.7,
                 p99_ms: 11.4,

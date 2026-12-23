@@ -12,6 +12,7 @@ mod autopilot;
 mod autotune;
 mod bench;
 mod bestset;
+mod buildwatch;
 mod cachefind;
 mod cardcheck;
 mod cardtimes;

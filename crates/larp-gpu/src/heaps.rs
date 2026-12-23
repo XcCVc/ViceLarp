@@ -465,10 +465,26 @@ pub(crate) fn make_upload_ahead() -> crate::ahead::Step {
 /// 768 MiB of the PC's memory at most.
 const UPLOAD_KEEP: usize = 6;
 
+/// Upload heaps kept, empty ones included: [`UPLOAD_KEEP`], or as many as are made ahead where the
+/// PC has memory to spare (`crate::ahead::ram_plenty`). A burst of streaming fills 12 to 14; past
+/// six they were released as they emptied and made again at the next burst, each 16 to 74 ms of the
+/// driver's lock, where a take finds no room on the thread that uploads.
+fn upload_keep(plenty: bool) -> usize {
+    if plenty { AHEAD_MOST } else { UPLOAD_KEEP }
+}
+
 /// Whether an emptied heap of `kind` stays, with `heaps` heaps of the kind (it included), with
-/// `ahead` (`LARP_UPLOAD_AHEAD` and its thread) and the host's RAM above its floor.
-fn keeps_empty(kind: usize, ahead: bool, heaps: usize, ram_ok: bool) -> bool {
-    kind == Kind::Upload as usize && ahead && ram_ok && heaps <= UPLOAD_KEEP
+/// `ahead` (`LARP_UPLOAD_AHEAD` and its thread), the host's RAM above its floor, and at most
+/// `keep` heaps ([`upload_keep`]).
+fn keeps_empty(kind: usize, ahead: bool, heaps: usize, ram_ok: bool, keep: usize) -> bool {
+    kind == Kind::Upload as usize && ahead && ram_ok && heaps <= keep
+}
+
+/// The empty upload heaps that stay when memory is looked at again, of `heaps` in all: one under
+/// the RAM floor; else as many as [`upload_keep`] leaves beside those in use, the kind's one spare
+/// at least.
+fn empties_kept(heaps: usize, empty: usize, ram_ok: bool, keep: usize) -> usize {
+    if !ram_ok { 1 } else { keep.saturating_sub(heaps - empty).max(1) }
 }
 
 /// A heap of ours let go (out of `POOLS`, every piece free): dropped here, then counted.
@@ -554,15 +570,17 @@ pub(crate) fn handed_bytes() -> u64 {
     (h.queue.len() + h.releasing) as u64 * HEAP
 }
 
-/// Under the host's RAM floor: one empty upload heap beyond the kind's one spare is taken out and
-/// released (handed over); `true` if one was, so the caller goes on next pass.
-pub(crate) fn trim_one() -> bool {
+/// One empty upload heap beyond those that stay ([`empties_kept`]) is taken out and released
+/// (handed over): under the host's RAM floor, or once the PC has no memory to spare any more.
+/// `true` if one was, so the caller goes on next pass.
+pub(crate) fn trim_one(ram_ok: bool, plenty: bool) -> bool {
     let taken = {
         let mut pools = pools();
         let pool = &mut pools[Kind::Upload as usize];
         let empty: Vec<usize> =
             pool.heaps.iter().enumerate().filter(|(_, h)| h.as_ref().is_some_and(Heap::empty)).map(|(i, _)| i).collect();
-        if empty.len() > 1 { pool.heaps[empty[0]].take() } else { None }
+        let kept = empties_kept(pool.heaps.iter().flatten().count(), empty.len(), ram_ok, upload_keep(plenty));
+        if empty.len() > kept { pool.heaps[empty[0]].take() } else { None }
     };
     let Some(h) = taken else { return false };
     crate::ahead::count(crate::ahead::counter::UPLOAD_TRIMMED);
@@ -590,7 +608,8 @@ fn put_back(kind: usize, heap: usize, at: u64, len: u64) {
             // `LARP_UPLOAD_AHEAD`: an upload heap stays while the kind has few (the count, on this
             // rare branch only; the RAM state as last sampled, no system call under the lock).
             let ahead = crate::perf_flags::upload_ahead() && crate::ahead::running();
-            if keeps_empty(kind, ahead, pool.heaps.iter().flatten().count(), crate::ahead::ram_ok()) {
+            let keep = upload_keep(crate::ahead::ram_plenty());
+            if keeps_empty(kind, ahead, pool.heaps.iter().flatten().count(), crate::ahead::ram_ok(), keep) {
                 crate::ahead::count(crate::ahead::counter::UPLOAD_KEPT);
                 None
             } else {
@@ -928,12 +947,82 @@ mod tests {
     #[test]
     fn empty_upload_heaps_are_kept_up_to_the_cap() {
         let up = Kind::Upload as usize;
-        assert!(keeps_empty(up, true, UPLOAD_KEEP, true));
-        assert!(!keeps_empty(up, true, UPLOAD_KEEP + 1, true));
-        assert!(!keeps_empty(up, false, 1, true));
-        assert!(!keeps_empty(up, true, 1, false));
-        for kind in [Kind::Card, Kind::ReadBack, Kind::Shared] {
-            assert!(!keeps_empty(kind as usize, true, 1, true));
+        for (plenty, keep) in [(false, UPLOAD_KEEP), (true, AHEAD_MOST)] {
+            assert_eq!(upload_keep(plenty), keep);
+            assert!(keeps_empty(up, true, keep, true, keep));
+            assert!(!keeps_empty(up, true, keep + 1, true, keep));
+            assert!(!keeps_empty(up, false, 1, true, keep));
+            assert!(!keeps_empty(up, true, 1, false, keep));
+            for kind in [Kind::Card, Kind::ReadBack, Kind::Shared] {
+                assert!(!keeps_empty(kind as usize, true, 1, true, keep));
+            }
+        }
+    }
+
+    /// Memory to spare gone, the empty heaps past the usual few go; under the RAM floor all but one.
+    #[test]
+    fn kept_upload_heaps_give_way_when_memory_gets_short() {
+        // Fourteen after a burst, two in use.
+        assert_eq!(empties_kept(14, 12, true, upload_keep(true)), 14);
+        assert_eq!(empties_kept(14, 12, true, upload_keep(false)), 4);
+        assert_eq!(empties_kept(14, 12, false, upload_keep(true)), 1);
+        // More in use than are kept: the one spare.
+        assert_eq!(empties_kept(10, 2, true, upload_keep(false)), 1);
+    }
+
+    /// Bursts of 14 heaps of uploads (what one of streaming was seen to fill), let go and come
+    /// again, with the usual few kept and with memory to spare: the time of a burst's takes on the
+    /// thread that uploads, the longest take, and the heaps made in all.
+    ///
+    /// `cargo test --release -p larp-gpu --lib -- --ignored --nocapture heaps::tests::time_upload_bursts`
+    #[test]
+    #[ignore = "a measurement; requires D3D12"]
+    fn time_upload_bursts() {
+        let Some(host) = crate::host::host() else {
+            eprintln!("skipped: no D3D12 device");
+            return;
+        };
+        crate::ahead::start_once();
+        let settle = || std::thread::sleep(Duration::from_millis(400));
+        settle();
+        let heaps_made = || {
+            let [.., held, released] = counts();
+            held + released
+        };
+        for plenty in [false, true, false, true] {
+            // What the arm before kept goes first.
+            crate::ahead::set_ram_plenty(false);
+            while trim_one(false, false) {
+                settle();
+            }
+            let (mut took, mut longest, mut made) = (Vec::new(), Vec::new(), 0);
+            for burst in 0..9 {
+                crate::ahead::set_ram_plenty(plenty);
+                let before = heaps_made();
+                let mut held = Vec::new();
+                let (mut whole, mut most) = (Duration::ZERO, Duration::ZERO);
+                for _ in 0..14 * (HEAP / MOST) {
+                    let at = Instant::now();
+                    let piece = tiles(&host.device, Kind::Upload, crate::hostmem::Pool::Geometry, MOST);
+                    let t = at.elapsed();
+                    (whole, most) = (whole + t, most.max(t));
+                    held.push(piece.expect("upload memory"));
+                    std::thread::sleep(Duration::from_micros(500));
+                }
+                drop(held);
+                settle();
+                if burst > 0 {
+                    took.push(whole.as_micros() as u64);
+                    longest.push(most.as_micros() as u64);
+                    made += heaps_made() - before;
+                }
+            }
+            took.sort_unstable();
+            longest.sort_unstable();
+            eprintln!(
+                "BURSTS plenty {plenty} | a burst's takes median {} us most {} us | longest take median {} us most {} us | heaps made in 8 bursts {made}",
+                took[4], took[7], longest[4], longest[7]
+            );
         }
     }
 

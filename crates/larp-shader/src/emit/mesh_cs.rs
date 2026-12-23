@@ -64,6 +64,8 @@ thread_local! {
     pub(crate) static TEST_EMULATE_MESH: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
     /// The same for [`set_views_unordered`].
     pub(crate) static TEST_VIEWS_UNORDERED: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+    /// The same for [`set_waves_of_64_only`].
+    pub(crate) static TEST_WAVES_OF_64_ONLY: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
 }
 
 /// Tells the translator that the host has no mesh shaders: mesh programs translated from now
@@ -97,6 +99,24 @@ pub fn views_unordered() -> bool {
         return on;
     }
     VIEWS_UNORDERED.load(Ordering::Relaxed)
+}
+
+static WAVES_OF_64_ONLY: AtomicBool = AtomicBool::new(false);
+
+/// Tells the translator that a host without mesh shaders runs waves of 64 lanes and no others
+/// (AMD's cards before RDNA): it would refuse the pipelines of compute programs that declare
+/// `WaveSize(32)`, so those run in the lower half of a wave (`bitcode/idle.rs`).
+pub fn set_waves_of_64_only(on: bool) {
+    WAVES_OF_64_ONLY.store(on, Ordering::Relaxed);
+}
+
+/// What [`set_waves_of_64_only`] said; counts only while [`mesh_emulated`].
+pub fn waves_of_64_only() -> bool {
+    #[cfg(any(test, feature = "host"))]
+    if let Some(on) = TEST_WAVES_OF_64_ONLY.get() {
+        return on;
+    }
+    WAVES_OF_64_ONLY.load(Ordering::Relaxed)
 }
 
 /// What a group of such a program stores.

@@ -351,7 +351,8 @@ pub struct Figure<'a> {
 
 /// Figures side by side in large Bahnschrift between thin rules, as Play's
 /// Last run has them, at `size`. A change answers its hover with what it
-/// means.
+/// means. One too wide for its figure's column leaves out its share ("(+3.9%)":
+/// the hover has it): the band is never wider than the room it is given.
 pub fn figure_band(ui: &mut Ui, figures: &[Figure], size: f32) {
     let n = figures.len().max(1);
     let width = ui.available_width();
@@ -367,11 +368,16 @@ pub fn figure_band(ui: &mut Ui, figures: &[Figure], size: f32) {
                 match &f.change {
                     Some((words, colour, tip)) => {
                         let font = strong(FOOTNOTE);
-                        let sz = ui.painter().layout_no_wrap(words.clone(), font.clone(), *colour).size();
-                        let (rect, response) = ui.allocate_exact_size(sz + vec2(6.0, 2.0), Sense::hover());
-                        classic::paint_figure(ui.painter(), rect.left_top(), Align2::LEFT_TOP, words, font, *colour);
+                        let measure = |s: &str| ui.painter().layout_no_wrap(s.to_owned(), font.clone(), *colour).size();
+                        let whole = measure(words);
+                        let short = words.split_once(" (").map_or(words.as_str(), |(first, _)| first);
+                        let (said, sz) = if whole.x <= w { (words.as_str(), whole) } else { (short, measure(short)) };
+                        let (rect, response) = ui.allocate_exact_size(vec2((sz.x + 6.0).min(w), sz.y + 2.0), Sense::hover());
+                        classic::paint_figure(ui.painter(), rect.left_top(), Align2::LEFT_TOP, said, font, *colour);
                         if !tip.is_empty() {
                             response.on_hover_text(*tip);
+                        } else if said.len() < words.len() {
+                            response.on_hover_text(words);
                         }
                     }
                     None => ui.add_space(17.0),
@@ -415,6 +421,45 @@ mod tests {
         });
         assert!(empty.says("Nothing here yet"));
         assert!(!empty.boxes.iter().any(|(_, fill)| tide_tinted(*fill)), "{:?}", empty.boxes);
+    }
+
+    #[test]
+    fn a_band_of_figures_is_never_wider_than_its_room() {
+        let change = |s: &str| Some((s.to_owned(), Color32::WHITE, ""));
+        let figures = || {
+            vec![
+                Figure { caption: "Average", value: "87.6".into(), unit: "fps", change: change("+3.3 fps (+3.9%)") },
+                Figure { caption: "1% low", value: "64.1".into(), unit: "fps", change: change("+1.3 fps (+2.1%)") },
+                Figure { caption: "99th percentile", value: "15.40".into(), unit: "ms", change: change("-1.30 ms (-7.8%)") },
+                Figure { caption: "On screen", value: "161".into(), unit: "fps", change: change("+9.0 fps (+5.9%)") },
+                Figure { caption: "Played", value: "45 min".into(), unit: "", change: None },
+            ]
+        };
+        let ctx = egui::Context::default();
+        let band = |room: f32| {
+            let mut took = 0.0;
+            let seen = crate::ui::guideui::testing::frames(&ctx, 3, None, |ui| {
+                let shown = ui.scope(|ui| {
+                    ui.set_max_width(room);
+                    figure_band(ui, &figures(), 24.0);
+                });
+                took = shown.response.rect.width();
+            });
+            // Digits are painted one by one: the share's bracket and the
+            // change's sign tell which was said.
+            (took, seen.says("("), seen.says("+"))
+        };
+        // Whatever the room, down to a narrow window's: never past it. The
+        // shares are said where they fit, and only there.
+        let mut said = Vec::new();
+        for room in (520..=1200).step_by(20) {
+            let (took, whole, short) = band(room as f32);
+            assert!(took <= room as f32 + 0.5, "{took} in {room}");
+            assert!(short, "the change itself is always said ({room})");
+            said.push(whole);
+        }
+        assert!(!said[0] && said[said.len() - 1]);
+        assert!(said.is_sorted(), "from one width on: {said:?}");
     }
 
     #[test]

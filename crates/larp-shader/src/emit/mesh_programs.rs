@@ -3,7 +3,7 @@
 
 use super::bitcode::{Attr, Bin, Cast, Term, pred};
 use super::container::SigElement;
-use super::mesh_cs::{TEST_EMULATE_MESH, TEST_VIEWS_UNORDERED};
+use super::mesh_cs::{TEST_EMULATE_MESH, TEST_VIEWS_UNORDERED, TEST_WAVES_OF_64_ONLY};
 use super::shader::Shader;
 use super::{EMULATED_BARYCENTRICS, EMULATED_CORNER, HostShader, lower, validator};
 use crate::native::{
@@ -283,6 +283,15 @@ pub fn unordered<T>(unordered: bool, f: impl FnOnce() -> T) -> T {
     t
 }
 
+/// `f` with what is translated on this thread meant for a host without mesh shaders whose waves
+/// have 64 lanes and no other number, or, not `only`, 32 too ([`super::waves_of_64_only`]).
+pub fn waves_of_64<T>(only: bool, f: impl FnOnce() -> T) -> T {
+    let was = TEST_WAVES_OF_64_ONLY.replace(Some(only));
+    let t = emulating(true, f);
+    TEST_WAVES_OF_64_ONLY.set(was);
+    t
+}
+
 /// The program translated for a host with mesh shaders or, `emulated`, without.
 pub fn mesh(kind: Kind, emulated: bool) -> HostShader {
     translated(kind, false, emulated)
@@ -317,6 +326,29 @@ pub fn writer() -> HostShader {
         ],
         used: vec![buffer(ResourceType::Uav)],
         io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [1, 1, 1] }),
+        code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
+    };
+    lowered(&native, Vec::new(), Vec::new(), Vec::new(), 0)
+}
+
+/// A compute program of 64 threads in waves of 32 that stores a lane's number to the buffer at
+/// [`READ_SLOT`]: one that needs the console's lanes, translated as the thread is set
+/// ([`waves_of_64`]).
+pub fn lanes() -> HostShader {
+    let mut w = buffer_words(8, 4);
+    w.extend(vop3(0x365, 1, [193, k(0), 0])); // v_mbcnt_lo_u32_b32 v1, -1, 0
+    w.extend([0x38 << 26 | 0x1C << 18, k(0) << 24 | 2 << 16 | 1 << 8]); // buffer_store_dword v1, s[8:11], 0
+    w.push(0xBF81_0000);
+    let native = NativeProgram {
+        stage: HwStage::Cs,
+        wave64: false,
+        vgprs: 4,
+        layout: vec![
+            parameter(RootType::Constants, 4, 0, 0),
+            parameter(RootType::Descriptor, 2, 4, READ_SLOT),
+        ],
+        used: vec![buffer(ResourceType::Uav)],
+        io: StageIo::Cs(ComputeIo { rsrc2: 6 << 1, threads: [LANES, 1, 1] }),
         code: w.iter().flat_map(|w| w.to_le_bytes()).collect(),
     };
     lowered(&native, Vec::new(), Vec::new(), Vec::new(), 0)

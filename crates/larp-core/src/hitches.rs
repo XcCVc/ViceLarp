@@ -41,6 +41,13 @@
 //! leaves a [`Mark`] (when, how long, its cause), the last [`MARKS`] of them
 //! kept, so the launcher can draw where in the run each one fell: 16 bytes a
 //! hitch, nothing on a frame that is not one.
+//!
+//! **A scene that is slow and stays so** is no hitch: [`slow`] keeps those
+//! stretches, with the same counters and causes, in the same file.
+
+mod slow;
+
+pub use slow::{KEPT as SLOWS_KEPT, SLOW_US, Slow, slow_words};
 
 use std::collections::VecDeque;
 use std::fmt::Write as _;
@@ -913,6 +920,11 @@ pub struct Report {
     /// The marks kept ([`MARKS`] at most, the last), in the run's order;
     /// none in a file written before they were.
     pub marks: Vec<Mark>,
+    /// Stretches held under 25 fps in the world: how many, their time
+    /// together (ms), and those kept, in the run's order.
+    pub slow_count: u64,
+    pub slow_ms: u64,
+    pub slows: Vec<Slow>,
 }
 
 impl Report {
@@ -937,6 +949,9 @@ impl Report {
             frozen_seen: Seen::default(),
             records: ring.kept(),
             marks: ring.marks().copied().collect(),
+            slow_count: 0,
+            slow_ms: 0,
+            slows: Vec::new(),
         }
     }
 
@@ -965,6 +980,15 @@ impl Report {
         }
         if self.freezes + self.stutters > 0 {
             let _ = write!(line, "; each is in logs\\{FILE}");
+        }
+        if self.slow_count > 0 {
+            let _ = write!(
+                line,
+                "; held under {} fps in the world {} times, {} s in all",
+                1_000_000 / SLOW_US,
+                self.slow_count,
+                self.slow_ms / 1000
+            );
         }
         line
     }
@@ -1074,6 +1098,10 @@ pub fn text(report: &Report) -> String {
     for (cause, n, us) in &report.by_cause {
         key(&format!("cause.{}", cause.key()), format!("{n}|{us}"));
     }
+    if report.slow_count > 0 {
+        key("slow_stretches", report.slow_count.to_string());
+        key("slow_ms", report.slow_ms.to_string());
+    }
     if !report.marks.is_empty() {
         let _ = writeln!(
             out,
@@ -1091,6 +1119,17 @@ pub fn text(report: &Report) -> String {
     for r in &report.records {
         let _ = writeln!(out, "# {}", words(r));
         let _ = writeln!(out, "freeze={}", record_line(r));
+    }
+    if !report.slows.is_empty() {
+        let _ = writeln!(
+            out,
+            "# stretches held under {} fps in the world (the {SLOWS_KEPT} that lost the most time), in the run's order",
+            1_000_000 / SLOW_US
+        );
+    }
+    for s in &report.slows {
+        let _ = writeln!(out, "# {}", slow_words(s));
+        let _ = writeln!(out, "slow={}", slow::slow_line(s));
     }
     out
 }
@@ -1186,6 +1225,9 @@ pub fn parse(text: &str) -> Option<Report> {
                     report.records.push(r);
                 }
             }
+            "slow_stretches" => report.slow_count = number().unwrap_or(0),
+            "slow_ms" => report.slow_ms = number().unwrap_or(0),
+            "slow" => report.slows.extend(slow::parse_slow(value)),
             "marks" => report.marks.extend(value.split_whitespace().filter_map(Mark::from_word).take(MARKS)),
             _ => {
                 if let Some(cause) = key.strip_prefix("cause.").and_then(Cause::from_key) {
@@ -1234,6 +1276,11 @@ pub struct Recorder {
     standing: Mutex<Standing>,
     /// A record or a freeze under way the file does not have yet.
     dirty: AtomicBool,
+    /// When the next look at the frame rate is due (µs since the title's
+    /// first present), and the slow stretches. Only the thread that
+    /// presents stores the time.
+    look_at: AtomicU64,
+    slows: Mutex<slow::Slows>,
 }
 
 impl Default for Recorder {
@@ -1253,6 +1300,8 @@ impl Recorder {
             ring: Mutex::new(Ring::new()),
             standing: Mutex::new(Standing { since: 0, us: 0, seen: Seen { looks: 0, waits: [0; WAITS] }, said: false }),
             dirty: AtomicBool::new(false),
+            look_at: AtomicU64::new(0),
+            slows: Mutex::new(slow::Slows::new()),
         }
     }
 
@@ -1308,6 +1357,31 @@ impl Recorder {
         self.ring.lock().unwrap_or_else(|e| e.into_inner()).push(record.clone());
         self.dirty.store(true, Relaxed);
         Some(record)
+    }
+
+    /// Behind [`Recorder::frame`], with the same `since` and `now`: once a
+    /// second ([`slow::LOOK_US`]) a look at how fast the frames came.
+    /// Returns the slow stretch it ended, if one did.
+    ///
+    /// On every other frame it is one load and a compare.
+    pub fn slow_look(&self, since: Duration, now: &[u64; COUNTERS], gauges: impl FnOnce() -> Gauges) -> Option<Slow> {
+        let at = u64::try_from(since.as_micros()).unwrap_or(u64::MAX);
+        if at < self.look_at.load(Relaxed) {
+            return None;
+        }
+        self.look_at.store(at.saturating_add(slow::LOOK_US), Relaxed);
+        let counted = self.counted.load(Relaxed);
+        let n = counted.min(RECENT as u64) as usize;
+        let mut recent: [u32; RECENT] = std::array::from_fn(|i| self.recent[i].load(Relaxed));
+        let median = median(&mut recent[..n]);
+        let look = self.slows.lock().unwrap_or_else(|e| e.into_inner()).measure(at, counted, now, median)?;
+        // The layer is asked with no lock held.
+        let gauges = look.slow.then(gauges);
+        let (ended, new) = self.slows.lock().unwrap_or_else(|e| e.into_inner()).take(&look, gauges);
+        if new {
+            self.dirty.store(true, Relaxed);
+        }
+        ended
     }
 
     /// A look by the watching thread, `since` after the title's first
@@ -1389,6 +1463,14 @@ impl Recorder {
             report.frozen_seen = s.seen;
         }
         report.played_s = since.as_secs();
+        let slows = if waits {
+            Some(self.slows.lock().unwrap_or_else(|e| e.into_inner()).report())
+        } else {
+            self.slows.try_lock().ok().map(|s| s.report())
+        };
+        if let Some((slows, count, ms)) = slows {
+            (report.slows, report.slow_count, report.slow_ms) = (slows, count, ms);
+        }
         report
     }
 }
@@ -1410,6 +1492,13 @@ pub(crate) fn frame(since: Duration, us: u32) {
         let nth = SAID.fetch_add(1, Relaxed) + 1;
         if nth <= 32 || nth.is_power_of_two() {
             tracing::info!("freeze {nth}: {}", words(&record));
+        }
+    }
+    if let Some(slow) = RUN.slow_look(since, &now, gauges) {
+        static SAID: AtomicU64 = AtomicU64::new(0);
+        let nth = SAID.fetch_add(1, Relaxed) + 1;
+        if nth <= 32 || nth.is_power_of_two() {
+            tracing::info!("slow stretch {nth}: {}", slow_words(&slow));
         }
     }
 }

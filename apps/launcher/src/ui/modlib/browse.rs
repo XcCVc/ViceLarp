@@ -590,6 +590,10 @@ impl App {
         if let Some(v) = checked {
             let found = lib::shelf(&self.modlib.entries).into_iter().find(|(c, _)| lib::same(c, v)).and_then(|(_, at)| at);
             lines.extend(shelf_info(v, found.map(|i| &self.modlib.entries[i]), &self.mods));
+            // What it is comes before where it is.
+            if let Some(about) = lines.iter().position(|(what, ..)| what == "About") {
+                lines[..=about].rotate_right(1);
+            }
         }
         if let Some(n) = update {
             lines.push(("Update".to_owned(), n.row_words(), WARN));
@@ -865,19 +869,47 @@ fn detail_name(ui: &mut egui::Ui, name: &str, owner: &str, good: bool) {
 }
 
 /// The detail's facts under its buttons: each what it is, and its words
-/// under it.
+/// beside it (under it in a narrow panel).
 fn detail_lines(ui: &mut egui::Ui, lines: &[(String, String, Color32)]) {
+    let names = ui.available_width() >= FACTS_BESIDE;
     for (what, words, ink) in lines {
         // The Tested line is the head's.
         if what == "Tested" {
             continue;
         }
         let ink = if *ink == SOFT || *ink == WEAK { g::TEXT_2 } else { *ink };
-        ui.add_space(2.0);
-        ui.label(RichText::new(what).font(g::strong(g::CAPTION)).color(g::TEXT_3));
-        ui.add(Label::new(RichText::new(words).font(g::body(g::FOOTNOTE + 0.5)).color(ink)).wrap());
+        let value = |ui: &mut egui::Ui| ui.add(Label::new(RichText::new(words).font(g::body(g::FOOTNOTE + 0.5)).color(ink)).wrap());
+        // What the mod is reads as a line of its own, no name before it.
+        if what == "About" {
+            value(ui);
+            ui.add_space(6.0);
+            continue;
+        }
+        if !names {
+            ui.add_space(2.0);
+            ui.label(RichText::new(what).font(g::strong(g::CAPTION)).color(g::TEXT_3));
+            value(ui);
+            continue;
+        }
+        // The name in a column of its own, its value beside it, both on the
+        // value's first line.
+        let top = ui.cursor().min;
+        let name = ui.painter().layout_no_wrap(what.clone(), g::body(g::FOOTNOTE + 0.5), g::TEXT_3);
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+            let (at, response) = ui.allocate_exact_size(vec2(FACT_NAME, name.size().y), Sense::hover());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, what.clone()));
+            ui.painter().galley(pos2(at.left(), top.y), name, g::TEXT_3);
+            ui.vertical(value);
+        });
+        ui.add_space(3.0);
     }
 }
+
+/// The narrowest panel with the facts' names beside their values.
+const FACTS_BESIDE: f32 = 280.0;
+/// The column the names stand in.
+const FACT_NAME: f32 = 78.0;
 
 /// The detail's buttons under its head, wrapping as the panel's width
 /// asks, then a rule above the facts.

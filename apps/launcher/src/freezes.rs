@@ -1,7 +1,9 @@
 //! The last run's freezes in plain words, from `logs\freezes.txt` (the
 //! runtime writes it: `larp_core::hitches`): how many, the longest, and the
 //! likely causes with what to do about each; and its stutter map ([`Map`]):
-//! where in the run each hitch fell, with its measured cause.
+//! where in the run each hitch fell, with its measured cause. The stretches
+//! the run was held at a low frame rate ([`larp_core::hitches::Slow`]) are
+//! said with them: no hitch stands out in those.
 //!
 //! Read when the Runs page is drawn and no more than once in [`EVERY`]; it
 //! asks for no repaint of its own.
@@ -10,12 +12,19 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use larp_core::hitches::{Cause, Mark, Report, State};
+use larp_core::hitches::{Cause, Mark, Report, Slow, State, classify};
+
+use crate::advice::{Advice, Apply, Tone};
 
 /// The file is read again no sooner than this after the last read.
 const EVERY: Duration = Duration::from_secs(3);
 /// The causes said, most time first.
 const CAUSES: usize = 3;
+/// The slow stretches said, the most time lost first.
+const SLOWS: usize = 3;
+/// A slow stretch this long (ms), at under half the run's usual rate, is a
+/// problem of its own ([`bad_slow`]).
+const BAD_SLOW_MS: u64 = 10_000;
 
 /// What the section says.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -24,6 +33,8 @@ pub struct Summary {
     pub headline: String,
     /// One line a cause: what it was, how many, and what to do.
     pub causes: Vec<String>,
+    /// The worst slow stretches, one line each ([`slow_line`]).
+    pub slows: Vec<String>,
     /// How the run ended, where that is worth a line.
     pub note: Option<String>,
 }
@@ -55,15 +66,94 @@ fn advice(cause: Cause) -> (&'static str, &'static str) {
     }
 }
 
-/// The summary of `report`; `None` where the run had no long frame and
-/// ended as it should.
+/// What a slow stretch waited for, in the player's words.
+fn slow_why(cause: Cause) -> &'static str {
+    match cause {
+        Cause::GpuWait => "The graphics card was the wait.",
+        Cause::MemoryBudget => "Graphics memory was full.",
+        Cause::ShaderCompile => "New shaders were compiling.",
+        Cause::PipelineCreation => "Shaders were loading from the cache.",
+        Cause::Streaming => "The world was streaming in.",
+        Cause::DiskRead => "The game was reading its files.",
+        Cause::SaveWrite => "A save was being written.",
+        Cause::HeapAllocation => "Graphics memory was being set up.",
+        Cause::LayerCpu | Cause::LayerLock => "Work inside ViceLarp took the time.",
+        Cause::UnknownCpu => "The graphics card stood idle: the game's own work, or Windows.",
+        Cause::DeviceLost => "The graphics driver stopped.",
+        Cause::Unknown => "Nothing ViceLarp measures explains it.",
+    }
+}
+
+/// A time in ms as "1 min 20 s", or "12 s" under a minute.
+fn lasted(ms: u64) -> String {
+    let s = (ms + 500) / 1000;
+    if s >= 60 { format!("{} min {} s", s / 60, s % 60) } else { format!("{s} s") }
+}
+
+/// A slow stretch's head: "15 fps for 1 min 20 s at 12:31, usually 80".
+pub fn slow_head(s: &Slow) -> String {
+    let usual = s.usual_fps().map(|f| format!(", usually {f:.0}")).unwrap_or_default();
+    format!("{:.0} fps for {} at {}{usual}", s.fps(), lasted(s.length_ms()), clock(s.from_ms))
+}
+
+/// A slow stretch in one line, with what it waited for.
+pub fn slow_line(s: &Slow) -> String {
+    format!("{}. {}", slow_head(s), slow_why(classify(&s.mean).cause))
+}
+
+/// The run's slow stretches, the most time lost first, [`SLOWS`] at most.
+fn worst_slows(report: &Report) -> Vec<&Slow> {
+    let mut slows: Vec<&Slow> = report.slows.iter().collect();
+    slows.sort_by_key(|s| std::cmp::Reverse(s.lost_us()));
+    slows.truncate(SLOWS);
+    slows
+}
+
+/// The worst of a run's slow stretches, where it is bad enough to be a
+/// problem: [`BAD_SLOW_MS`] or more at under half the rate the run had
+/// before it. A PC that is slow all through has no such stretch.
+pub fn bad_slow(slows: &[Slow]) -> Option<&Slow> {
+    slows
+        .iter()
+        .filter(|s| s.length_ms() >= BAD_SLOW_MS && s.usual_fps().is_some_and(|usual| s.fps() * 2.0 < usual))
+        .max_by_key(|s| s.lost_us())
+}
+
+/// What to try next (`items`) with the run's worst slow stretch first, if
+/// it has a bad one ([`bad_slow`]): no "Nothing to change" beside it. Where
+/// the wait has no cause to act on, the next run can be timed; a run that
+/// was (`timed`) has the figures for a report.
+pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool) -> Vec<Advice> {
+    let Some(slow) = bad_slow(slows) else {
+        return items;
+    };
+    let cause = classify(&slow.mean).cause;
+    let to_time = matches!(cause, Cause::GpuWait | Cause::LayerCpu | Cause::LayerLock | Cause::UnknownCpu | Cause::Unknown);
+    let (next, apply) = match (to_time, timed) {
+        (true, false) => (
+            "Play that part again, timed, then Tools, Help, Make a report.",
+            Some(Apply::CardTimes(true)),
+        ),
+        (true, true) => ("This run was timed: send it with Tools, Help, Make a report.", None),
+        (false, _) => (to_do(cause), None),
+    };
+    // The one button for it, not two.
+    items.retain(|i| i.tone != Tone::Calm && (apply.is_none() || i.apply != apply));
+    let title = format!("The frame rate sank to {:.0} fps and stayed there", slow.fps());
+    let why = format!("{} {next}", slow_why(cause));
+    items.insert(0, Advice { tone: Tone::Try, title, why, apply });
+    items
+}
+
+/// The summary of `report`; `None` where the run had no long frame and no
+/// slow stretch, and ended as it should.
 pub fn summary(report: &Report) -> Option<Summary> {
     let note = match report.state {
         State::Frozen(ms) => Some(format!("The game was frozen for {} when it was closed.", long(ms.saturating_mul(1000)))),
         State::Lost => Some("The run ended when the graphics driver stopped.".to_owned()),
         State::Running | State::Ended => None,
     };
-    if report.freezes + report.stutters == 0 && note.is_none() {
+    if report.freezes + report.stutters == 0 && report.slows.is_empty() && note.is_none() {
         return None;
     }
     let mut headline = match (report.freezes, report.stutters) {
@@ -88,7 +178,8 @@ pub fn summary(report: &Report) -> Option<Summary> {
             format!("{what} ({n}). {to_do}")
         })
         .collect();
-    Some(Summary { headline, causes, note })
+    let slows = worst_slows(report).into_iter().map(slow_line).collect();
+    Some(Summary { headline, causes, slows, note })
 }
 
 /// How much of the run's hitches the map has.
@@ -123,6 +214,15 @@ pub struct Map {
     pub legend: Vec<(&'static str, Cause, u64)>,
     /// The longest on the map, the earlier of equals.
     pub worst: Option<Mark>,
+    /// The stretches held at a low frame rate, in the run's order.
+    pub slows: Vec<Slow>,
+}
+
+impl Map {
+    /// Nothing to show on it: no hitch, and no slow stretch.
+    pub fn is_clear(&self) -> bool {
+        self.marks.is_empty() && self.slows.is_empty()
+    }
 }
 
 /// What a cause is called on the map: short, for a chip.
@@ -210,7 +310,7 @@ pub fn map(report: &Report) -> Option<Map> {
         return None;
     };
     marks.sort_by_key(|m| m.at_ms);
-    let last = marks.last().map_or(0, |m| m.at_ms);
+    let last = marks.last().map(|m| m.at_ms).into_iter().chain(report.slows.iter().map(|s| s.mean.at_ms)).max().unwrap_or(0);
     let span_ms = report.played_s.saturating_mul(1000).max(last).max(1);
     // The legend counts every hitch of the run (the runtime's counts by
     // cause), not only those on the map.
@@ -238,7 +338,7 @@ pub fn map(report: &Report) -> Option<Map> {
             worst = Some(*m);
         }
     }
-    Some(Map { span_ms, played_s: report.played_s, written: report.written, marks, coverage, legend, worst })
+    Some(Map { span_ms, played_s: report.played_s, written: report.written, marks, coverage, legend, worst, slows: report.slows.clone() })
 }
 
 /// The mark of `map` nearest `x` on a strip `width` wide, within `reach`
@@ -365,6 +465,84 @@ mod tests {
         Report::of(&ring, state)
     }
 
+    /// A stretch of `s` seconds from `from_s` at `us` a frame, the run's
+    /// usual frame `usual` (0: none), each frame moving `counts`.
+    fn slow(from_s: u64, s: u64, us: u32, usual: u32, counts: &[(Counter, u64)]) -> Slow {
+        let mut mean = record((from_s + s) * 1000, us, counts);
+        (mean.before_us, mean.median_us, mean.draws_before) = (0, usual, 0);
+        mean.delta[Counter::Draws as usize] = 5_400;
+        Slow { from_ms: from_s * 1000, frames: s * 1_000_000 / u64::from(us), mean }
+    }
+
+    #[test]
+    fn a_slow_stretch_is_said_with_its_rate_its_time_and_its_wait() {
+        let mut r = report(&[], State::Ended);
+        r.slows = vec![
+            slow(100, 12, 45_000, 12_500, &[(Counter::SubmitUs, 30_000)]),
+            slow(751, 80, 66_600, 12_500, &[(Counter::GpuWaitUs, 50_000)]),
+        ];
+        r.slow_count = 2;
+        let s = summary(&r).expect("a slow run has something to say though no frame stood out");
+        assert_eq!(s.headline, "No freezes.");
+        assert_eq!(
+            s.slows,
+            vec![
+                "15 fps for 1 min 20 s at 12:31, usually 80. The graphics card was the wait.",
+                "22 fps for 12 s at 1:40, usually 80. Work inside ViceLarp took the time.",
+            ],
+            "the one that lost the most first"
+        );
+        // The map has both, though it has no hitch, and runs to their end.
+        let m = map(&r).expect("a map");
+        assert!(!m.is_clear() && m.marks.is_empty());
+        assert_eq!((m.slows.len(), m.span_ms), (2, 831_000));
+        assert!(map(&report(&[], State::Ended)).expect("a map").is_clear());
+        // With no other second to hold it against, the rate stands alone.
+        assert_eq!(slow_head(&slow(5, 20, 50_000, 0, &[])), "20 fps for 20 s at 0:05");
+        for cause in Cause::ALL {
+            assert!(slow_why(cause).ends_with('.'));
+        }
+    }
+
+    #[test]
+    fn only_a_long_fall_to_under_half_the_usual_rate_is_a_problem() {
+        let of = |slows: Vec<Slow>| {
+            let mut r = report(&[], State::Ended);
+            r.slows = slows;
+            bad_slow(&r.slows).map(|s| s.from_ms / 1000)
+        };
+        assert_eq!(of(vec![]), None);
+        assert_eq!(of(vec![slow(60, 30, 66_600, 12_500, &[])]), Some(60));
+        // Nine seconds; a PC at 30 that falls to 20; one slow from its start.
+        assert_eq!(of(vec![slow(60, 9, 66_600, 12_500, &[])]), None);
+        assert_eq!(of(vec![slow(60, 300, 50_000, 33_000, &[])]), None);
+        assert_eq!(of(vec![slow(60, 300, 50_000, 0, &[])]), None);
+        // Of two, the one that lost the most.
+        assert_eq!(of(vec![slow(60, 12, 66_600, 12_500, &[]), slow(300, 50, 66_600, 12_500, &[])]), Some(300));
+    }
+
+    #[test]
+    fn a_bad_stretch_comes_first_with_one_button_and_nothing_calm_beside_it() {
+        let item = |tone, apply| Advice { tone, title: "A line".into(), why: String::new(), apply };
+        let given = || vec![item(Tone::Caution, None), item(Tone::Try, Some(Apply::CardTimes(true))), item(Tone::Calm, None)];
+        let chase = [slow(751, 80, 66_600, 12_500, &[(Counter::GpuWaitUs, 50_000)])];
+        let out = told(given(), &chase, false);
+        assert_eq!(out.iter().map(|i| i.tone).collect::<Vec<_>>(), [Tone::Try, Tone::Caution]);
+        assert_eq!(out[0].apply, Some(Apply::CardTimes(true)));
+        assert_eq!(out[0].title, "The frame rate sank to 15 fps and stayed there");
+        assert_eq!(out[0].why, "The graphics card was the wait. Play that part again, timed, then Tools, Help, Make a report.");
+        // Timed already: the report is what is left to do.
+        let out = told(given(), &chase, true);
+        assert!(out[0].apply.is_none() && out[0].why.contains("Make a report"));
+        // A cause with something to do says that, and times nothing.
+        let compiling = [slow(60, 30, 66_600, 12_500, &[(Counter::PipelineWaitUs, 50_000), (Counter::PipelinesCompiled, 1)])];
+        let out = told(given(), &compiling, false);
+        assert!(out[0].apply.is_none() && out[0].why.contains(to_do(Cause::ShaderCompile)));
+        assert_eq!(out.len(), 3, "the other lines but the calm one stay");
+        // No bad stretch: the lines as they were.
+        assert_eq!(told(given(), &[slow(60, 5, 66_600, 12_500, &[])], false), given());
+    }
+
     /// What the runtime writes is what the launcher reads: through the
     /// file's text and back.
     #[test]
@@ -475,6 +653,9 @@ mod tests {
         report.build = Some("build v1.3.1-amd (AMD build), commit 0123456789ab".to_owned());
         report.gpu = Some("AMD Radeon RX 9070 XT (1002:7550)".to_owned());
         report.played_s = 2_712;
+        report.slows = vec![slow(2_520, 84, 66_100, 11_900, &[(GpuWaitUs, 51_000), (SubmitUs, 7_400), (PresentUs, 300)])];
+        report.slow_count = 1;
+        report.slow_ms = 84_000;
         report
     }
 
@@ -582,7 +763,7 @@ mod tests {
         assert_eq!(heat.len(), 40);
         assert!(heat.iter().all(|h| (0.0..=1.0).contains(h)));
         assert_eq!(heat.iter().copied().fold(0.0, f32::max), 1.0);
-        assert_eq!(heat[39], 0.0, "nothing in the last minute");
+        assert_eq!(heat[39], 0.0, "no hitch in the last minute");
         assert_eq!(clock(61_500), "1:01");
         assert_eq!(clock(3_725_000), "1:02:05");
     }

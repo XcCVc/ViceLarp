@@ -2146,6 +2146,7 @@ mod tests {
             number: 7,
             ended: 1_796_941_236,
             seconds: 1500,
+            build: None,
             report: FrameReport {
                 average_fps: average,
                 p99_ms: 1000.0 / average * 1.4,

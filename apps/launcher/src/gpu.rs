@@ -77,6 +77,11 @@ pub fn amd_generation(device: u32) -> Option<&'static str> {
     }
 }
 
+/// An RX 9070, 9070 XT or 9070 GRE (Navi 48), by its device id.
+pub fn is_rx9070(vendor: u32, device: u32) -> bool {
+    vendor == AMD && device == 0x7550
+}
+
 /// The first high-performance hardware adapter, and the primary display's
 /// refresh rate.
 #[cfg(windows)]
@@ -349,6 +354,13 @@ mod tests {
         // RX 9070 / 9070 XT: Navi 48, 16 GB (reported a little under 16,384 MB).
         let c = card(AMD, 0x7550, 16_304);
         assert_eq!(c.amd_generation(), Some("RDNA 4"));
+    }
+
+    #[test]
+    fn an_rx_9070_is_told_from_its_neighbours() {
+        assert!(is_rx9070(AMD, 0x7550));
+        // An RX 9060 XT, an RX 7900 XTX, and the id under another maker.
+        assert!(!is_rx9070(AMD, 0x7590) && !is_rx9070(AMD, 0x744c) && !is_rx9070(NVIDIA, 0x7550));
     }
 
     #[test]

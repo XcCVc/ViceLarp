@@ -60,7 +60,7 @@ const SCOPED: &[(&str, &str)] = &[
 ];
 
 /// `larp_shader::mesh_emulation_sources`, in its order.
-const MESH_EMULATION: &[&str] = &["emit/mesh_cs.rs", "emit/mesh_vs.rs"];
+const MESH_EMULATION: &[&str] = &["emit/mesh_cs.rs", "emit/mesh_vs.rs", "emit/bitcode/idle.rs"];
 
 fn read(src: &Path, file: &str) -> String {
     std::fs::read_to_string(src.join(file)).unwrap_or_else(|e| panic!("larp-shader source src/{file}: {e}"))

@@ -2654,7 +2654,9 @@ mod op_tests {
             for always in ["\"Check GitHub\"", "\"Install update…\"", "\"Look again\"", "self.build_channel_row(ui"] {
                 assert!(card.contains(always), "{look} {always}");
             }
-            assert_eq!(gate(card, "Go back"), ", false, all);", "{look}");
+            // "Go back" is there by itself when your own runs say this
+            // build is slower here (`crate::buildwatch`).
+            assert_eq!(gate(card, "Go back"), ", self.build_slower(), all);", "{look}");
             let flat = card.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(flat.contains("if zips && button(ui, None, \"Choose a zip…\""), "{look}");
             assert_eq!(gate(card, "New builds on GitHub"), ", self.settings.github_updates != \"check\", all);", "{look}");

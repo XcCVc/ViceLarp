@@ -1035,6 +1035,7 @@ impl Settings {
                 number: s.sessions,
                 ended: s.last_played,
                 seconds: 0,
+                build: None,
                 report,
                 switches: Vec::new(),
             });
@@ -2334,6 +2335,7 @@ mod tests {
             number,
             ended: 1_796_000_000 + u64::from(number),
             seconds: 600,
+            build: None,
             report: crate::run::FrameReport {
                 average_fps: average,
                 p99_ms: 9.5,

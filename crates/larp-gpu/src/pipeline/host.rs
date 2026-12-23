@@ -25,6 +25,9 @@ mod tests;
 /// Mesh pipelines on a card without mesh shaders.
 #[path = "host/meshemu.rs"]
 pub(crate) mod meshemu;
+/// What such a card does not have, and why it refused a pipeline.
+#[path = "host/oldcard.rs"]
+mod oldcard;
 
 /// A stream's graphics state, owned (the title's stream lives only for the
 /// creation call). Subobjects the stream leaves out keep D3D12's defaults.
@@ -1137,6 +1140,7 @@ impl HostPipeline {
                 Err(e) => {
                     tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                     log_messages();
+                    oldcard::explain(device, shaders, dxil(0), &[], None);
                     return Err(BuildOutcome::Refused);
                 }
             };
@@ -1274,7 +1278,7 @@ impl HostPipeline {
             }),
             BlendState: host_blend(&g.blend, &g.targets),
             SampleMask: sample_mask,
-            RasterizerState: g.rasterizer,
+            RasterizerState: oldcard::rasterizer(device, g.rasterizer),
             DepthStencilState: g.depth,
             InputLayout: D3D12_INPUT_LAYOUT_DESC {
                 pInputElementDescs: g.inputs.as_ptr(),
@@ -1353,6 +1357,7 @@ impl HostPipeline {
             Fallback::Refused(e) => {
                 tracing::warn!(error = %e, ?shaders, "host pipeline: refused");
                 log_messages();
+                oldcard::explain(device, shaders, dxil(0), dxil(1), Some(&desc));
                 return Err(BuildOutcome::Refused);
             }
         };

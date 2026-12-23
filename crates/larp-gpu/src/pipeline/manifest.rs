@@ -797,6 +797,7 @@ pub(crate) const PIPELINE_SOURCES: &[(&str, &str)] = &[
     ("pipeline/created.rs", include_str!("created.rs")),
     ("pipeline/host.rs", include_str!("host.rs")),
     ("pipeline/host/meshemu.rs", include_str!("host/meshemu.rs")),
+    ("pipeline/host/oldcard.rs", include_str!("host/oldcard.rs")),
     ("pipeline/known.rs", include_str!("known.rs")),
     ("pipeline/make.rs", include_str!("make.rs")),
     ("pipeline/make/prep.rs", include_str!("make/prep.rs")),

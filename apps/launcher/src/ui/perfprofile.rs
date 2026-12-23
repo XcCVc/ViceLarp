@@ -44,17 +44,21 @@ impl App {
     }
 
     /// A first start whose graphics were never picked: the profile that
-    /// suits this PC, to offer (none: nothing to offer, or answered for
-    /// this PC). Nothing is applied here.
-    pub(super) fn tune_first_offer(&self) -> Option<Profile> {
+    /// suits this PC, to offer or to begin with (quiet: nothing to offer, or
+    /// answered for this PC). Nothing is applied here.
+    pub(super) fn tune_first_offer(&self) -> Offer {
         let (m, name) = self.tune_machine();
         let recommended = self.tune_recommended(&m);
         let current = perfprofile::current(&self.settings, &m);
         let print = autotune::fingerprint(&m, name.as_deref());
-        match autotune::offer(self.card.is_some(), true, false, &self.settings.autotune_seen, &print, current, recommended) {
-            Offer::Suggest(p) => Some(p),
-            Offer::Quiet => None,
-        }
+        // (The upscaler, render size, cap and console: `wants_recommended`.)
+        let s = &self.settings;
+        let unset = [&s.frame_generation, &s.frame_generator, &s.fsr_version, &s.resolution].iter().all(|v| v.is_empty());
+        let default = autotune::is_default(recommended, &m)
+            && unset
+            && autotune::f10_untouched(super::screen_files(&self.settings, &self.paths).f10.as_deref());
+        let player = if default { autotune::Player::NewOnDefault } else { autotune::Player::New };
+        autotune::offer(self.card.is_some(), player, false, &self.settings.autotune_seen, &print, current, recommended)
     }
 
     /// The first start's offer answered: Apply picks `p` as the Profile

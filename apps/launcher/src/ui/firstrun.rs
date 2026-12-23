@@ -9,6 +9,7 @@ use eframe::egui::{self, RichText, Sense, vec2};
 use super::theme::*;
 use super::widgets::{self, Icon, button, card_with, chip};
 use super::{App, Page, anim, pick_folder};
+use crate::autotune::Offer;
 use crate::config;
 use crate::firstrun::{self, Pick, Saves, State};
 use crate::perfprofile::Profile;
@@ -81,10 +82,19 @@ impl App {
                     &s.frame_rate,
                 );
             // The profile for this PC (`perfprofile`), offered.
-            self.firstrun.offered = if wants { self.tune_first_offer() } else { None };
-            self.firstrun.pick = Some(match self.firstrun.offered {
-                Some(p) => Pick::Offered(p.name().to_owned(), p == Profile::Potato),
-                None => Pick::Kept,
+            let offer = if wants { self.tune_first_offer() } else { Offer::Quiet };
+            self.firstrun.pick = Some(match offer {
+                Offer::Suggest(p) => {
+                    self.firstrun.offered = Some(p);
+                    Pick::Offered(p.name().to_owned(), p == Profile::Potato)
+                }
+                // This card's default (`autotune::is_default`): with its Undo
+                // on the Graphics page, as if Apply was clicked.
+                Offer::Begin(p) => {
+                    self.tune_first_answer(ctx, Some(p));
+                    Pick::Applied(self.picked_words())
+                }
+                Offer::Quiet => Pick::Kept,
             });
         }
         #[cfg(feature = "preview")]
@@ -123,6 +133,10 @@ impl App {
             words.push(config::label(config::UPSCALER_SCALES, &s.upscaler_scale));
         }
         words.push(super::frame_rate_words(&s.frame_rate));
+        if !matches!(s.frame_generation.as_str(), "" | "off" | "default") {
+            let generator = config::label(config::FRAME_GENERATORS, &s.frame_generator);
+            words.push(format!("{} generated frames ({generator})", s.frame_generation));
+        }
         words.join("  ·  ")
     }
 

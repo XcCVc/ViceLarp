@@ -740,3 +740,194 @@ fn ray_tracings_work_is_said_where_there_was_any() {
     let said = "ray tracing: 212 structures built or copied in 9.4 ms; 3 mappings of card memory in 1.2 ms";
     assert!(evidence(&r).contains(said), "{}", evidence(&r));
 }
+
+/// A run fed to a recorder as the title's presents are, frame by frame.
+struct Played {
+    rec: Recorder,
+    at: Duration,
+    now: [u64; COUNTERS],
+    gauges: Gauges,
+    ended: Vec<Slow>,
+}
+
+impl Played {
+    fn new() -> Played {
+        Played { rec: Recorder::new(), at: Duration::ZERO, now: [0; COUNTERS], gauges: Gauges::default(), ended: Vec::new() }
+    }
+
+    /// `seconds` of frames of `us`, each moving the counters by `each`.
+    fn play(&mut self, seconds: f64, us: u32, each: &[(Counter, u64)]) {
+        for _ in 0..(seconds * 1e6 / f64::from(us)).round() as u64 {
+            self.frame(us, each);
+        }
+    }
+
+    fn frame(&mut self, us: u32, each: &[(Counter, u64)]) {
+        self.at += Duration::from_micros(u64::from(us));
+        for &(c, n) in each {
+            self.now[c as usize] += n;
+        }
+        let gauges = self.gauges;
+        self.rec.frame(self.at, us, &self.now, || gauges);
+        self.ended.extend(self.rec.slow_look(self.at, &self.now, || gauges));
+    }
+
+    fn report(&self) -> Report {
+        self.rec.report(self.at, Some(State::Ended), true)
+    }
+}
+
+const WORLD: (Counter, u64) = (Counter::Draws, 4_000);
+
+#[test]
+fn a_scene_held_at_fifteen_is_a_slow_stretch_with_its_cause() {
+    let mut run = Played::new();
+    run.play(60.0, 12_500, &[WORLD, (Counter::GpuWaitUs, 1_000)]);
+    // A chase: 66.6 ms a frame, 55 of them waiting for the card.
+    run.gauges = Gauges { vram_used_mb: Some(9_000), vram_budget_mb: Some(15_100), ..Gauges::default() };
+    run.play(80.0, 66_600, &[WORLD, (Counter::GpuWaitUs, 55_000), (Counter::SubmitUs, 6_000)]);
+    // Under way: the file has it already, as one that has not ended.
+    let under_way = run.report();
+    assert_eq!((under_way.slow_count, under_way.slows.len(), run.ended.len()), (1, 1, 0));
+    run.play(30.0, 12_500, &[WORLD]);
+    assert_eq!(run.ended.len(), 1, "it ends where the rate comes back");
+    let report = run.report();
+    assert_eq!(report.slow_count, 1);
+    let s = &report.slows[0];
+    assert_eq!(s, &run.ended[0]);
+    assert!((14.9..15.2).contains(&s.fps()), "{}", s.fps());
+    assert!((79.0..81.0).contains(&s.usual_fps().unwrap()), "{:?}", s.usual_fps());
+    assert!((58_000..=62_500).contains(&s.from_ms), "{}", s.from_ms);
+    assert!((77_000..=82_000).contains(&s.length_ms()), "{}", s.length_ms());
+    assert_eq!(classify(&s.mean).cause, Cause::GpuWait);
+    assert!(s.mean.in_world());
+    assert_eq!(s.mean.gauges.vram_used_mb, Some(9_000), "the state is of the stretch");
+    assert_eq!(report.slow_ms, s.length_ms());
+    // It is said in words and read back from the file as it was.
+    let words = slow_words(s);
+    assert!(words.contains("GPU wait/present") && words.contains("15.0 fps"), "{words}");
+    assert_eq!(parse(&text(&report)), Some(report));
+}
+
+#[test]
+fn a_slow_stretch_is_put_down_to_the_card_only_when_the_card_was_waited_for() {
+    // The card idle for 50 of 66.6 ms, and nothing of the layer's long: the
+    // title's own threads, or the system.
+    let mut run = Played::new();
+    run.gauges.card_clock = true;
+    run.play(10.0, 12_500, &[WORLD]);
+    run.play(10.0, 66_600, &[WORLD, (Counter::CardIdleUs, 50_000), (Counter::GpuWaitUs, 2_000)]);
+    assert_eq!(classify(&run.report().slows[0].mean).cause, Cause::UnknownCpu);
+    // The layer's own work.
+    let mut run = Played::new();
+    run.play(10.0, 12_500, &[WORLD]);
+    run.play(10.0, 66_600, &[WORLD, (Counter::SubmitUs, 40_000)]);
+    assert_eq!(classify(&run.report().slows[0].mean).cause, Cause::LayerCpu);
+    // Nothing measured: not known, and not made up.
+    let mut run = Played::new();
+    run.play(20.0, 66_600, &[WORLD]);
+    let report = run.report();
+    assert_eq!(classify(&report.slows[0].mean).cause, Cause::Unknown);
+    assert_eq!(report.slows[0].usual_fps(), None, "no other second to hold it against");
+}
+
+#[test]
+fn only_the_world_held_slow_is_a_slow_stretch() {
+    let none = |run: &Played, why: &str| {
+        let r = run.report();
+        assert!(r.slows.is_empty() && r.slow_count == 0 && run.ended.is_empty(), "{why}: {:?}", r.slows);
+    };
+    // 30 fps, held on purpose or in a cutscene.
+    let mut run = Played::new();
+    run.play(60.0, 33_333, &[WORLD]);
+    none(&run, "30 fps");
+    // A load or a full-screen menu: few draws.
+    let mut run = Played::new();
+    run.play(60.0, 100_000, &[(Counter::Draws, 40)]);
+    none(&run, "a load");
+    // Two seconds: a dip.
+    let mut run = Played::new();
+    run.play(10.0, 12_500, &[WORLD]);
+    run.play(2.0, 66_600, &[WORLD]);
+    run.play(10.0, 12_500, &[WORLD]);
+    none(&run, "a dip");
+    // A freeze every second between quick frames: hitches, each with its
+    // own record, and not a low frame rate.
+    let mut run = Played::new();
+    for _ in 0..20 {
+        run.play(0.3, 12_500, &[WORLD]);
+        run.frame(900_000, &[WORLD]);
+    }
+    assert!(run.report().freezes >= 19);
+    none(&run, "freezes");
+}
+
+#[test]
+fn a_rate_that_swings_about_the_floor_is_one_stretch_and_thirty_ends_it() {
+    let mut run = Played::new();
+    run.play(10.0, 12_500, &[WORLD]);
+    for _ in 0..5 {
+        run.play(3.0, 45_000, &[WORLD]);
+        // 27 fps: past the floor a stretch begins at, not past the one it
+        // stays by.
+        run.play(3.0, 37_000, &[WORLD]);
+    }
+    run.play(10.0, 33_333, &[WORLD]);
+    let report = run.report();
+    assert_eq!((report.slow_count, run.ended.len()), (1, 1));
+    assert!((28_000..=32_000).contains(&report.slows[0].length_ms()), "{}", report.slows[0].length_ms());
+}
+
+#[test]
+fn the_stretches_that_lost_the_most_are_kept_and_all_are_counted() {
+    let mut run = Played::new();
+    run.play(5.0, 12_500, &[WORLD]);
+    let of = SLOWS_KEPT as u64 + 5;
+    for i in 0..of {
+        run.play(5.0 + i as f64, 66_600, &[WORLD]);
+        run.play(3.0, 12_500, &[WORLD]);
+    }
+    let report = run.report();
+    assert_eq!((report.slow_count, report.slows.len()), (of, SLOWS_KEPT));
+    assert!(report.slows.iter().all(|s| s.length_ms() >= 9_000), "the five shortest are the ones dropped");
+    assert!(report.slows.is_sorted_by_key(|s| s.from_ms), "in the run's order");
+    assert!(report.slow_ms > report.slows.iter().map(Slow::length_ms).sum::<u64>());
+    assert!(report.line().contains("; held under 25 fps in the world 17 times, "), "{}", report.line());
+    assert_eq!(parse(&text(&report)), Some(report));
+}
+
+#[test]
+fn slow_lines_are_read_leniently() {
+    let read = parse(
+        "version=1\nslow_stretches=2\nslow_ms=oops\nslow=from_ms=1000|frames=60|at_ms=5000|us=66600|draws=4000|new=1\n\
+         slow=from_ms=9000|at_ms=5000|us=66600\nslow=at_ms=5000|us=66600\nslow=\n",
+    )
+    .unwrap();
+    assert_eq!((read.slow_count, read.slow_ms, read.slows.len()), (2, 0, 1));
+    assert_eq!((read.slows[0].length_ms(), read.slows[0].frames), (4_000, 60));
+}
+
+/// As [`what_a_frame_costs`], with the look at the frame rate behind it.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn what_a_look_at_the_frame_rate_costs() {
+    for us in [8_300u64, 66_600] {
+        for look in [false, true, false, true] {
+            let rec = Recorder::new();
+            let frames = 5_000_000u32;
+            let began = Instant::now();
+            let mut at = Duration::ZERO;
+            for _ in 0..frames {
+                add(Counter::Draws, 4_000);
+                at += Duration::from_micros(us);
+                let now = snapshot();
+                std::hint::black_box(rec.frame(at, us as u32, &now, Gauges::default));
+                if look {
+                    std::hint::black_box(rec.slow_look(at, &now, Gauges::default));
+                }
+            }
+            let ns = began.elapsed().as_nanos() as f64 / f64::from(frames);
+            println!("{us} us frames, {}: {ns:.1} ns a frame", if look { "with the look" } else { "without" });
+        }
+    }
+}

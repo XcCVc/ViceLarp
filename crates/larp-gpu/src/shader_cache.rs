@@ -251,6 +251,9 @@ fn hash_settings(hash: &mut blake3::Hasher, settings: &SettingsKeyInputs<'_>) {
         if larp_shader::emit::views_unordered() {
             hash_tagged(hash, b"opt", b"views_unordered", &[1]);
         }
+        if larp_shader::emit::waves_of_64_only() {
+            hash_tagged(hash, b"opt", b"waves_of_64_only", &[1]);
+        }
     }
     if settings.host_is_intel {
         hash_tagged(hash, b"opt", b"host_intel", &[1]);

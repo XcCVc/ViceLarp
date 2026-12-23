@@ -401,6 +401,9 @@ fn raw(f: &Facts) -> String {
             match &part.summary {
                 Some(s) => {
                     out.row("summary", &s.headline);
+                    for slow in &s.slows {
+                        out.line(&format!("  {slow}"));
+                    }
                     for cause in &s.causes {
                         out.line(&format!("  {cause}"));
                     }

@@ -21,6 +21,8 @@ cause.save_write=1|160000
 cause.texture_streaming=11|1126000
 cause.unknown_cpu=1|1210000
 cause.unknown=1|60000
+slow_stretches=1
+slow_ms=84000
 # every hitch (the last 512), in the run's order: at_ms:us:cause:w (in the world) or l (a load or a menu)
 marks=4180:180000:disk_read:l 7240:240000:disk_read:l 26640:640000:shader_compile:w 31120:120000:shader_compile:w 33095:95000:shader_compile:w 41820:820000:shader_compile:w 52070:70000:shader_compile:w 61150:150000:shader_compile:w 76064:64000:pipeline_creation:w 92210:210000:shader_compile:w 131058:58000:pipeline_creation:w 171110:110000:shader_compile:w 482085:85000:texture_streaming:w 493140:140000:texture_streaming:w 496062:62000:texture_streaming:w 511190:190000:texture_streaming:w 542075:75000:texture_streaming:w 601066:66000:texture_streaming:w 622120:120000:texture_streaming:w 656058:58000:texture_streaming:w 842160:160000:save_write:w 1151383:1380000:shader_compile:w 1153090:90000:pipeline_creation:w 1161072:72000:pipeline_creation:w 1190260:260000:shader_compile:w 1802110:110000:texture_streaming:w 1806070:70000:texture_streaming:w 1831150:150000:texture_streaming:w 1902213:1210000:unknown_cpu:w 2281090:90000:gpu_wait:w 2302068:68000:gpu_wait:w 2463060:60000:unknown:w
 # the 16 longest and the last 24, in the run's order; times are into the run, since the first frame
@@ -84,3 +86,6 @@ freeze=at_ms=2281090|us=90000|before_us=8300|median_us=8300|scene=world|cause=gp
 freeze=at_ms=2302068|us=68000|before_us=8300|median_us=8300|scene=world|cause=gpu_wait|share=61|draws_before=4000|gpu_wait_us=40800|present_us=900|draws=5300
 # at 0:41:03 a frame of 60.0 ms (the one before 8.3 ms, median 8.3 ms), in the world: unknown; card: waited for 0.0 ms, the present took 0.0 ms, submissions prepared for 0.0 ms
 freeze=at_ms=2463060|us=60000|before_us=8300|median_us=8300|scene=world|cause=unknown|share=0|draws_before=4000|draws=5000
+# stretches held under 25 fps in the world (the 12 that lost the most time), in the run's order
+# from 0:42:00 for 84 s at 15.1 fps (66.1 ms a frame, the run's usual 11.9 ms): GPU wait/present (77% of a frame); a frame of it on average, counts rounded up: card: waited for 51.0 ms, the present took 0.3 ms, submissions prepared for 7.4 ms
+slow=from_ms=2520000|frames=1270|at_ms=2604000|us=66100|before_us=0|median_us=11900|scene=world|cause=gpu_wait|share=77|submit_us=7400|gpu_wait_us=51000|present_us=300|draws=5400

@@ -15,6 +15,9 @@ pub(super) fn freezes_card(ui: &mut egui::Ui, logs: &std::path::Path) {
         if let Some(note) = &summary.note {
             icon_line(ui, Icon::Warn, note, SOFT);
         }
+        for slow in &summary.slows {
+            icon_line(ui, Icon::Warn, slow, SOFT);
+        }
         for cause in &summary.causes {
             icon_line(ui, Icon::Info, cause, SOFT);
         }

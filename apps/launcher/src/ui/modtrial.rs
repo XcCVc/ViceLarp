@@ -810,8 +810,8 @@ impl App {
         put("Licence", licence, SOFT);
         put("Category", e.category.label().to_owned(), SOFT);
         let need = match (e.needs, lib::need_met(e.needs, &self.mods)) {
-            (n, Some(true)) => (format!("{}: installed", n.about().trim_end_matches('.')), GOOD),
-            (n, Some(false)) => (format!("{}: not installed", n.about().trim_end_matches('.')), BAD),
+            (n, Some(true)) => (format!("{}. Installed.", n.about().trim_end_matches('.')), GOOD),
+            (n, Some(false)) => (format!("{}. Not installed.", n.about().trim_end_matches('.')), BAD),
             (n, None) => (n.about().to_owned(), SOFT),
         };
         put("Needs", need.0, need.1);

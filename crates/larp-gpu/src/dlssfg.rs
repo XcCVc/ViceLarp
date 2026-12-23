@@ -58,7 +58,9 @@
 //! - on: the presenting side ([`Presenting`]) is made there and the pacer
 //!   started; inputs gathered before are let go, so the first frame
 //!   generated to is one whose dispatch was copied after; the feature is
-//!   made at the first frame with inputs;
+//!   made at the first frame with inputs (MVFG's not before its passes are
+//!   compiled, on a thread of their own: the title's frames are shown as
+//!   they are until then, [`waits_for_passes`]);
 //! - off: what waits of the last frame is caught up with, our lists are
 //!   waited for, and the presenting side, the feature, our pictures and
 //!   input copies are released; the title's presents go the plain way, as
@@ -360,7 +362,8 @@ pub fn status() -> String {
         return larp_core::i18n::text("status.fg_needs_upscaler").to_owned();
     }
     let count = asked.min(most);
-    let live = (running(), generated_each()) == (Some(generator), count);
+    let live = (running(), generated_each()) == (Some(generator), count)
+        && !(generator == Generator::Mvfg && crate::mvfg::being_made());
     let mut said = if !live {
         larp_core::i18n::format("status.fg_next_present", &[&generator.name()])
     } else {
@@ -588,7 +591,33 @@ pub fn prepare() -> Vec<String> {
             n => format!("by {name} at the start, {n} generated to each frame ({}x)", n + 1),
         },
     ));
+    // (The device is there where any generator is: an upscaler was readied on it. Else [`switch`] sees to it.)
+    if start > 0
+        && let Some(host) = crate::host::host_if_initialized()
+    {
+        make_passes_ahead(generator, host);
+    }
     lines
+}
+
+/// MVFG's passes are made ahead of their first use, on a thread of their own, where `generator`, which is to generate,
+/// has a use for them; for nobody else are they compiled.
+fn make_passes_ahead(generator: Generator, host: &Host) {
+    if uses_passes(generator) {
+        crate::mvfg::make_ahead(&host.device);
+    }
+}
+
+/// Whether `generator` generates with MVFG's passes, or has the interface put back by one of them.
+fn uses_passes(generator: Generator) -> bool {
+    matches!(generator, Generator::Ditto | Generator::Mvfg)
+}
+
+/// Whether nothing is generated to a frame because MVFG's passes are still `being_made`: the title's own is shown as it
+/// is meanwhile, nobody waits, and the first frame generated to starts anew. DittoSR needs them only for a frame whose
+/// picture without the interface is known (`hudless`); the others never ask.
+fn waits_for_passes(generator: Generator, hudless: bool, being_made: impl FnOnce() -> bool) -> bool {
+    uses_passes(generator) && (generator == Generator::Mvfg || hudless) && being_made()
 }
 
 /// The most frames NGX's feature generates to one of the title's, or why
@@ -1318,6 +1347,8 @@ static FAILED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 static NO_INPUTS: AtomicU64 = AtomicU64::new(0);
 static NO_CAMERA: AtomicU64 = AtomicU64::new(0);
 static STEPPED_ASIDE: AtomicU64 = AtomicU64::new(0);
+/// Frames shown as they are while MVFG's passes were being made ([`waits_for_passes`]).
+static PASSES_AWAITED: AtomicU64 = AtomicU64::new(0);
 static RESETS: AtomicU64 = AtomicU64::new(0);
 /// Of those, camera jumps the title did not mark ([`camera_cut`]).
 static CUTS: AtomicU64 = AtomicU64::new(0);
@@ -1810,7 +1841,7 @@ fn own_compute_queue_only_where_asked_for() {
 /// one's size and format (`same`). FSR and DLSS take it as an input of
 /// their own, and never ask: the pass's first asking builds MVFG's shaders.
 fn generates_from_bare(generator: Generator, interface_ready: impl FnOnce() -> bool, same: impl FnOnce() -> bool) -> bool {
-    matches!(generator, Generator::Ditto | Generator::Mvfg) && interface_ready() && same()
+    uses_passes(generator) && interface_ready() && same()
 }
 
 /// `a` and `b` are pictures of the same size and format.
@@ -1818,6 +1849,33 @@ fn same_picture(a: &ID3D12Resource, b: &ID3D12Resource) -> bool {
     // SAFETY: live resources.
     let (a, b) = unsafe { (a.GetDesc(), b.GetDesc()) };
     (a.Width, a.Height, a.Format) == (b.Width, b.Height, b.Format)
+}
+
+#[cfg(test)]
+mod passes_tests;
+
+#[cfg(test)]
+#[test]
+fn mvfgs_passes_are_compiled_for_no_one_who_has_no_use_for_them() {
+    assert!(uses_passes(Generator::Mvfg) && uses_passes(Generator::Ditto));
+    assert!(!uses_passes(Generator::Fsr) && !uses_passes(Generator::Dlss));
+}
+
+#[cfg(test)]
+#[test]
+fn a_frame_is_shown_as_it_is_only_while_passes_it_needs_are_made() {
+    use Generator::{Ditto, Dlss, Fsr, Mvfg};
+    let asks = |generator, hudless| waits_for_passes(generator, hudless, || true);
+    assert!(asks(Mvfg, false) && asks(Mvfg, true) && asks(Ditto, true));
+    // DittoSR generates to a frame whose interface is a plane of its own without them.
+    assert!(!asks(Ditto, false));
+    for generator in [Mvfg, Ditto] {
+        assert!(!waits_for_passes(generator, true, || false), "made, or never to be: {generator:?} goes on");
+    }
+    for generator in [Fsr, Dlss] {
+        assert!(!waits_for_passes(generator, true, || panic!("{generator:?} asked")));
+    }
+    assert!(!counts_a_failure(&PASSES_AWAITED), "not a failure to the menu");
 }
 
 #[cfg(test)]
@@ -3423,6 +3481,7 @@ fn switch(
             }
         }
     }
+    make_passes_ahead(generator, host);
     GENERATED_EACH.store(wanted, Relaxed);
     LATELY.store(u32::MAX, Relaxed);
     RUNNING.store(generator.index() as u32 + 1, Relaxed);
@@ -3608,6 +3667,9 @@ fn queue_shown(
     let hudless = hudless.filter(|_| {
         !amd_path || (size == input && proxy_viewport.is_none() && !crate::planes::exposure_active())
     });
+    if waits_for_passes(generator, hudless.is_some(), crate::mvfg::being_made) {
+        return aside(p, &PASSES_AWAITED);
+    }
     let proxy_panels = if amd_path && crate::overlay::shown() {
         crate::overlay::prepare(host, format, window[0], window[1])
     } else {
@@ -4670,7 +4732,8 @@ pub(crate) fn report(frames: f64) {
     tracing::debug!(
         "  frame generation {}: per second {:.1} frames generated by DLSS and {:.1} by FSR, {:.1} presented by \
          it, {:.1} of the title's frames; per frame of the title {:.2} input copies, {:.2} presented as they are \
-         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} failed with DLSS and \
+         for no submitted dispatch, {:.2} for no camera, {:.2} read back at once, {:.2} while MVFG's passes were \
+         made, {:.2} failed with DLSS and \
          {:.2} with FSR (generation, feature or list), {:.2} resets ({:.2} camera jumps), {:.2} of its own pictures let go late (the \
          next frame was there), {:.2} generated pictures let go; {} inputs of lists never submitted; since the \
          start {} DLSS features and {} FSR contexts made, {} input copy pairs",
@@ -4686,6 +4749,7 @@ pub(crate) fn report(frames: f64) {
         take(&NO_INPUTS) / frames,
         take(&NO_CAMERA) / frames,
         take(&STEPPED_ASIDE) / frames,
+        take(&PASSES_AWAITED) / frames,
         take(&FAILED[dlss]) / frames,
         take(&FAILED[fsr]) / frames,
         take(&RESETS) / frames,

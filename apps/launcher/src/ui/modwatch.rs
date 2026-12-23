@@ -307,6 +307,7 @@ impl App {
             number,
             ended: now - u64::from(10 - number) * 3_600,
             seconds: 1_460,
+            build: None,
             report: crate::run::FrameReport {
                 average_fps: average,
                 p99_ms: 9.0,

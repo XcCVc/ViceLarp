@@ -1210,8 +1210,8 @@ pub const COVERS: usize = 192;
 /// column of it ([`build_column`]); what stands away from the column has
 /// its own, fading out softly over [`COVER_FADE`]. The backdrop may be as
 /// bright as it likes beside the text, never under it.
-pub const TEXT_COVER: [f32; 2] = [0.82, 0.92];
-pub const SURFACE_COVER: [f32; 2] = [0.8, 0.93];
+pub const TEXT_COVER: [f32; 2] = [0.82, 0.88];
+pub const SURFACE_COVER: [f32; 2] = [0.78, 0.86];
 
 /// Where the low cover begins: this share of the window's height over the
 /// horizon (less the most a layer moves).
@@ -1284,10 +1284,30 @@ const TEXT_MARGIN: Vec2 = vec2(10.0, 5.0);
 const COVER_FADE: [(f32, f32); 4] = [(10.0, 0.72), (26.0, 0.4), (48.0, 0.14), (72.0, 0.0)];
 const SURFACE_FADE: [(f32, f32); 3] = [(10.0, 0.5), (26.0, 0.16), (44.0, 0.0)];
 
-/// How far out of its content the page's column fades to nothing, and the
-/// steps of that fade: how far out, and how much of its darkness is left.
+/// How far out of its content the page's column stays whole, and how far out
+/// it has faded to nothing: at least [`COLUMN_OUT`], and over all the room
+/// beside it up to [`COLUMN_FAR`] (a short fade beside much room read as a
+/// dark box with blurred sides).
+const COLUMN_WHOLE: f32 = 24.0;
 const COLUMN_OUT: f32 = 220.0;
-const COLUMN_FADE: [(f32, f32); 5] = [(24.0, 1.0), (64.0, 0.82), (116.0, 0.46), (168.0, 0.16), (COLUMN_OUT, 0.0)];
+const COLUMN_FAR: f32 = 640.0;
+/// The fade's steps.
+const COLUMN_STEPS: usize = 9;
+/// Beside a column with less room than the first the page is shaded to its
+/// edge, and from the second on the backdrop is whole there: a thin bright
+/// strip down each side of a full page is no view of anything.
+const SIDE_ROOM: (f32, f32) = (120.0, 340.0);
+
+/// The column's fade beside `room` points: how far out each step is, and how
+/// much of its darkness is left there.
+fn column_fade(room: f32) -> [(f32, f32); COLUMN_STEPS] {
+    let far = room.clamp(COLUMN_OUT, COLUMN_FAR);
+    let least = egui::remap_clamp(room, SIDE_ROOM.0..=SIDE_ROOM.1, 1.0..=0.0);
+    std::array::from_fn(|k| {
+        let t = k as f32 / (COLUMN_STEPS - 1) as f32;
+        (egui::lerp(COLUMN_WHOLE..=far, t), (1.0 - t * t * (3.0 - 2.0 * t)).max(least))
+    })
+}
 /// A surface at least this wide is one of the page's cards.
 const CARD_MIN_W: f32 = 180.0;
 
@@ -1328,7 +1348,7 @@ fn rect_of(c: &Cover) -> Rect {
 
 /// `r` stands in the column `col` from side to side.
 fn in_column(r: Rect, col: Rect) -> bool {
-    r.left() >= col.left() - COLUMN_FADE[0].0 && r.right() <= col.right() + COLUMN_FADE[0].0
+    r.left() >= col.left() - COLUMN_WHOLE && r.right() <= col.right() + COLUMN_WHOLE
 }
 
 /// The shade under a page: one even column behind its cards, their
@@ -1337,13 +1357,16 @@ fn in_column(r: Rect, col: Rect) -> bool {
 /// piece of text read as smudges.) As dark as text needs, and as low text
 /// needs from the low zone down.
 fn build_column(m: &mut Mesh, col: Rect, zone: f32, page: Rect, shown: f32) {
-    let mut across = [(0.0, 0.0); 2 * COLUMN_FADE.len()];
-    let mut down = [0.0; 3 + COLUMN_FADE.len()];
-    let n = COLUMN_FADE.len();
-    for (k, &(out, share)) in COLUMN_FADE.iter().enumerate() {
-        across[n - 1 - k] = (col.left() - out, share);
-        across[n + k] = (col.right() + out, share);
-        down[3 + k] = col.bottom() + out;
+    const N: usize = COLUMN_STEPS;
+    let mut across = [(0.0, 0.0); 2 * N];
+    let mut down = [0.0; 3 + N];
+    let left = column_fade(col.left() - page.left());
+    let right = column_fade(page.right() - col.right());
+    let foot = column_fade(COLUMN_OUT.max(page.bottom() - col.bottom()));
+    for k in 0..N {
+        across[N - 1 - k] = (col.left() - left[k].0, left[k].1);
+        across[N + k] = (col.right() + right[k].0, right[k].1);
+        down[3 + k] = col.bottom() + foot[k].0;
     }
     // The darkness of the top holds to a little over the low zone, and is
     // the low zone's from its top.
@@ -1354,10 +1377,10 @@ fn build_column(m: &mut Mesh, col: Rect, zone: f32, page: Rect, shown: f32) {
     down.sort_by(f32::total_cmp);
     let share_at = |y: f32| {
         let past = y - col.bottom();
-        if past <= COLUMN_FADE[0].0 {
+        if past <= COLUMN_WHOLE {
             return 1.0;
         }
-        COLUMN_FADE.windows(2).find(|w| past <= w[1].0).map_or(0.0, |w| egui::remap(past, w[0].0..=w[1].0, w[0].1..=w[1].1))
+        foot.windows(2).find(|w| past <= w[1].0).map_or(0.0, |w| egui::remap(past, w[0].0..=w[1].0, w[0].1..=w[1].1))
     };
     let base = m.vertices.len() as u32;
     for y in down {

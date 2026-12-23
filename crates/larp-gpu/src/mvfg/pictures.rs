@@ -48,6 +48,10 @@ impl Card {
             eprintln!("skipped: no D3D12 device, not even WARP");
             return None;
         };
+        Some(Card::on(device))
+    }
+
+    fn on(device: ID3D12Device) -> Card {
         // SAFETY: plain object creation on a live device.
         unsafe {
             let queue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC::default()).expect("a queue");
@@ -57,7 +61,7 @@ impl Card {
             let list: ID3D12GraphicsCommandList =
                 device.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &allocator, None).expect("a list");
             list.Close().expect("an empty list closes");
-            Some(Card { device, queue, fence, allocator, list })
+            Card { device, queue, fence, allocator, list }
         }
     }
 
@@ -150,15 +154,20 @@ impl Card {
 
     /// The picture in `texture` (the state of unordered access, left as it was).
     fn read(&self, texture: &ID3D12Resource, size: [u32; 2]) -> Picture {
+        self.read_at_rest(texture, size, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)
+    }
+
+    /// The picture in `texture`, which rests in the state `rest`.
+    fn read_at_rest(&self, texture: &ID3D12Resource, size: [u32; 2], rest: D3D12_RESOURCE_STATES) -> Picture {
         let (layout, pitch, bytes) = self.layout(size, FORMAT);
         let to = self.buffer(bytes, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
         // SAFETY: the copy is waited for before the readback buffer is mapped and read inside its size.
         unsafe {
             self.run(|list| {
-                let (uav, copy) = (D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE);
-                list.ResourceBarrier(&[transition(texture, uav, copy)]);
+                let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                list.ResourceBarrier(&[transition(texture, rest, copy)]);
                 list.CopyTextureRegion(&placed(&to, layout), 0, 0, 0, &whole(texture), None);
-                list.ResourceBarrier(&[transition(texture, copy, uav)]);
+                list.ResourceBarrier(&[transition(texture, copy, rest)]);
             });
             let mut mapped = std::ptr::null_mut();
             to.Map(0, None, Some(&mut mapped)).unwrap();
@@ -238,6 +247,50 @@ impl Inputs {
 enum Interface {
     InPicture,
     PutBack,
+}
+
+/// Two frames of a scene on a device given, for the test of whole presents (`crate::dlssfg`).
+pub(crate) struct TwoFrames {
+    card: Card,
+    frames: [Inputs; 2],
+    pub(crate) size: [u32; 2],
+    pub(crate) render: [u32; 2],
+}
+
+/// One of [`TwoFrames`], as the title gives it: the picture in the common state, the others as a shader reads them.
+pub(crate) struct OneFrame<'a> {
+    pub(crate) picture: &'a ID3D12Resource,
+    pub(crate) depth: &'a ID3D12Resource,
+    pub(crate) vectors: &'a ID3D12Resource,
+    pub(crate) jitter: [f32; 2],
+}
+
+impl TwoFrames {
+    pub(crate) const FORMAT: DXGI_FORMAT = FORMAT;
+    /// What the title's dispatch names: its planes, inverted.
+    pub(crate) const PLANES: [f32; 2] = [FAR, NEAR];
+
+    pub(crate) fn on(device: &ID3D12Device, rows: u32) -> TwoFrames {
+        let card = Card::on(device.clone());
+        let (size, render) = sizes(rows);
+        let scene = super::scenes::all().into_iter().find(|s| s.name == "mover").expect("the scene");
+        let frames = [0, 1].map(|i| Inputs::new(&card, &scene.given(size, render, i as f32, JITTER[i], 1), size, render));
+        card.run(|list| {
+            // SAFETY: an open list; the pictures as [`Card::texture`] left them.
+            unsafe { list.ResourceBarrier(&[0, 1].map(|i| transition(&frames[i].picture, HISTORY_REST, D3D12_RESOURCE_STATE_COMMON))) };
+        });
+        TwoFrames { card, frames, size, render }
+    }
+
+    pub(crate) fn frame(&self, i: usize) -> OneFrame<'_> {
+        let Inputs { picture, depth, vectors, .. } = &self.frames[i];
+        OneFrame { picture, depth, vectors, jitter: JITTER[i] }
+    }
+
+    /// The picture in `texture`, of these frames' size, which rests in the state `rest`.
+    pub(crate) fn read(&self, texture: &ID3D12Resource, rest: D3D12_RESOURCE_STATES) -> Vec<[f32; 3]> {
+        self.card.read_at_rest(texture, self.size, rest)
+    }
 }
 
 struct Generator<'a> {
@@ -526,6 +579,16 @@ fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
         ("small dot", Interface::InPicture, 33.5, 2..=2),
         // (35.3 while the wall past the picture's edge and what stands still were guessed from one place alone.)
         ("on foot, turn", Interface::InPicture, 36.0, 2..=2),
+        // (29.3 while the houses behind the fence were taken for what is before it.)
+        ("fence", Interface::InPicture, 29.8, 1..=1),
+        // (29.4 at the first while houses behind it were taken for what stands still on the screen.)
+        ("fence", Interface::InPicture, 29.7, 3..=3),
+        // (27.4, 28.1 and 31.6 while a wheel went along the chords of its turn, and shrank half way.)
+        ("wheels", Interface::InPicture, 32.5, 1..=1),
+        ("wheels, crossing", Interface::InPicture, 34.5, 1..=1),
+        ("wheels, aslant", Interface::InPicture, 32.2, 1..=1),
+        // (32.5 behind a cut while the camera was taken to have turned before it as it did since.)
+        ("turn begins", Interface::InPicture, 35.0, 1..=1),
     ] {
         let scene = super::scenes::all().into_iter().find(|s| s.name == name).expect(name);
         let drawn = Drawn::new(&scene, how, ROWS, &multipliers.clone().collect::<Vec<_>>(), 2);
@@ -575,6 +638,52 @@ fn a_cut_generates_nothing_and_says_so() {
     assert!(near > 40.0, "from the same two frames, about the same pictures, though less is known: {near} dB");
     assert!(!frame(0, false, Interface::PutBack), "with the interface, then without it: the two are not mixed");
     assert!(frame(1, false, Interface::PutBack));
+}
+
+/// The passes made ahead on their thread are there when the first use comes, one right away waits for them and makes
+/// none itself, and they draw what passes made in place do.
+#[test]
+fn the_first_use_finds_the_passes_made_ahead() {
+    type Passes = MadeOnce<Result<Shared, String>>;
+    const ROWS: u32 = 90;
+    let Some(card) = Card::new() else { return };
+    let Some(in_place) = card.passes(SOURCE) else { return };
+    let fresh = || -> &'static Passes { Box::leak(Box::new(MadeOnce::new())) };
+    let ahead = |once: &'static Passes| {
+        let device = card.device.clone();
+        once.ahead(move || Shared::new(&device, SOURCE));
+    };
+    let first_use = |once: &'static Passes, may_make: bool| {
+        let (made, waited) = once.get(|| {
+            assert!(may_make, "compiled a second time");
+            Shared::new(&card.device, SOURCE)
+        });
+        (made.as_ref().expect("the passes"), waited.expect("the first use"))
+    };
+    let (_, alone) = first_use(fresh(), true);
+    let early = fresh();
+    ahead(early);
+    while early.made.get().is_none() {
+        std::thread::sleep(Duration::from_millis(1));
+    }
+    let (_, after) = first_use(early, false);
+    let late = fresh();
+    ahead(late);
+    // (Let the thread begin: without that this one may, which is as well, but is not what is looked at.)
+    std::thread::sleep(alone / 10);
+    let (made, right_away) = first_use(late, false);
+    println!(
+        "the first use waits {alone:.1?} with nothing made ahead, {after:.1?} after the thread, {right_away:.1?} soon \
+         after its start"
+    );
+    assert!(after * 4 < alone, "made ahead, the first use still waits {after:?} (nothing made ahead: {alone:?})");
+
+    let (size, render) = sizes(ROWS);
+    let scene = super::scenes::all().into_iter().find(|s| s.name == "driving, turn").expect("the scene");
+    let drawn = Drawn::new(&scene, Interface::InPicture, ROWS, &[1], 1);
+    let inputs = [0, 1].map(|i| Inputs::new(&card, &drawn.given[i], size, render));
+    let draws = |shared| measure(&Generator::new(&card, shared, size, render), &drawn, &inputs, 1, false).made;
+    assert!(draws(made) == draws(in_place), "passes made on the thread draw another picture");
 }
 
 #[test]

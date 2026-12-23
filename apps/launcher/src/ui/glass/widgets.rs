@@ -554,17 +554,33 @@ pub fn section_head(ui: &mut Ui, title: &str, sub: &str, trailing: impl FnOnce(&
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 10.0;
         ui.add_space(2.0);
-        ui.vertical(|ui| {
-            ui.spacing_mut().item_spacing.y = 1.0;
-            ui.label(RichText::new(super::sentence(title)).font(strong(HEADLINE)).color(TEXT));
-            if !sub.is_empty() {
+        // The title alone is painted once its controls are laid out, on
+        // their middle: they are taller than the row starts as.
+        let alone = sub.is_empty().then(|| {
+            let words = super::sentence(title);
+            let galley = ui.painter().layout_no_wrap(words.to_string(), strong(HEADLINE), TEXT);
+            let (rect, response) = ui.allocate_exact_size(galley.size(), Sense::hover());
+            response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, words.to_string()));
+            (ui.painter().add(Shape::Noop), galley, rect)
+        });
+        if alone.is_none() {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(RichText::new(super::sentence(title)).font(strong(HEADLINE)).color(TEXT));
                 ui.add(Label::new(RichText::new(sub).font(body(FOOTNOTE)).color(TEXT_2)).truncate());
-            }
-        });
-        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            });
+        }
+        let controls = ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 8.0;
+            let before = ui.next_widget_position();
             trailing(ui);
+            (ui.next_widget_position() != before).then(|| ui.min_rect().center().y)
         });
+        if let Some((slot, galley, rect)) = alone {
+            let middle = controls.inner.unwrap_or(rect.center().y);
+            let at = pos2(rect.left(), middle - galley.size().y / 2.0);
+            ui.painter().set(slot, egui::epaint::TextShape::new(at, galley, TEXT));
+        }
     });
     ui.add_space(6.0);
 }

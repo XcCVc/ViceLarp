@@ -10,8 +10,9 @@
 //!   make, the graphics device lost (`freezes.txt`), or, for a run the
 //!   launcher did not see end, the play log's crash lines or a
 //!   `freezes.txt` left as the run was ended from outside.
-//! * A freeze: `freezes.txt` written for this run counts freezes, or says
-//!   the game stood still when it ended.
+//! * A freeze: `freezes.txt` written for this run counts freezes, says the
+//!   game stood still when it ended, or has a long stretch at under half the
+//!   run's usual frame rate ([`crate::freezes::bad_slow`]).
 //! * An Autopilot warning: Autopilot had something to say about the run.
 
 use std::io::{self, Read, Seek, SeekFrom};
@@ -103,7 +104,7 @@ pub fn judge(s: &Signs) -> Verdict {
             || (unwatched && (s.crash_line.is_some() || cut_off)));
     let freeze = s
         .freezes
-        .is_some_and(|r| r.freezes > 0 || matches!(r.state, State::Frozen(_)));
+        .is_some_and(|r| r.freezes > 0 || matches!(r.state, State::Frozen(_)) || crate::freezes::bad_slow(&r.slows).is_some());
 
     let mut v = Verdict::default();
     if failed_start {
@@ -160,6 +161,9 @@ pub fn judge(s: &Signs) -> Verdict {
     if freeze && let Some(r) = s.freezes {
         if let Some(sum) = crate::freezes::summary(r) {
             v.what.push(sum.headline);
+            if let Some(slow) = crate::freezes::bad_slow(&r.slows) {
+                v.what.push(crate::freezes::slow_line(slow));
+            }
             if let Some(note) = sum.note {
                 v.what.push(note);
             }
@@ -258,6 +262,7 @@ mod tests {
         r.state = state;
         r.freezes = count;
         r.written = written;
+        r.slows.clear();
         r
     }
 
@@ -414,6 +419,23 @@ mod tests {
         assert_eq!(v.kinds, [Kind::Freeze]);
         assert!(
             v.what.iter().any(|w| w.contains("frozen for 12.0 s")),
+            "{:?}",
+            v.what
+        );
+    }
+
+    /// A chase at 15 fps has no frame that stands out from the ones before
+    /// it: the stretch is the problem, and says what it waited for.
+    #[test]
+    fn a_long_stretch_at_a_fraction_of_the_usual_rate_is_a_freeze() {
+        let whole = hitches::parse(crate::freezes::PREVIEW_FILE).unwrap();
+        let mut f = freezes(State::Ended, 0, 1_000);
+        assert_eq!(judge_of(&ran(0, 4_000, false), Some(&f), None, None).kinds, vec![]);
+        f.slows = whole.slows.clone();
+        let v = judge_of(&ran(0, 4_000, false), Some(&f), None, None);
+        assert_eq!(v.kinds, vec![Kind::Freeze]);
+        assert!(
+            v.what.iter().any(|w| w == "15 fps for 1 min 24 s at 42:00, usually 84. The graphics card was the wait."),
             "{:?}",
             v.what
         );

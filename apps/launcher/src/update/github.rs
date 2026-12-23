@@ -156,6 +156,9 @@ pub fn parse_check(out: &str) -> Result<Release, String> {
     newest.ok_or_else(|| failed.unwrap_or_else(|| "GitHub has no ViceLarp build yet".to_owned()))
 }
 
+/// In the answer when the files of a place are of two builds, or not all there yet.
+pub const GOING_ONLINE: &str = "is still going online";
+
 /// One place's answer: its build, none published there, or why not.
 fn parse_place(lines: &[&str], beta: bool) -> Result<Option<Release>, String> {
     let (mut tag, mut page) = (None, None);
@@ -200,7 +203,14 @@ fn parse_place(lines: &[&str], beta: bool) -> Result<Option<Release>, String> {
     if zip.size == 0 || zip.size >= MAX_ZIP {
         return Err(format!("the build {tag}'s zip has no usable size"));
     }
-    let sha256 = sum_for(&sums, &zip.name).ok_or_else(|| format!("the build {tag} lists no SHA-256 for its zip"))?;
+    // GitHub hands out each file as it was up to five minutes ago: right after a build is published some are the
+    // build before's.
+    let sha256 = sum_for(&sums, &zip.name)
+        .ok_or_else(|| format!("the build {tag} {GOING_ONLINE}: it lists no SHA-256 for its zip"))?;
+    let named = tag.strip_prefix("vicelarp-").filter(|t| t.len() == 8 && t.bytes().all(|b| b.is_ascii_hexdigit()));
+    if named.is_some_and(|t| !build.commit.starts_with(t)) {
+        return Err(format!("the build {tag} {GOING_ONLINE}: build.txt is another build's"));
+    }
     Ok(Some(Release {
         tag,
         page: page.unwrap_or_else(|| format!("https://github.com/{REPO}")),
@@ -553,6 +563,16 @@ mod tests {
         assert_eq!(parse_check("").unwrap_err(), "PowerShell did not answer");
         assert_eq!(parse_check("oops\r\n\r\n").unwrap_err(), "PowerShell said: oops");
         assert_eq!(parse_check("source=folder\r\n").unwrap_err(), "GitHub's answer was cut short");
+    }
+
+    /// The first minutes after a build is published, when GitHub still hands out some of the files before it.
+    #[test]
+    fn files_of_two_builds_are_a_build_going_online() {
+        let old_sums = folder().replace("  ViceLarp-e729af8b.zip", "  ViceLarp-0a1b2c3d.zip");
+        assert!(parse_check(&old_sums).unwrap_err().contains(GOING_ONLINE));
+        let old_build = folder().replace(&format!("build:commit={SHA}"), &format!("build:commit={}", "0a1b2c3d".repeat(5)));
+        assert!(parse_check(&old_build).unwrap_err().contains(GOING_ONLINE));
+        assert!(parse_check(&folder()).is_ok());
     }
 
     #[test]

@@ -221,7 +221,7 @@ impl App {
                     ui.label(RichText::new(if map.written > 0 { format!("From a run that was not kept, {}.", fmt::ago(map.written, now)) } else { "From a run that was not kept.".to_owned() }).font(g::body(g::FOOTNOTE)).color(g::SODIUM));
                     ui.add_space(4.0);
                 }
-                if map.marks.is_empty() {
+                if map.is_clear() {
                     rows::empty_state(ui, Icon::Check, "No hitches", "Not one frame of 50 ms or more stood out from the frames around it.", None);
                 } else if let Some(fix) = stuttermap::map_body(ui, map, read.summary.as_ref()) {
                     acts.fix = Some(fix);
@@ -267,6 +267,8 @@ impl App {
         // What to try next, from the newest run's own figures.
         if newest {
             let items = advice::advise_on(run, against, found.map(|f| &f.times), self.refresh_hz);
+            let items = crate::buildwatch::told(items, kept, &self.settings.mod_runs);
+            let items = freezes::told(items, stuttermap::slows_of(&read, kept, run), run.timing_run());
             if !items.is_empty() {
                 gw::card_with(ui, "What to try next", |_| {}, |ui| {
                     if let Some(apply) = glassview::advice_rows(ui, &items, &self.settings) {

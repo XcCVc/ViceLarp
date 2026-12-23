@@ -116,6 +116,20 @@ impl Profile {
 /// ([`crate::fitscreen`]), the render size the profile sets there and the
 /// output size; elsewhere as it is.
 pub fn about_on(p: Profile, m: &Machine) -> std::borrow::Cow<'static, str> {
+    let line = about_at(p, m);
+    if p == Profile::FrameGen && m.generator() == "mvfg" {
+        return line
+            .replace(OWN_GENERATOR, "from MVFG, ViceLarp's own generator")
+            .replace(" Quality render size", " Balanced render size")
+            .into();
+    }
+    line
+}
+
+/// How Smooth frame gen's line names an automatic generator.
+const OWN_GENERATOR: &str = "from your card's own generator";
+
+fn about_at(p: Profile, m: &Machine) -> std::borrow::Cow<'static, str> {
     use std::borrow::Cow;
     let Some(output) = crate::fitscreen::fits(m.display).filter(|_| m.big_card()) else {
         return Cow::Borrowed(p.about());
@@ -198,12 +212,24 @@ impl Machine {
         self.rdna4() && !self.wine
     }
 
+    /// An RX 9070, 9070 XT or 9070 GRE under Windows: Smooth frame gen is its
+    /// default there, with MVFG (`crate::autotune`).
+    pub fn rx9070(&self) -> bool {
+        gpu::is_rx9070(self.vendor, self.device) && !self.wine
+    }
+
+    /// The generator Smooth frame gen picks: MVFG on an RX 9070, elsewhere
+    /// automatic, the card's own.
+    pub fn generator(&self) -> &'static str {
+        if self.rx9070() { "mvfg" } else { "" }
+    }
+
     fn hz(&self) -> u32 {
         self.refresh_hz.unwrap_or(60)
     }
 
     /// Memory for the Series X profile, as `larp setup` draws the line.
-    fn big_card(&self) -> bool {
+    pub fn big_card(&self) -> bool {
         self.vram_mb.is_some_and(|mb| mb >= gpu::SERIES_X_FROM_MB)
     }
 }
@@ -455,7 +481,9 @@ pub fn targets(p: Profile, m: &Machine) -> Vec<(Field, &'static str)> {
         ),
         Profile::HighFps => ("balanced", "off", cap_at_most(hz), false),
         Profile::Competitive => ("performance", "off", cap_at_most(hz), false),
-        Profile::FrameGen => ("quality", "2x", frame_gen_cap(hz), true),
+        // An RX 9070's default keeps the render size its High FPS has: the
+        // game's own frames must hold about 60 for generated ones to feel right.
+        Profile::FrameGen => (if m.rx9070() { "balanced" } else { "quality" }, "2x", frame_gen_cap(hz), true),
         // 40 divides a 120 or 240 Hz display's frames evenly; 30 the rest.
         Profile::Quiet => ("balanced", "off", if hz.is_multiple_of(40) { "40" } else { "30" }, true),
         Profile::Potato | Profile::Custom => return Vec::new(),
@@ -479,9 +507,9 @@ pub fn targets(p: Profile, m: &Machine) -> Vec<(Field, &'static str)> {
     }
     out.push((Field::FrameGeneration, generation));
     if generation != "off" {
-        // Automatic: the card's own generator (what really runs shows under
-        // the Graphics page's frame generation rows).
-        out.push((Field::FrameGenerator, ""));
+        // MVFG on an RX 9070, else automatic: the card's own generator (what
+        // really runs shows under the Graphics page's frame generation rows).
+        out.push((Field::FrameGenerator, m.generator()));
     }
     out.push((Field::FrameRate, cap));
     out.push((Field::EvenPacing, if pacing { "1" } else { "0" }));
@@ -699,10 +727,13 @@ mod tests {
         assert!(high.contains("Ultra quality render size") && !high.contains("Balanced render size"), "{high}");
         assert!(high.contains("2560 x 1440"), "{high}");
         assert!(about_on(Profile::Balanced, &qhd).contains("full render size"));
-        assert!(about_on(Profile::FrameGen, &qhd).contains("full render size"));
+        assert!(about_on(Profile::FrameGen, &qhd).contains("Ultra quality render size"));
+        assert!(about_on(Profile::FrameGen, &Machine { device: 0x744c, ..qhd }).contains("full render size"));
         for p in ALL {
-            // Unfitted, the line is as before.
-            assert_eq!(about_on(p, &RX_9070_XT), p.about(), "{p:?}");
+            // Unfitted, the line is as before (but for the generator's name on
+            // an RX 9070: `only_an_rx_9070_gets_mvfg_from_a_profile`).
+            let other = Machine { device: 0x744c, ..RX_9070_XT };
+            assert_eq!(about_on(p, &other), p.about(), "{p:?}");
             let line = about_on(p, &qhd);
             assert!(line.ends_with('.') && !line.contains('%') && !line.contains("fps more"), "{p:?}: {line}");
         }
@@ -789,10 +820,11 @@ mod tests {
             t(Profile::FrameGen),
             vec![
                 (Upscaler, "fsr"),
-                (UpscalerScale, "quality"),
+                // As its High FPS renders.
+                (UpscalerScale, "balanced"),
                 (FsrVersion, "default"),
                 (FrameGeneration, "2x"),
-                (FrameGenerator, ""),
+                (FrameGenerator, "mvfg"),
                 // 80 x 2 = 160 on the 165 Hz display, not 165 x 2 = 330.
                 (FrameRate, "80"),
                 (EvenPacing, "1")
@@ -803,6 +835,31 @@ mod tests {
             vec![(Upscaler, "fsr"), (UpscalerScale, "balanced"), (FsrVersion, "default"), (FrameGeneration, "off"), (FrameRate, "30"), (EvenPacing, "1")]
         );
         assert!(t(Profile::Potato).is_empty() && t(Profile::Custom).is_empty());
+    }
+
+    /// MVFG only on an RX 9070 under Windows: every other card keeps the
+    /// automatic generator it had, and the line says which one it is.
+    #[test]
+    fn only_an_rx_9070_gets_mvfg_from_a_profile() {
+        let generator = |m: &Machine| value(Profile::FrameGen, m, Field::FrameGenerator);
+        assert_eq!(generator(&RX_9070_XT), Some("mvfg"));
+        for other in [
+            Machine { wine: true, ..RX_9070_XT },
+            Machine { device: 0x7590, ..RX_9070_XT },
+            Machine { device: 0x744c, ..RX_9070_XT },
+            RTX_4070,
+            GTX_1660,
+            ARC_A770,
+            Machine::default(),
+        ] {
+            assert_eq!(generator(&other), Some(""), "{other:?}");
+            assert!(about_on(Profile::FrameGen, &other).contains(OWN_GENERATOR), "{other:?}");
+        }
+        for display in [None, Some((2560, 1440))] {
+            let line = about_on(Profile::FrameGen, &Machine { display, ..RX_9070_XT });
+            assert!(line.contains("from MVFG") && !line.contains(OWN_GENERATOR), "{line}");
+            assert!(!line.contains(" Quality render size"), "{line}");
+        }
     }
 
     /// On a 2560x1440 or 1920x1080 screen every profile outputs at the
@@ -816,12 +873,15 @@ mod tests {
             (Profile::Balanced, "native"),
             (Profile::HighFps, "ultra quality"),
             (Profile::Competitive, "ultra quality"),
-            (Profile::FrameGen, "native"),
+            (Profile::FrameGen, "ultra quality"),
             (Profile::Quiet, "ultra quality"),
         ] {
             assert_eq!(value(p, &qhd, Field::Resolution), Some("2560x1440"), "{p:?}");
             assert_eq!(value(p, &qhd, Field::UpscalerScale), Some(scale), "{p:?}");
         }
+        // Smooth frame gen on another big card: as it was.
+        let xtx = Machine { device: 0x744c, ..qhd };
+        assert_eq!(value(Profile::FrameGen, &xtx, Field::UpscalerScale), Some("native"));
         let fhd = Machine { display: Some((1920, 1080)), ..ARC_A770 };
         assert_eq!(value(Profile::HighFps, &fhd, Field::Resolution), Some("1920x1080"));
         assert_eq!(value(Profile::Competitive, &fhd, Field::UpscalerScale), Some("native"));
