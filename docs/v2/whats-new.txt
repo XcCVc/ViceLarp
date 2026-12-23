@@ -8,6 +8,19 @@
 ; Under it, sections "[New]", "[Better]", "[Fixed]", "[Faster]", each with
 ; "- " lines; a line indented by two spaces carries on the one above.
 
+== 2026-12-24.1 | ViceLarp updates by itself now
+[New]
+- No more Check GitHub and Install. When a new build is out, ViceLarp
+  downloads it, checks it, puts it in and opens again by itself.
+- Never while you play. If a build comes out during a session, it goes in
+  after you close the game.
+- Your saves, settings, mods and shaders stay, as with every update.
+- Want to choose yourself? Tools, Updates, New builds on GitHub. If you had
+  it off, it stays off.
+[Better]
+- Go back keeps the older build: the one you left does not come back by
+  itself. The next new one does.
+
 == 2026-12-23.7 | See what your graphics card spends each frame on
 [New]
 - Runs has a Graphics card bar. After a normal session it shows what one

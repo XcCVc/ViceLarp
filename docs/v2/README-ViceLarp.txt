@@ -24,23 +24,34 @@ delete that file. Photos still go to Pictures\LarpCity V2.
 
 Updating
 --------
+ViceLarp updates by itself. When a newer build is out it downloads it,
+checks it, puts it in once you have left the window alone for a few
+seconds, and opens again. It never does that while you play, while shaders
+are prepared or while anything else is under way, and only while its window
+is in front. Each build is tried once; one that did not go in is offered on
+a card instead. To choose for yourself: Tools -> Updates, "New builds on
+GitHub".
+
 ViceLarp looks for a newer build in two places, so none is missed:
 
-- On GitHub. At a start (once an hour at most) it reads the newest build
+- On GitHub. At every start, and once an hour while its window is open and
+  the game is not running, it reads the newest build
   on github.com/XcCVc/ViceLarp-releases, a public page that holds only the
   build zips, their notes and their source: the files in its latest folder
   (and a GitHub release there, if one is newer). Its build.txt is read
   first, so a zip is only downloaded when it is newer than the build you
   run. It goes into the updates\ folder inside your Larp folder, through a
   .part file that is checked by size and against the build's
-  SHA256SUMS.txt before it keeps its name; then the card below offers it. Tools -> Updates, "New
-  builds on GitHub": "Check, and ask before downloading" (the default: the
-  check at a start only says a newer build is there), "Check and download
-  new builds" (it also downloads one by itself at a start), or "Off".
-  "Check GitHub" checks now and downloads a newer build for Install.
-  Nothing is installed without your click.
-- On this PC. A ViceLarp zip in Downloads, on the Desktop, in the Larp
-  folder or in its updates\ folder.
+  SHA256SUMS.txt before it keeps its name, and once more before it goes in
+  by itself. Tools -> Updates, "New builds on GitHub": "Update by itself"
+  (the default), "Check and download new builds" (then you click Install),
+  "Check, and ask before downloading" (it only says one is there), or "Off".
+  "Check GitHub" checks now and downloads a newer build.
+- On this PC. A ViceLarp zip in Downloads, on the Desktop or in the Larp
+  folder. Those are offered on a card and never go in without your click.
+
+"Go back" puts the build before this one back. The build you left does not
+come in by itself again; the next one does.
 
 Tools -> Updates shows this build, the newest zip found (where, commit,
 date) and the newest build on GitHub. "Install update..." asks once
