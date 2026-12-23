@@ -457,11 +457,18 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
     out.clear();
     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
     // Fast read-only path: when asked ahead for the submission, parallel
-    // refresh threads share the journal without serializing on a mutex.
+    // refresh threads share the journal without serializing on a mutex. So
+    // they do for a view the title has not written since it was last taken,
+    // which most refreshes are.
     {
         let j = journal_read();
         if let Some(asked) = writes_ahead_into(&j, first, last, out) {
             return Some(asked);
+        }
+        if clean_view(&guards(), first, last) {
+            crate::vmcalls::spared();
+            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
+            return Some(j.asked);
         }
     }
     let mut j = journal_write();
@@ -756,6 +763,17 @@ pub(crate) static ALIASES: [std::sync::atomic::AtomicU64; 3] = [const { std::syn
 /// and are noted, and the kernel's are opened by [`kernel_write_begins`].
 fn known_view(g: &Guards, block: usize) -> bool {
     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
+}
+
+/// Whether `[first, last)` is a known view with no block written, mapped or
+/// new since each was last taken: [`guard`] would find nothing to do. Asked
+/// with the journal held (then the guards, the order [`writes_into`] and
+/// [`ask_once`] take them in): what took the blocks noted them in the journal
+/// under its exclusive lock, so the journal has every write to them, each
+/// with a number no higher than its last asking's, and a write from now on
+/// opens its block and gets a higher one.
+fn clean_view(g: &Guards, first: usize, last: usize) -> bool {
+    g.views.contains(&first) && first_missing(&g.clean, first, last) == last
 }
 
 fn guards() -> std::sync::MutexGuard<'static, Guards> {
@@ -2613,6 +2631,87 @@ mod tests {
         // Regions that reach outside the run are cut to it.
         assert_eq!(block_runs(10, 12, &[(0, 100 * b, Piece::View)]), [(10, 12, Piece::View)]);
         assert_eq!(block_runs(10, 10, &[]), []);
+    }
+
+    /// A view of this test's own, of `blocks` blocks, given back when dropped.
+    struct View(usize);
+
+    impl View {
+        fn new(blocks: usize) -> View {
+            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
+            use windows_sys::Win32::System::Memory::{
+                CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
+            };
+            let len = blocks * BLOCK;
+            // SAFETY: memory of the test's own; the view keeps the mapping.
+            unsafe {
+                let mapping =
+                    CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
+                assert!(!mapping.is_null());
+                let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, len);
+                CloseHandle(mapping);
+                assert!(!view.Value.is_null());
+                View(view.Value as usize)
+            }
+        }
+    }
+
+    impl Drop for View {
+        fn drop(&mut self) {
+            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
+            title_memory_remapped(self.0, 1);
+            // SAFETY: the view this made.
+            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut _ }) };
+        }
+    }
+
+    /// Asked again with nothing written since, a view is answered while others read the journal,
+    /// and as before: the pages with the asking that found them written. A write by the title is
+    /// in the next answer, with a later number.
+    #[test]
+    fn a_view_with_nothing_written_is_answered_beside_other_readers() {
+        let view = View::new(4);
+        let (start, end) = (view.0, view.0 + 4 * BLOCK);
+        let first = start / PAGE;
+        let mut out = Vec::new();
+        let asked = writes_into(start, end, &mut out).expect("a view");
+        assert_eq!(out, (first..first + 4).map(|p| (p, asked)).collect::<Vec<_>>(), "all of it is new");
+        // Another thread asks while this one reads: it is not kept waiting for this one.
+        let ask = || {
+            let reading = journal_read();
+            let (tell, told) = std::sync::mpsc::channel();
+            let asking = std::thread::spawn(move || {
+                let mut out = Vec::new();
+                let now = writes_into(start, end, &mut out);
+                let _ = tell.send(());
+                (now, out)
+            });
+            let beside = told.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
+            drop(reading);
+            let (now, out) = asking.join().unwrap();
+            (beside, now.expect("a view"), out)
+        };
+        let (beside, now, again) = ask();
+        assert!(beside, "the asking waited for a reader");
+        assert!(now >= asked);
+        assert_eq!(again, out);
+        // SAFETY: the test's own view: a write by the title, which the guards see.
+        unsafe { ((start + 2 * BLOCK + 8) as *mut u64).write_volatile(1) };
+        let later = writes_into(start, end, &mut out).expect("a view");
+        assert!(later > now);
+        let expected = [(first, asked), (first + 1, asked), (first + 2, later), (first + 3, asked)];
+        assert_eq!(out, expected);
+        // (Under Wine the block just written rests unguarded a moment, [`hot`]: not clean yet.)
+        if hot().is_none() {
+            let (beside, _, again) = ask();
+            assert!(beside);
+            assert_eq!(again, expected);
+        }
+        // Mapped anew: all of it is new, whatever the guards knew.
+        title_memory_remapped(start, 4 * BLOCK);
+        let anew = writes_into(start, end, &mut out).expect("a view");
+        assert!(anew > later);
+        assert!(out.iter().all(|w| w.1 == anew) && out.len() == 4, "{out:?}");
     }
 
     /// Against real memory: a view with another allocation right behind it,
