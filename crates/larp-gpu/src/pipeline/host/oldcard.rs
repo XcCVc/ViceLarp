@@ -489,8 +489,9 @@ mod tests {
         d.SampleDesc.Count = 3;
         assert_eq!(formats(device, &d), ["format 28 with 3 samples"]);
         d.SampleDesc.Count = 1;
-        d.RTVFormats[0] = DXGI_FORMAT_R9G9B9E5_SHAREDEXP;
-        assert_eq!(formats(device, &d), ["format 67 as a target"]);
+        // (a block-compressed one: shared exponents are a target on some devices)
+        d.RTVFormats[0] = DXGI_FORMAT_BC1_UNORM;
+        assert_eq!(formats(device, &d), ["format 71 as a target"]);
     }
 
     /// Keeps the lines written while it is the thread's subscriber.
