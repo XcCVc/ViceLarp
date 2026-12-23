@@ -1,0 +1,3 @@
+place none-free HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600
+cgu1 none-free HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600
+cgu1 none-paced HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_PACE=12500

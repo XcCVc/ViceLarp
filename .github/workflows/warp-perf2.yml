@@ -1,0 +1,38 @@
+# Measurements on a Windows runner. Not for the main branch.
+name: Perf on Windows, second round
+on:
+  push:
+    branches: [perf2-dec23]
+permissions:
+  contents: read
+concurrency:
+  group: perf2-dec23-${{ github.sha }}
+  cancel-in-progress: false
+jobs:
+  measure:
+    if: contains(github.event.head_commit.message, '[measure]')
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      max-parallel: 3
+      matrix:
+        part: [code, place, cgu1]
+    timeout-minutes: 150
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf2-dec23
+          save-if: ${{ matrix.part == 'cgu1' }}
+      - name: Build and run
+        shell: bash
+        run: cp -r .github/perf ../perf && part=${{ matrix.part }} bash ../perf/${{ matrix.part }}.sh 5400
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: ${{ matrix.part }}
+          path: runs
