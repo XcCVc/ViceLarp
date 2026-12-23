@@ -15,7 +15,7 @@ for w in "${wanted[@]}"; do
   git checkout -q "$ref" -- $(tr -d '\r' < ../perf/product.txt) || exit 1
   git apply --ignore-whitespace "../perf/$patch" || exit 1
   find crates/larp-gpu/src -name '*.rs' -exec touch {} +
-  _LINK_="/MAP" cargo test --locked --release -p larp-gpu --lib --no-run > "build-$name.txt" 2>&1 || { tail -30 "build-$name.txt"; exit 1; }
+  _LINK_="-MAP" cargo test --locked --release -p larp-gpu --lib --no-run > "build-$name.txt" 2>&1 || { tail -30 "build-$name.txt"; exit 1; }
   exe=$(sed -n 's/.*(\(.*deps.*\.exe\)).*/\1/p' "build-$name.txt" | tail -1 | tr '\\' '/')
   mkdir -p "exes/$name"; cp "$exe" "${exe%.exe}.pdb" "exes/$name/"
   map=$(find . -name '*.map' -newer "build-$name.txt" -o -name "$(basename "${exe%.exe}").map" | head -1); [ -n "$map" ] || map=$(ls -t $(find . -name '*.map') | head -1)
