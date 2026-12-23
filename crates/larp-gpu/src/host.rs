@@ -10274,8 +10274,10 @@ fn blocked_by(
 /// whether `runs` refresh a range of a host copy that a flight's shaders
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
-/// the title's bytes there would reach the card a submission late.
-fn stale_under_flights(runs: &[&HostList]) -> bool {
+/// the title's bytes there would reach the card a submission late. The bytes
+/// are put in beside the flights' writes; where that could not be done, why
+/// ([`crate::shadow::MERGE_SETTLES`]).
+fn stale_under_flights(runs: &[&HostList]) -> Option<usize> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -10305,7 +10307,9 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
+    let why = spans.iter().find_map(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))?;
+    crate::shadow::MERGE_SETTLES[why].fetch_add(1, Ordering::Relaxed);
+    Some(why)
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -14969,10 +14973,12 @@ impl Host {
                 // may write too, and this submission refreshes it. The flights
                 // are settled, and the asking made again: the copy-back wrote
                 // title memory, which other copies of it must see.
-                if behind && stale_under_flights(runs) {
+                if behind && let Some(why) = stale_under_flights(runs) {
                     let settling = std::time::Instant::now();
                     self.settle(&mut submitted, WHY_STALE);
-                    settled += settling.elapsed();
+                    let waited = settling.elapsed();
+                    settled += waited;
+                    crate::submitzones::merge_settled(why, waited);
                     crate::watch::ask_once(ranges);
                 }
             });

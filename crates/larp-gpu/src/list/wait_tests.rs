@@ -623,5 +623,19 @@ fn the_titles_submissions_are_timed_by_stage() {
         let l = looked_through();
         assert_eq!((l.writes, l.refreshes), (2, 3));
         assert_eq!((l.in_the_air, l.pending, l.most_pending), (2, 6, 2));
+
+        // A refresh of bytes a flight writes, of memory whose writes nobody notes: the flights are
+        // settled, and the line says why and for how long.
+        crate::shadow::BETWEEN_LOOKS.set(Some(Box::new(move || {
+            sleep(Duration::from_millis(20));
+            drop(gate);
+        })));
+        let next = list(DIRECT, false);
+        copy.refresh(crate::list::host_list(next.0).expect("a host list"), at as u64, 4096, ask);
+        submit(&queue, &next);
+        let line = crate::submitzones::by_stage(1.0);
+        println!("{line}");
+        assert!(line.contains("not write-watched 1 times, "), "{line}");
+        assert!(line.contains("no snapshot 0 times, 0.00 (0.00)"), "{line}");
     });
 }

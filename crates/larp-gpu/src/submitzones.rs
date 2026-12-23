@@ -168,6 +168,24 @@ pub(crate) fn looked(count: impl FnOnce() -> Looked) {
     TIMED.with(|t| t.set(Some((place, since + began.elapsed()))));
 }
 
+/// With `LARP_CARD_TIMES`: since the last line, the submissions that settled
+/// the flights because title bytes could not be put in beside what they
+/// write, by why (`crate::shadow::MERGE_SETTLES`), and the nanoseconds they
+/// waited.
+static MERGE_SETTLED: [(AtomicU64, Seen); 4] = [const { (AtomicU64::new(0), Seen::new()) }; 4];
+
+/// In a submission that is timed (`LARP_CARD_TIMES`): it settled the flights
+/// for reason `why` of [`MERGE_SETTLED`], for so long.
+pub(crate) fn merge_settled(why: usize, waited: std::time::Duration) {
+    if TIMED.with(|t| t.get()).is_none() {
+        return;
+    }
+    let (count, ns) = &MERGE_SETTLED[why];
+    count.fetch_add(1, Ordering::Relaxed);
+    let waited = waited.as_nanos() as u64;
+    ns.add(waited, waited);
+}
+
 /// Submissions timed since the last line.
 static TIMED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -294,7 +312,9 @@ fn stage_words(i: usize) -> &'static str {
 
 /// The CPU time the submissions took since the last line, over the `frames`
 /// presented since: by stage, the heaviest first, each with the most in one
-/// submission; and what preparing them looked through ([`Looked`]).
+/// submission; what preparing them looked through ([`Looked`]); and their
+/// settles for title bytes ([`MERGE_SETTLED`]), each reason's longest beside
+/// its milliseconds a frame.
 pub(crate) fn by_stage(frames: f64) -> String {
     let ns: [(u64, u64); STAGES] = std::array::from_fn(|i| STAGE_NS[i].take());
     let count = TIMED_SUBMISSIONS.swap(0, Ordering::Relaxed);
@@ -320,14 +340,23 @@ pub(crate) fn by_stage(frames: f64) -> String {
     let looked: Vec<String> = (0..5)
         .map(|i| format!("{} {:.1} ({})", words[i], looked[i].0 as f64 / of[i].max(1) as f64, looked[i].1))
         .collect();
+    let settled: Vec<String> = MERGE_SETTLED
+        .iter()
+        .zip(["not write-watched", "the journal could not say", "no snapshot", "too many changed runs"])
+        .map(|((count, ns), why)| {
+            let (count, (all, most)) = (count.swap(0, Ordering::Relaxed), ns.take());
+            format!("{why} {count} times, {:.2} ({:.2})", all as f64 / 1e6 / frames, most as f64 / 1e6)
+        })
+        .collect();
     format!(
         "{:.2} in all, {:.1} submissions a frame; {}; prepared in {:.1} groups of lists a frame, each against \
-         on average (at most): {}",
+         on average (at most): {}; flights settled for the title's bytes under shader writes: {}",
         total as f64 / 1e6 / frames,
         count as f64 / frames,
         parts.join(", "),
         groups as f64 / frames,
-        looked.join(", ")
+        looked.join(", "),
+        settled.join(", ")
     )
 }
 

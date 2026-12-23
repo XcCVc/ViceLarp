@@ -264,6 +264,13 @@ pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
 /// takes for copies in the card's memory.
 pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
+#[cfg(test)]
+thread_local! {
+    /// For tests: done once by this thread's next `Shadow::merge_under_writes`,
+    /// between its look at the ranges shaders may be writing and the rest.
+    pub(crate) static BETWEEN_LOOKS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
+}
+
 /// The host copies of big title buffers are in the card's own memory
 /// (since one run showed it holds: the BVH skinning list went from 50.5 to
 /// 4.5 ms on the card).
@@ -3254,15 +3261,14 @@ impl Shadow {
     /// snapshot, so the compare after the card ran takes them for the
     /// title's and not the shaders').
     ///
-    /// Whether the caller must still settle the flights: the journal
-    /// cannot say what was written, a snapshot is missing, or `runs_left`
-    /// ran out. Pages done before that stay done.
-    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
+    /// Why the caller must still settle the flights, if it must: a place
+    /// of [`MERGE_SETTLES`]. Pages done before that stay done.
+    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> Option<usize> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         // Memory the GPU owns: the title's bytes are never put in.
         if from >= to || self.owned {
-            return false;
+            return None;
         }
         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
         // flight writes them over whatever is put in now, and the step
@@ -3276,11 +3282,14 @@ impl Shadow {
                 .collect()
         };
         if busy.is_empty() {
-            return false;
+            return None;
+        }
+        #[cfg(test)]
+        if let Some(then) = BETWEEN_LOOKS.take() {
+            then();
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
-            return true;
+            return Some(0);
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
@@ -3302,8 +3311,7 @@ impl Shadow {
                     .collect();
                 Some((now, stale))
             }) else {
-                MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
-                return true;
+                return Some(1);
             };
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
@@ -3334,8 +3342,7 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = changed_runs(title, held);
                     if runs.len() > *runs_left {
-                        MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
-                        return true;
+                        return Some(3);
                     }
                     *runs_left -= runs.len();
                     for (r, m) in runs {
@@ -3346,8 +3353,7 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
-                        MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
-                        return true;
+                        return Some(2);
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
                     // bytes at the copy's offsets (`writing`), and these
@@ -3375,7 +3381,7 @@ impl Shadow {
                 }
             }
         }
-        false
+        None
     }
 
     /// At submission: copies what changed of `[address, address + len)`
