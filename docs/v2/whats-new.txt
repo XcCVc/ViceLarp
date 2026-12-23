@@ -8,6 +8,16 @@
 ; Under it, sections "[New]", "[Better]", "[Fixed]", "[Faster]", each with
 ; "- " lines; a line indented by two spaces carries on the one above.
 
+== 2026-12-23.6 | Old graphics cards: the card stops far less often
+[Faster]
+- With Old graphics card on, a card like the RX 580 stopped to wait about
+  3,800 times a frame. In a player's report that was a good part of its
+  time. Most of those waits came from things drawn one by one that can go
+  together, and now they do: in our test 72 waits became 7, with the same
+  picture. Not timed on a real card of that kind yet.
+[Better]
+- Nothing changes for newer cards.
+
 == 2026-12-23.5 | Old graphics cards: a fix for the black world
 [Fixed]
 - With Old graphics card on, a card like the RX 580 showed the menus over a
