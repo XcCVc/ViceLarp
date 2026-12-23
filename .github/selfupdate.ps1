@@ -18,12 +18,12 @@ Set-Content C:\Larp\game\game_scarlett_master.exe 'not a game'; Set-Content C:\L
 Set-Content C:\Larp\data\1A2B3C4D\saves\slots\a.sav 'made up'
 Set-Content C:\Larp\data\1A2B3C4D\settings.ini "[picture]`nreflex = on"
 Set-Content C:\Larp\cache\made-up\pipelines.bin 'made up shaders'; Set-Content C:\Larp\mods\Mine\mine.txt 'my own mod'
-$ini = (Get-Content .github\winsmoke.ini) -replace '^whats_new_seen=.*', 'whats_new_seen=2026-12-24.1' -replace '^github_updates=.*', "github_updates=check`r`nupdate_channel=beta"
+$ini = (Get-Content .github\winsmoke.ini) -replace '^whats_new_seen=.*', 'whats_new_seen=2026-12-24.1' -replace '^github_updates=.*', "github_updates=check`r`nupdate_channel=beta" -replace '^hdr=.*', "hdr=1`r`nmotion_blur=1" -replace '^even_pacing=.*', 'even_pacing=1' -replace '^font_size=.*', 'font_size=110' -replace '^frame_rate=.*', 'frame_rate=80' -replace '^skip_intro=.*', 'skip_intro=0'
 Set-Content C:\Larp\launcher.ini $ini
 Set-Content C:\Larp\game-dir.txt 'C:\Larp\game'
 $mine = 'C:\Larp\data\1A2B3C4D\saves\slots\a.sav', 'C:\Larp\data\1A2B3C4D\settings.ini', 'C:\Larp\cache\made-up\pipelines.bin', 'C:\Larp\mods\Mine\mine.txt', 'C:\Larp\game\game_scarlett_master.exe'
 $before = $mine | ForEach-Object { (Get-FileHash $_).Hash }
-$keep = 'game_dir', 'frame_rate', 'upscaler', 'upscaler_scale', 'frame_generation', 'hdr', 'controls', 'motion_blur', 'mod_menu'
+$keep = 'game_dir', 'frame_rate', 'upscaler', 'upscaler_scale', 'frame_generation', 'hdr', 'controls', 'motion_blur', 'mod_menu', 'even_pacing', 'font_size', 'skip_intro', 'display_mode', 'backup_saves'
 $setBefore = $keep | ForEach-Object { (Select-String C:\Larp\launcher.ini -Pattern "^$_=" | Select-Object -First 1).Line }
 "starts as $(Build)"; if ((Build) -ne $from) { 'not the build to start from'; exit 1 }
 [System.Windows.Forms.Cursor]::Position = New-Object System.Drawing.Point 1900, 1060
@@ -46,6 +46,7 @@ Shot 'updated'
 $after = $mine | ForEach-Object { (Get-FileHash $_).Hash }
 "player files the same: $(($before -join ',') -eq ($after -join ','))"; if (($before -join ',') -ne ($after -join ',')) { $bad++ }
 $setAfter = $keep | ForEach-Object { (Select-String C:\Larp\launcher.ini -Pattern "^$_=" | Select-Object -First 1).Line }
+"settings now: $($setAfter -join '; ')"
 "settings the same: $(($setBefore -join ';') -eq ($setAfter -join ';'))"; if (($setBefore -join ';') -ne ($setAfter -join ';')) { $bad++; $setBefore; '-- after'; $setAfter }
 Select-String C:\Larp\launcher.ini -Pattern '^update_|^github_' | ForEach-Object { "launcher.ini: $($_.Line)" }
 "left over: $((Get-ChildItem C:\Larp -Recurse -Filter '*.old-update' -ErrorAction SilentlyContinue).Count) old files, staging $(Test-Path C:\Larp\update-staging)"
