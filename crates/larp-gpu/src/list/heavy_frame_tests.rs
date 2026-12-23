@@ -526,6 +526,11 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
         });
         let mut next = Instant::now();
         for n in 0..FRAMES + WARM {
+            if n == WARM {
+                // (With LARP_CARD_TIMES: what the frames before put into its lines.)
+                crate::submitzones::report(1.0);
+                crate::submitzones::texture_report(1.0);
+            }
             frame.store(n as u64, Relaxed);
             sampler::ON.store(n >= WARM, Relaxed);
             if let Some(pace) = pace {
@@ -574,6 +579,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     });
     // SAFETY: a plain query.
     unsafe { host.device.GetDeviceRemovedReason() }.expect("the device");
+    crate::submitzones::report(FRAMES as f64);
+    crate::submitzones::texture_report(FRAMES as f64);
     eprintln!("HEAVY {kind} | microseconds:            median       p99      most");
     eprintln!("HEAVY {kind} | the whole frame      {}", whole.say());
     eprintln!("HEAVY {kind} | recorded and sent    {}", drawn.say());
@@ -592,7 +599,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
 struct Warnings;
 impl tracing::Subscriber for Warnings {
     fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
-        *m.level() <= tracing::Level::WARN
+        let ours = m.target() == "larp_gpu::submitzones" && *m.level() <= tracing::Level::INFO;
+        ours || *m.level() <= tracing::Level::WARN
     }
     fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
         tracing::span::Id::from_u64(1)
