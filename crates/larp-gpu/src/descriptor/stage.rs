@@ -609,6 +609,45 @@ impl Drop for Live {
 static SEQ: AtomicU64 = AtomicU64::new(0);
 static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
 
+/// How many address regions the changes are counted in ([`stamp`]), and the
+/// size of one: a title buffer lies in one or two, and what streams in
+/// elsewhere in the title's memory is in others.
+const REGIONS: usize = 1 << 14;
+const REGION_BYTES: u64 = 64 << 10;
+/// A change of more regions than this is counted once, for every address.
+const REGIONS_TOLD: u64 = 64;
+
+/// Changes told by the region they meet, and those told for every address.
+static REGION_CHANGES: [AtomicU32; REGIONS] = [const { AtomicU32::new(0) }; REGIONS];
+static WIDE_CHANGES: AtomicU32 = AtomicU32::new(0);
+
+/// The count of the region at `region * REGION_BYTES` (regions far apart share one:
+/// a change of either ends the answers of both).
+fn region_changes(region: u64) -> &'static AtomicU32 {
+    &REGION_CHANGES[(region ^ region >> 14) as usize % REGIONS]
+}
+
+/// As [`seq`], of the changes that can matter to an ask that begins at
+/// `address`: an answer of `crate::shadow`'s `find` taken while it was this
+/// is what `find` gives while it still is. A buffer that holds the ask holds
+/// its address, so every change of what answers it meets the address's region.
+/// (Two counts that only grow: the pair is the same only if neither moved.)
+pub(crate) fn stamp(address: u64) -> u64 {
+    u64::from(WIDE_CHANGES.load(SeqCst)) << 32 | u64::from(region_changes(address / REGION_BYTES).load(SeqCst))
+}
+
+/// Counts a change of `[start, end)` for [`stamp`].
+fn stamp_changed(start: u64, end: u64) {
+    let (first, last) = (start / REGION_BYTES, (end - 1) / REGION_BYTES);
+    if last - first >= REGIONS_TOLD {
+        WIDE_CHANGES.fetch_add(1, SeqCst);
+        return;
+    }
+    for region in first..=last {
+        region_changes(region).fetch_add(1, SeqCst);
+    }
+}
+
 /// The host copy that answers for addresses in `[start, end)` may be
 /// another from now on (`crate::shadow`): the staged buffer views there
 /// answer no more and are made again at their next use, and the answers
@@ -619,6 +658,8 @@ pub(crate) fn changed(start: u64, end: u64) {
     if end <= start {
         return;
     }
+    // (After the change itself, as the count below.)
+    stamp_changed(start, end);
     {
         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
         // Under the lock: the log's counts are in order. (After the change

@@ -590,9 +590,11 @@ impl Asker {
 /// Slots of a [`Memo`].
 const MEMO_SLOTS: usize = 64;
 
-/// The host copies `crate::shadow::find` gave a list's draws, by (address,
-/// length), one per slot by a hash of the two (a later answer takes the
-/// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
+/// The windows outside buffers `crate::shadow::find` gave a list's draws, by
+/// (address, length), one per slot by a hash of the two (a later answer takes
+/// the slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]),
+/// and the copies of title buffers are kept by `find` itself, for the thread
+/// and past the list. An answer stands while no change was told
 /// (`crate::descriptor::stage::seq`: every change of what `find` answers
 /// for an address is told, `crate::shadow`), in the frame it was given in.
 /// Emptied when the count moves or the frame changes (at the next ask), and
@@ -657,12 +659,10 @@ impl Memo {
             self.seq = seq;
             self.frame = frame;
         }
-        if self.slots.is_empty() {
-            self.slots.resize_with(MEMO_SLOTS, || None);
-        }
         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
         let i = (h >> 58) as usize % MEMO_SLOTS;
-        if let Some((a, l, shadow)) = &self.slots[i]
+        if self.filled > 0
+            && let Some((a, l, shadow)) = &self.slots[i]
             && *a == address
             && *l == len
         {
@@ -693,7 +693,10 @@ impl Memo {
             1,
         );
         let found = crate::shadow::find(address, len);
-        if let Some(shadow) = &found {
+        if let Some(shadow) = found.as_ref().filter(|s| s.window()) {
+            if self.slots.is_empty() {
+                self.slots.resize_with(MEMO_SLOTS, || None);
+            }
             if self.slots[i].is_none() {
                 self.filled += 1;
             }
