@@ -4061,7 +4061,7 @@ static OPENED: AtomicU64 = AtomicU64::new(0);
 /// thread until its next ask no answer meets ([`found`]): at most [`KEPT`]
 /// copies, with a thread that asks no more.
 ///
-/// Why the span answers alike ([`holding_span`]): the buffer that holds an
+/// Why the span answers alike ([`holder`], [`next_start`]): the buffer that holds an
 /// ask is the first, going down from the ask's address among the buffers
 /// that start at or below it, that ends at or past the ask's end. From
 /// `from` to `until` the buffers that start at or below the address are the
@@ -4765,8 +4765,7 @@ pub(crate) fn keep_mirror(address: u64, len: u64) -> bool {
     if crate::pieces::meets_reservation(address, end) {
         return true;
     }
-    let map = buffers();
-    holding_span(&map, address, end).is_some()
+    holding(&buffers(), address, end).is_some()
 }
 
 /// [`find`], with the copy as the calling thread has it ([`Found`]): for an
@@ -4971,26 +4970,32 @@ fn heap_buffer(map: &Buffers, key: (u64, usize)) -> Option<(u64, u64)> {
         .min_by_key(|&(start, end)| (start, std::cmp::Reverse(end)))
 }
 
-/// [`holding`], with the span of addresses whose asks ending at or below
-/// the holder's end find the same holder while the table is as it is
-/// ([`Kept`]): from the start of the first buffer at or below `address`, or
-/// the furthest end of the buffers passed over if that is higher, up to the
-/// start of the next buffer above `address`.
-fn holding_span(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), u64, u64)> {
+/// [`holding`], with the buffer's entry and the lowest address whose asks
+/// ending at or below the holder's end find the same holder while the table
+/// is as it is: the start of the first buffer at or below `address`, or the
+/// furthest end of the buffers passed over if that is higher. The addresses
+/// it holds for end at [`next_start`] ([`Kept`]), which is looked for apart:
+/// only the fed heap's answer is kept, and every search goes down the tree
+/// for both of its ends, on the recording threads, for every buffer a draw
+/// names.
+fn holder(map: &Buffers, address: u64, end: u64) -> Option<((u64, usize), &Entry, u64)> {
     let mut from = None;
     let mut passed = 0;
     for (k, e) in map.range(..=(address, usize::MAX)).rev().take(64) {
         let from = *from.get_or_insert(k.0);
         if e.end >= end {
-            let until = map
-                .range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
-                .next()
-                .map_or(u64::MAX, |(k, _)| k.0);
-            return Some((*k, from.max(passed), until));
+            return Some((*k, e, from.max(passed)));
         }
         passed = passed.max(e.end);
     }
     None
+}
+
+/// The start of the first title buffer above `address`.
+fn next_start(map: &Buffers, address: u64) -> u64 {
+    map.range((std::ops::Bound::Excluded((address, usize::MAX)), std::ops::Bound::Unbounded))
+        .next()
+        .map_or(u64::MAX, |(k, _)| k.0)
 }
 
 /// The bytes from `base` a buffer view described as `[base, base + width)`
@@ -5277,10 +5282,9 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
         // to make is decided there.
         let (key, seen, plan) = {
             let map = buffers();
-            let Some((key, from, until)) = holding_span(&map, address, end) else {
+            let Some((key, entry, from)) = holder(&map, address, end) else {
                 return missed(map, address, end, len);
             };
-            let entry = &map[&key];
             if let Some(shadow) = &entry.shadow {
                 // The fed heap, which is no buffer object's: its copy stands
                 // until the table is opened, and the thread keeps the answer
@@ -5291,7 +5295,7 @@ fn lookup(address: u64, len: u64, end: u64) -> Option<Arc<Shadow>> {
                     keep(Kept {
                         opened: OPENED.load(Ordering::Acquire),
                         from,
-                        until,
+                        until: next_start(&map, address),
                         end: entry.end,
                         copy: std::rc::Rc::new(shadow.clone()),
                     });
@@ -5790,6 +5794,57 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Title buffers as the title registers them: pools with buffers inside
+    /// them, buffers side by side, two at one start, one across another's
+    /// end.
+    fn table_of_buffers() -> Buffers {
+        let mut map = Buffers::new();
+        let mut put = |start: u64, len: u64, resource: usize| {
+            map.insert((start, resource), Entry { end: start + len, shadow: None, taken: false, upload: false, object: None });
+        };
+        put(0x1000, 0x9000, 1);
+        put(0x2000, 0x1000, 2);
+        put(0x2000, 0x0800, 3);
+        put(0x2400, 0x0100, 4);
+        put(0x2800, 0x2000, 5);
+        put(0x6000, 0x0800, 6);
+        put(0x6800, 0x0800, 7);
+        put(0xC000, 0x0400, 8);
+        put(0xC200, 0x0800, 9);
+        map
+    }
+
+    #[test]
+    fn a_holder_comes_with_its_entry_and_the_span_that_answers_alike() {
+        let map = table_of_buffers();
+        // What the table says, asked without a search: the last buffer in
+        // the table's order that starts at or below the address and ends at
+        // or past the ask's end.
+        let said = |address: u64, end: u64| {
+            map.iter().filter(|(k, e)| k.0 <= address && e.end >= end).map(|(k, _)| *k).next_back()
+        };
+        let mut held = 0;
+        for address in (0x0F00..0xD000u64).step_by(0x80) {
+            for len in [1, 0x80, 0x100, 0x400, 0x1000, 0x3000, 0x9000] {
+                let end = address + len;
+                let found = holder(&map, address, end);
+                assert_eq!(found.map(|f| f.0), said(address, end), "{address:#x}..{end:#x}");
+                assert_eq!(holding(&map, address, end), said(address, end), "{address:#x}..{end:#x}");
+                let Some((key, entry, from)) = found else { continue };
+                held += 1;
+                assert!(std::ptr::eq(entry, &map[&key]));
+                let until = next_start(&map, address);
+                assert!(address < until);
+                // (Past a buffer passed over that ends above the address, the
+                // span begins above it or is empty.)
+                for other in (from..until.min(0xD000)).step_by(0x80) {
+                    assert_eq!(said(other, entry.end), Some(key), "{other:#x}, kept for {address:#x}..{end:#x}");
+                }
+            }
+        }
+        assert!(held > 500, "{held} asks held");
+    }
 
     #[test]
     fn taken_ranges_are_skipped_only_for_non_owned_windows() {
