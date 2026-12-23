@@ -1,1 +1,2 @@
 larp-gpu list::heavy_frame_tests::time_heavy_frame
+larp-gpu list::heavy_frame_tests::a_heavy_frame_binds_what_the_title_wrote

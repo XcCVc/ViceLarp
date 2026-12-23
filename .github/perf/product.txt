@@ -5,3 +5,4 @@ crates/larp-gpu/src/shadow.rs
 crates/larp-gpu/src/host.rs
 crates/larp-gpu/src/watch.rs
 crates/larp-gpu/src/draw.rs
+crates/larp-gpu/src/descriptor/stage.rs

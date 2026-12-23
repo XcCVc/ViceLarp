@@ -40,17 +40,20 @@ const DRAWS: usize = 300;
 const SAME_PIPELINE: usize = 8;
 const SAME_MATERIAL: usize = 2;
 const PIPELINES: usize = 32;
-/// The title's vertex and index buffers, each registered on its own, and those behind them that
-/// no draw of the frame names: what streaming brings and takes.
-const BUFFERS: usize = 2048;
-const BUFFERS_AWAY: usize = 1024;
-const BUFFER: usize = 32 << 10;
-/// Buffers and textures the streaming thread puts in another's place in a frame.
-const STREAMED: usize = 48;
+/// The title's meshes, and those behind them that no draw of the frame names: what streaming brings
+/// and takes.
+const MESHES: usize = 1024;
+const MESHES_AWAY: usize = 512;
+const MESH: usize = 32 << 10;
+/// A mesh's two vertex streams and its indices as (offset, bytes): each a title buffer of its own.
+const PARTS: [(usize, usize); 3] = [(0, 16 << 10), (16 << 10, 8 << 10), (24 << 10, 8 << 10)];
+/// Meshes and textures the streaming thread puts in another's place in a frame.
+const STREAMED: usize = 16;
 const NEW_TEXTURES: usize = 16;
 const TEXTURES: usize = 1024;
 /// The title's memory of a texture: 256x256 of a block-compressed format, one level.
 const TEXTURE: usize = 64 << 10;
+const MATERIALS: usize = 1024;
 /// A material's table: four textures and a constant buffer.
 const TABLE: usize = 5;
 /// Frames before a table's slots are written again.
@@ -124,12 +127,6 @@ fn pipelines() -> Vec<Title> {
         .collect()
 }
 
-/// Zeroed title memory on 64 KiB that lives as long as the process.
-fn title_memory(bytes: usize) -> usize {
-    let block = Box::leak(vec![0u8; bytes + (64 << 10)].into_boxed_slice());
-    (block.as_mut_ptr() as usize).next_multiple_of(64 << 10)
-}
-
 /// Title memory that shows pages of a section, as the runtime maps the title's physical pages.
 fn title_view(bytes: usize) -> usize {
     use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
@@ -191,7 +188,8 @@ struct Scene {
     geometry: usize,
     /// The placed textures' memory.
     texels: usize,
-    /// What the title writes a draw's constants into, frame by frame in turn.
+    /// What the title writes a draw's constants into, frame by frame in turn: in its graphics heap,
+    /// whose bytes it announces ([`crate::heapfeed`]).
     constants: usize,
     layout: u64,
     target_view: u64,
@@ -234,6 +232,8 @@ fn quiet(raw: *mut std::ffi::c_void, functions: std::ops::RangeInclusive<usize>)
 
 struct Recorder {
     number: usize,
+    /// What is done with the driver's list before it is recorded on.
+    watch: fn(*mut std::ffi::c_void),
     lists: Vec<[Title; 2]>,
 }
 
@@ -249,15 +249,15 @@ impl Recorder {
                 [Title(allocator), Title(list)]
             })
             .collect();
-        Recorder { number, lists }
+        Recorder { number, watch: |list| quiet(list, RECORDING), lists }
     }
 
     fn record(&self, scene: &Scene, frame: usize, at: usize) {
         let [Title(allocator), Title(this)] = self.lists[at];
         assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
         if let Some(host) = recording(this) {
-            quiet(host.list.as_raw(), RECORDING);
-            quiet(host.list7.as_raw(), RECORDING);
+            (self.watch)(host.list.as_raw());
+            (self.watch)(host.list7.as_raw());
         }
         state::heaps(this, 1, &scene.heap.0);
         state::targets(this, 1, &scene.target_view, 0, std::ptr::null());
@@ -282,7 +282,7 @@ impl Recorder {
             if draw % SAME_MATERIAL == 0 {
                 let table = tables + (draw / SAME_MATERIAL * TABLE * 32) as u64;
                 for k in 0..TABLE {
-                    let view = if k + 1 < TABLE { (pick * 5 + k * 131) % TEXTURES } else { TEXTURES + pick % BUFFERS };
+                    let view = if k + 1 < TABLE { (pick * 5 + k * 131) % TEXTURES } else { TEXTURES + pick % MATERIALS };
                     let (from, to) = (scene.views + 32 * view as u64, table + 32 * k as u64);
                     // SAFETY: slots of the title's two heaps, which its own fill copies as this does.
                     unsafe { std::ptr::copy_nonoverlapping(from as *const [u32; 8], to as *mut [u32; 8], 1) };
@@ -290,22 +290,17 @@ impl Recorder {
                 crate::tablefill::filled(table, scene.layout);
                 state::graphics_table(this, TABLE_ROOT, table);
             }
-            let mesh = (scene.geometry + pick * 11 % BUFFERS * BUFFER) as u64;
-            let view = |offset: u64, size: u32| D3D12_VERTEX_BUFFER_VIEW {
-                BufferLocation: mesh + offset,
-                SizeInBytes: size,
-                StrideInBytes: 16,
-            };
-            let streams = [view(0, 16 << 10), view(16 << 10, 8 << 10)];
+            let mesh = (scene.geometry + pick * 11 % MESHES * MESH) as u64;
+            let [first, second, indices] = PARTS.map(|(offset, len)| (mesh + offset as u64, len as u32));
+            let view = |(at, len)| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: len, StrideInBytes: 16 };
+            let streams = [view(first), view(second)];
             state::vertex_buffers(this, 0, 2, streams.as_ptr().cast());
-            let indices = D3D12_INDEX_BUFFER_VIEW {
-                BufferLocation: mesh + (24 << 10),
-                SizeInBytes: 8 << 10,
-                Format: DXGI_FORMAT_R32_UINT,
-            };
+            let indices =
+                D3D12_INDEX_BUFFER_VIEW { BufferLocation: indices.0, SizeInBytes: indices.1, Format: DXGI_FORMAT_R32_UINT };
             state::index_buffer(this, std::ptr::from_ref(&indices).cast());
             state::draw_indexed(this, 3, 1, 0, 0, 0);
         }
+        crate::heapfeed::written(block as usize, DRAWS * 256, crate::heapfeed::Event::TransientKick);
         assert_eq!(close(this), S_OK);
     }
 }
@@ -343,11 +338,14 @@ impl Times {
 /// Another texture and other buffers in place of some there are, as the title's streaming does.
 fn stream(scene: &Scene, frame: usize, streams: Streams, textures: &mut Textures, times: &[Times; 2]) {
     for i in 0..STREAMED {
-        let buffer = scene.geometry + (BUFFERS + (frame * STREAMED + i) * 13 % BUFFERS_AWAY) * BUFFER;
-        times[0].time(|| {
-            crate::shadow::unregister(buffer, buffer as u64);
-            crate::shadow::register(buffer, buffer as u64, BUFFER as u64);
-        });
+        let mesh = scene.geometry + (MESHES + (frame * STREAMED + i) * 13 % MESHES_AWAY) * MESH;
+        for (offset, len) in PARTS {
+            let at = mesh + offset;
+            times[0].time(|| {
+                crate::shadow::unregister(at, at as u64);
+                crate::shadow::register(at, at as u64, len as u64);
+            });
+        }
     }
     for i in 0..NEW_TEXTURES {
         let n = frame * NEW_TEXTURES + i;
@@ -478,26 +476,28 @@ impl tracing::Subscriber for Warnings {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
-#[test]
-#[ignore = "a measurement; requires D3D12"]
-fn time_heavy_frame() {
-    let _ = tracing::subscriber::set_global_default(Warnings);
-    let Some(host) = crate::host::host() else {
-        eprintln!("skipped: no D3D12 device");
-        return;
-    };
+/// The title's objects and memory of the frame, all of it registered and viewed.
+fn scene() -> Scene {
     // (It keeps the clock the layer's notes read, as in the program.)
     crate::stall::start();
     let tables = RING * RECORDERS * LISTS * DRAWS.div_ceil(SAME_MATERIAL);
     let (heap, start) = view_heap((tables * TABLE) as u32, true);
-    let (_views, views) = view_heap((TEXTURES + BUFFERS) as u32, false);
-    let geometry = title_view((BUFFERS + BUFFERS_AWAY) * BUFFER);
-    for i in 0..BUFFERS + BUFFERS_AWAY {
-        let at = geometry + i * BUFFER;
-        crate::shadow::register(at, at as u64, BUFFER as u64);
-        if i >= BUFFERS {
-            continue;
+    let (of_views, views) = view_heap((TEXTURES + MATERIALS) as u32, false);
+    let geometry = title_view((MESHES + MESHES_AWAY) * MESH);
+    for i in 0..MESHES + MESHES_AWAY {
+        for (offset, len) in PARTS {
+            let at = geometry + i * MESH + offset;
+            crate::shadow::register(at, at as u64, len as u64);
         }
+    }
+    // The graphics heap, as its reservation's arguments say, with the title's one buffer over it.
+    let bytes = RING * RECORDERS * LISTS * DRAWS * 256;
+    let constants = title_view(bytes + MATERIALS * 256);
+    crate::regions::reserved(constants, bytes + MATERIALS * 256, 0x2000_3000, 0x27, 0x404, false);
+    crate::heapfeed::hooked();
+    crate::shadow::register(constants, constants as u64, (bytes + MATERIALS * 256) as u64);
+    for i in 0..MATERIALS {
+        let at = constants + bytes + i * 256;
         let desc = [at as u32, (at as u64 >> 32) as u32, 256, 0];
         crate::descriptor::create_cbv(std::ptr::null(), &desc, views + 32 * (TEXTURES + i) as u64);
     }
@@ -505,12 +505,6 @@ fn time_heavy_frame() {
     for i in 0..TEXTURES {
         place(texels + i * TEXTURE, 0, views + 32 * i as u64);
     }
-    let mut textures = Textures((0..TEXTURES).map(|_| None).collect(), Default::default());
-    // In the write-combined heap, as the arguments of its reservation say: what a title writes for
-    // each draw.
-    let bytes = RING * RECORDERS * LISTS * DRAWS * 256;
-    let constants = title_memory(bytes);
-    crate::regions::reserved(constants, bytes, 0x2000_3000, 0x283, 0x2404, false);
     let target = Target::new();
     let scene = Scene {
         pipelines: pipelines(),
@@ -523,10 +517,204 @@ fn time_heavy_frame() {
         layout: std::ptr::from_ref(layout()) as u64,
         target_view: target.handle(),
     };
+    // (They live as long as the process, as the title's do.)
+    std::mem::forget((heap, of_views, target));
+    scene
+}
+
+#[test]
+#[ignore = "a measurement; requires D3D12"]
+fn time_heavy_frame() {
+    let _ = tracing::subscriber::set_global_default(Warnings);
+    let Some(host) = crate::host::host() else {
+        eprintln!("skipped: no D3D12 device");
+        return;
+    };
+    let scene = scene();
+    let mut textures = Textures((0..TEXTURES).map(|_| None).collect(), Default::default());
     eprintln!("HEAVY {} draws a frame on {RECORDERS} threads", RECORDERS * LISTS * DRAWS);
     quiet(host.device.as_raw(), VIEWING);
     for streams in [Streams::Nothing, Streams::Placed, Streams::Objects] {
         heavy(host, &scene, &mut textures, streams);
     }
-    drop(target);
+    assert!(crate::heapfeed::made(), "the graphics heap is fed");
+}
+
+/// What a frame's lists had the driver record: a count of each function, and in order every address
+/// a vertex or an index buffer was bound at.
+static CALLS: [AtomicU64; 64] = [const { AtomicU64::new(0) }; 64];
+thread_local! {
+    static BOUND: std::cell::RefCell<Vec<u64>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
+/// Has the driver's list `raw` note what it is told to record, and record nothing.
+fn noting(raw: *mut std::ffi::c_void) {
+    extern "system" fn count<const N: usize>() {
+        CALLS[N].fetch_add(1, Relaxed);
+    }
+    extern "system" fn indices(_: This, view: *const D3D12_INDEX_BUFFER_VIEW) {
+        CALLS[43].fetch_add(1, Relaxed);
+        // SAFETY: the caller's view.
+        BOUND.with_borrow_mut(|b| b.push(unsafe { (*view).BufferLocation }));
+    }
+    extern "system" fn vertices(_: This, _: u32, count: u32, views: *const D3D12_VERTEX_BUFFER_VIEW) {
+        CALLS[44].fetch_add(1, Relaxed);
+        // SAFETY: the caller's views, as many as it says.
+        let views = unsafe { std::slice::from_raw_parts(views, count as usize) };
+        BOUND.with_borrow_mut(|b| b.extend(views.iter().map(|v| v.BufferLocation)));
+    }
+    macro_rules! counted {
+        ($($n:literal)*) => { [$(($n, count::<$n> as extern "system" fn() as usize)),*] };
+    }
+    let table = counted!(12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31 32 33 34 35 36 37 38 39 40 41 42
+        45 46 47 48 49 50 51 52 53 54 55 56 57 58 59);
+    static NOTING: Mutex<Vec<(usize, &'static [usize; 96])>> = Mutex::new(Vec::new());
+    // SAFETY: as in [`quiet`]; the functions replaced return nothing, and those two that read their
+    // arguments have the interface's.
+    unsafe {
+        let own = raw.cast::<usize>();
+        let mut known = NOTING.lock().unwrap();
+        if known.iter().any(|k| k.1.as_ptr() as usize == *own) {
+            return;
+        }
+        let copy = match known.iter().find(|k| k.0 == *own) {
+            Some(k) => k.1,
+            None => {
+                let mut copy = Box::new((*own as *const [usize; 96]).read());
+                for (n, f) in table {
+                    copy[n] = f;
+                }
+                copy[43] = indices as extern "system" fn(This, *const D3D12_INDEX_BUFFER_VIEW) as usize;
+                copy[44] = vertices as extern "system" fn(This, u32, u32, *const D3D12_VERTEX_BUFFER_VIEW) as usize;
+                let copy: &'static _ = Box::leak(copy);
+                known.push((*own, copy));
+                copy
+            }
+        };
+        *own = copy.as_ptr() as usize;
+    }
+}
+
+/// Every vertex and index buffer the driver's lists are given holds, once the lists are submitted,
+/// the bytes the title has at the address it named: over frames in which the title writes its
+/// meshes, and lets the buffers they lie in go for others of other sizes, nested ones too. Says
+/// how often each of the driver's functions was called, to compare two builds by.
+#[test]
+#[ignore = "requires D3D12"]
+fn a_heavy_frame_binds_what_the_title_wrote() {
+    let _ = tracing::subscriber::set_global_default(Warnings);
+    let Some(host) = crate::host::host() else {
+        eprintln!("skipped: no D3D12 device");
+        return;
+    };
+    let scene = scene();
+    quiet(host.device.as_raw(), VIEWING);
+    let recorders: Vec<Recorder> =
+        (0..RECORDERS).map(|n| Recorder { watch: noting, ..Recorder::new(n) }).collect();
+    let mut random = 0x1234_5678_9ABC_DEFu64;
+    let mut next = |n: usize| {
+        random ^= random << 13;
+        random ^= random >> 7;
+        random ^= random << 17;
+        random as usize % n
+    };
+    let whole = |mesh: usize| (mesh + 1, mesh as u64, MESH as u64);
+    let mut under = std::collections::HashSet::new();
+    let mut looked_at = 0;
+    for frame in 0..12 {
+        for _ in 0..200 {
+            let mesh = scene.geometry + next(MESHES) * MESH;
+            let (offset, len) = PARTS[next(3)];
+            let at = mesh + offset;
+            match next(4) {
+                // The buffer goes and comes back, longer or as it was.
+                0 => {
+                    crate::shadow::unregister(at, at as u64);
+                    crate::shadow::register(at, at as u64, (len + next(2) * 256) as u64);
+                }
+                // One buffer over the whole mesh, under the three, or away again.
+                1 => {
+                    let (resource, start, len) = whole(mesh);
+                    if under.insert(mesh) {
+                        crate::shadow::register(resource, start, len);
+                    } else {
+                        under.remove(&mesh);
+                        crate::shadow::unregister(resource, start);
+                    }
+                }
+                // With one buffer over the mesh: one of the three goes, and that one answers for it.
+                2 if under.contains(&mesh) => crate::shadow::unregister(at, at as u64),
+                2 => crate::shadow::register(at, at as u64, len as u64),
+                _ => {
+                    let write = at + next(len / 256) * 256;
+                    // SAFETY: the title's memory, which nothing reads now.
+                    unsafe { (write as *mut [u64; 32]).write([next(usize::MAX) as u64; 32]) };
+                }
+            }
+            // (Never in no buffer at all: a window outside buffers would answer.)
+            if !under.contains(&mesh) {
+                for (offset, len) in PARTS {
+                    let at = mesh + offset;
+                    if !crate::shadow::meets_registered(at, 1) {
+                        crate::shadow::register(at, at as u64, len as u64);
+                    }
+                }
+            }
+        }
+        let bound: Vec<Vec<u64>> = std::thread::scope(|s| {
+            let threads: Vec<_> = recorders
+                .iter()
+                .map(|r| {
+                    let scene = &scene;
+                    s.spawn(move || {
+                        BOUND.take();
+                        for at in 0..LISTS {
+                            r.record(scene, frame, at);
+                        }
+                        BOUND.take()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|t| t.join().unwrap()).collect()
+        });
+        let all: Vec<This> = recorders.iter().flat_map(|r| r.lists.iter().map(|l| l[1].0)).collect();
+        let (taken, order) = detach(&all);
+        host.execute_late(taken, order, crate::queues::GRAPHICS, [0; 2]);
+        // What the title named, in the order it named it.
+        for (number, bound) in bound.iter().enumerate() {
+            assert_eq!(bound.len(), LISTS * DRAWS * PARTS.len());
+            let named = (0..LISTS * DRAWS).flat_map(|draw| {
+                let mesh = scene.geometry + (number * LISTS * DRAWS + draw) * 11 % MESHES * MESH;
+                PARTS.map(|(offset, len)| (mesh + offset, len))
+            });
+            for (&gpu, (at, len)) in bound.iter().zip(named) {
+                let copy = crate::shadow::find(at as u64, len as u64).expect("a copy");
+                assert_eq!(gpu, copy.gpu(at as u64), "frame {frame}: {at:#x} is bound at its copy");
+                if looked_at % 7 == 0 {
+                    // SAFETY: a live buffer the processor maps, read where the copy has the ask's bytes;
+                    // the title's memory, which nothing writes now.
+                    unsafe {
+                        let mut data = std::ptr::null_mut();
+                        copy.buffer.Map(0, None, Some(&mut data)).expect("a copy the processor reads");
+                        let here = copy.gpu(at as u64) - copy.buffer.GetGPUVirtualAddress();
+                        let copied = std::slice::from_raw_parts(data.cast::<u8>().add(here as usize), len);
+                        let wrote = std::slice::from_raw_parts(at as *const u8, len);
+                        assert!(copied == wrote, "frame {frame}: {at:#x}+{len:#x} is not as the title wrote it");
+                        copy.buffer.Unmap(0, None);
+                    }
+                }
+                looked_at += 1;
+            }
+        }
+        crate::frame::next();
+    }
+    assert!(looked_at > 80_000);
+    let calls: Vec<String> = CALLS
+        .iter()
+        .enumerate()
+        .map(|(n, c)| (n, c.load(Relaxed)))
+        .filter(|c| c.1 > 0)
+        .map(|(n, c)| format!("{n}: {c}"))
+        .collect();
+    eprintln!("COMMANDS {}", calls.join(", "));
 }
