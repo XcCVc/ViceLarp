@@ -1,3 +1,9 @@
 place none-free HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600
 cgu1 none-free HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600
 cgu1 none-paced HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_PACE=12500
+tenth tenth-free HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=690:100
+tenth tenth-paced HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=690:100 HEAVY_PACE=12500
+title300 title300-free HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61
+title300 title300-paced HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61 HEAVY_PACE=12500
+title1000 title1000-free HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61
+title1000 title1000-paced HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61 HEAVY_PACE=12500
