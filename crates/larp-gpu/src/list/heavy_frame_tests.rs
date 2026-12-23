@@ -62,6 +62,12 @@ const TABLE: usize = 5;
 /// Frames before a table's slots are written again.
 const RING: usize = 3;
 const FRAMES: usize = if cfg!(debug_assertions) { 6 } else { 600 };
+
+/// [`FRAMES`], or `HEAVY_FRAMES`.
+fn frames_measured() -> usize {
+    std::env::var("HEAVY_FRAMES").ok().and_then(|n| n.parse().ok()).unwrap_or(FRAMES)
+}
+
 const WARM: usize = if cfg!(debug_assertions) { 3 } else { 40 };
 
 /// What a declared shader write covers, and how far apart two of them lie.
@@ -468,6 +474,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     // `HEAVY_PACE`: microseconds from one frame's start to the next's, as a display's or a limiter's.
     let pace = std::env::var("HEAVY_PACE").ok().and_then(|p| p.parse().ok()).map(std::time::Duration::from_micros);
     let streaming = [registered, made];
+    let measured = frames_measured();
     // With shader writes the card takes its time with a frame (`HEAVY_CARD`, milliseconds from its
     // submission on), so that flights are in the air when the next ones are sent.
     let card = std::env::var("HEAVY_CARD").ok().and_then(|c| c.parse().ok()).unwrap_or(20);
@@ -525,7 +532,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
             }
         });
         let mut next = Instant::now();
-        for n in 0..FRAMES + WARM {
+        for n in 0..measured + WARM {
             if n == WARM {
                 // (With LARP_CARD_TIMES: what the frames before put into its lines.)
                 crate::submitzones::report(1.0);
@@ -579,8 +586,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     });
     // SAFETY: a plain query.
     unsafe { host.device.GetDeviceRemovedReason() }.expect("the device");
-    crate::submitzones::report(FRAMES as f64);
-    crate::submitzones::texture_report(FRAMES as f64);
+    crate::submitzones::report(measured as f64);
+    crate::submitzones::texture_report(measured as f64);
     eprintln!("HEAVY {kind} | microseconds:            median       p99      most");
     eprintln!("HEAVY {kind} | the whole frame      {}", whole.say());
     eprintln!("HEAVY {kind} | recorded and sent    {}", drawn.say());
