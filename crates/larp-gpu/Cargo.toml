@@ -45,6 +45,7 @@ syn = { version = "2", features = ["full"] }
 [dev-dependencies]
 larp-shader = { workspace = true, features = ["host"] }
 loom = "0.7"
+mimalloc.workspace = true
 # Turns `test-shim` on for this crate's tests and for nothing else.
 larp-gpu = { path = ".", features = ["test-shim"] }
 

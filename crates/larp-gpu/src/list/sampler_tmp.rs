@@ -10,6 +10,7 @@ struct Context([u8; 1232]);
 
 unsafe extern "system" {
     fn GetCurrentThread() -> *mut c_void;
+    fn QueryThreadCycleTime(h: *mut c_void, n: *mut u64) -> i32;
     fn GetCurrentProcess() -> *mut c_void;
     fn DuplicateHandle(a: *mut c_void, h: *mut c_void, b: *mut c_void, out: *mut *mut c_void, access: u32, inherit: i32, options: u32) -> i32;
     fn SuspendThread(h: *mut c_void) -> u32;
@@ -70,13 +71,62 @@ unsafe extern "system" {
 }
 
 const DEPTH: usize = 28;
-type Sample = (&'static str, std::time::Instant, [u64; DEPTH]);
-/// When something took long: what all threads did then is written once more, as "slow-" theirs.
-static SLOW: Mutex<Vec<(std::time::Instant, std::time::Instant)>> = Mutex::new(Vec::new());
+type Sample = (&'static str, std::time::Instant, [u64; DEPTH], usize);
+/// (what, the thread's handle in [`THREADS`], from, to, the thread's cycles in it).
+type Span = (&'static str, usize, std::time::Instant, std::time::Instant, u64);
+/// What took long.
+static SLOW: Mutex<Vec<Span>> = Mutex::new(Vec::new());
 
-pub(super) fn slow(from: std::time::Instant) {
-    SLOW.lock().unwrap().push((from, std::time::Instant::now()));
+thread_local! {
+    static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
+
+fn cycles() -> u64 {
+    let mut n = 0;
+    // SAFETY: a plain query.
+    unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) };
+    n
+}
+
+/// `f`, noted with what all threads did in it if it takes `most` microseconds.
+pub(super) fn span<T>(what: &'static str, most: u128, f: impl FnOnce() -> T) -> T {
+    let (from, before) = (std::time::Instant::now(), cycles());
+    let t = f();
+    let to = std::time::Instant::now();
+    if (to - from).as_micros() >= most {
+        SLOW.lock().unwrap().push((what, MINE.get(), from, to, cycles() - before));
+    }
+    t
+}
+
+/// The export of `module` at or before `rva`.
+fn export(module: u64, rva: u32) -> Option<String> {
+    static KNOWN: Mutex<Vec<(u64, Vec<(u32, String)>)>> = Mutex::new(Vec::new());
+    let mut known = KNOWN.lock().unwrap();
+    if !known.iter().any(|k| k.0 == module) {
+        // SAFETY: a loaded image's own headers and table of exports.
+        let list = unsafe {
+            let at = |rva: u32| (module + u64::from(rva)) as *const u32;
+            let pe = *at(0x3C);
+            let table = *at(pe + 0x88);
+            let mut list = Vec::new();
+            if table != 0 {
+                let (n, functions, names, places) = (*at(table + 24), *at(table + 28), *at(table + 32), *at(table + 36));
+                for i in 0..n {
+                    let place = *at(places).cast::<u16>().add(i as usize);
+                    let name = std::ffi::CStr::from_ptr(at(*at(names).add(i as usize)).cast());
+                    list.push((*at(functions).add(usize::from(place)), name.to_string_lossy().into_owned()));
+                }
+            }
+            list.sort();
+            list
+        };
+        known.push((module, list));
+    }
+    let list = &known.iter().find(|k| k.0 == module)?.1;
+    list[..list.partition_point(|e| e.0 <= rva)].last().map(|e| e.1.clone())
+}
+
 static THREADS: Mutex<Vec<(usize, &'static str)>> = Mutex::new(Vec::new());
 /// Only while a thread does what is measured.
 pub(super) static ON: AtomicBool = AtomicBool::new(false);
@@ -91,6 +141,7 @@ pub(super) fn this_thread(what: &'static str) {
     // SAFETY: plain calls.
     unsafe { DuplicateHandle(GetCurrentProcess(), GetCurrentThread(), GetCurrentProcess(), &mut h, 0, 0, 2) };
     THREADS.lock().unwrap().push((h as usize, what));
+    MINE.set(h as usize);
 }
 
 pub(super) fn start() -> std::thread::JoinHandle<Vec<Sample>> {
@@ -112,7 +163,7 @@ pub(super) fn start() -> std::thread::JoinHandle<Vec<Sample>> {
             }
             let threads = THREADS.lock().unwrap();
             for &(h, what) in threads.iter() {
-                all.push((what, std::time::Instant::now(), [0; DEPTH]));
+                all.push((what, std::time::Instant::now(), [0; DEPTH], h));
                 let out = &mut all.last_mut().unwrap().2;
                 let mut c = Context([0; 1232]);
                 // SAFETY: a stopped thread's registers and stack, read without allocating.
@@ -160,15 +211,10 @@ pub(super) fn stop(sampler: std::thread::JoinHandle<Vec<Sample>>, name: &str) {
     // SAFETY: a plain call.
     let own = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
     let mut known = std::collections::HashMap::<u64, String>::new();
-    let slow = std::mem::take(&mut *SLOW.lock().unwrap());
-    eprintln!("SLOW {name} {}", slow.len());
-    let again = all.iter().filter(|s| slow.iter().any(|w| w.0 <= s.1 && s.1 <= w.1)).map(|s| ("slow-", s));
-    for (before, (what, _, frames)) in all.iter().filter(|s| !s.0.starts_with('~')).map(|s| ("", s)).chain(again) {
-        write!(out, "{before}{what}").unwrap();
-        for (i, &pc) in frames.iter().take_while(|p| **p != 0).enumerate() {
-            // A caller's frame is the instruction before its return address.
-            let pc = if i == 0 { pc } else { pc - 1 };
-            let said = known.entry(pc).or_insert_with(|| {
+    let mut say = |pc: u64| {
+        known
+            .entry(pc)
+            .or_insert_with(|| {
                 let mut m = std::ptr::null_mut();
                 // SAFETY: plain calls.
                 unsafe {
@@ -181,12 +227,31 @@ pub(super) fn stop(sampler: std::thread::JoinHandle<Vec<Sample>>, name: &str) {
                     let mut path = [0u16; 260];
                     let n = GetModuleFileNameW(m, path.as_mut_ptr(), 260) as usize;
                     let path = String::from_utf16_lossy(&path[..n]);
-                    format!("{}+{:x}", path.rsplit('\\').next().unwrap(), pc - m as u64)
+                    let name = export(m as u64, (pc - m as u64) as u32).unwrap_or_default();
+                    format!("{}!{name}+{:x}", path.rsplit('\\').next().unwrap(), pc - m as u64)
                 }
-            });
-            write!(out, " {said}").unwrap();
+            })
+            .clone()
+    };
+    let mut line = |out: &mut dyn Write, before: &str, s: &Sample| {
+        write!(out, "{before}{}", s.0).unwrap();
+        for (i, &pc) in s.2.iter().take_while(|p| **p != 0).enumerate() {
+            // A caller's frame is the instruction before its return address.
+            write!(out, " {}", say(if i == 0 { pc } else { pc - 1 })).unwrap();
         }
         writeln!(out).unwrap();
+    };
+    for s in all.iter().filter(|s| !s.0.starts_with('~')) {
+        line(&mut out, "", s);
+    }
+    let mut slow = std::mem::take(&mut *SLOW.lock().unwrap());
+    eprintln!("SLOW {name} {}", slow.len());
+    slow.sort_by_key(|s| std::cmp::Reverse(s.3 - s.2));
+    for (i, (what, h, from, to, cycles)) in slow.iter().take(60).enumerate() {
+        writeln!(out, "@span {i} {what} {} {}", (*to - *from).as_micros(), cycles / 1000).unwrap();
+        for s in all.iter().filter(|s| *from <= s.1 && s.1 <= *to) {
+            line(&mut out, if s.3 == *h { "@own-" } else { "@" }, s);
+        }
     }
     eprintln!("SAMPLES {name} {}", all.len());
 }

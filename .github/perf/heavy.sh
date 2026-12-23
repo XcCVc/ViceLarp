@@ -10,7 +10,10 @@ mapfile -t wanted < <(tr -d '\r' < ../perf/compare.txt | grep -v '^#')
 for w in "${wanted[@]}"; do
   read -r name ref <<< "$w"
   [ "$ref" = HEAD ] && ref=$here
-  git checkout -q --force "$ref" || exit 1
+  # The tests are this commit's for all: only the product's files are that commit's.
+  git checkout -q --force "$here"
+  git checkout -q "$ref" -- $(tr -d '\r' < ../perf/product.txt) || exit 1
+  find crates/larp-gpu/src -name '*.rs' -exec touch {} +
   for p in $(tr -d '\r' < ../perf/names-now.txt | cut -d' ' -f1 | sort -u); do
     at=$(date +%s)
     cargo test --locked --release -p "$p" --lib --no-run > "build-$name-$p.txt" 2>&1 || { grep -A12 '^error' "build-$name-$p.txt"; exit 1; }
@@ -19,7 +22,7 @@ for w in "${wanted[@]}"; do
     echo "BUILD $name $p $(($(date +%s) - at)) s"
   done
 done
-git checkout -q --force "$here"
+git reset -q --hard "$here"
 mkdir -p runs
 for ((r = 0; r < rounds; r++)); do
   while read -r p test; do
@@ -38,7 +41,9 @@ if [ -f ../perf/profile ]; then
     read -r name _ <<< "$w"
     exe=$(ls exes/$name/larp-gpu/*.exe)
     PERF_SAMPLE=1 timeout 400 "$exe" --ignored --nocapture --test-threads=1 "$(tr -d '\r' < ../perf/profile)" < /dev/null > "runs/profiled.$name.txt" 2>&1
+    rm -f spans-*
     for s in stacks-*.txt; do python ../perf/profile.py "$exe" "$s" > "runs/profile.$name.${s#stacks-}"; done
+    for s in spans-*.txt; do mv $s "runs/spans.$name.${s#spans-}"; done; rm -f stacks-*
   done
 fi
 tail -n +1 runs/* | head -c 400000

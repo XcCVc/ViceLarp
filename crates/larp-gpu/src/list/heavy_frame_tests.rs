@@ -1,6 +1,6 @@
 //! What the layer's own code costs the title's threads in a heavy frame: thousands of draws with
 //! changing materials recorded through the title's list functions on several threads at once,
-//! while another thread streams, letting title buffers go, registering new ones and making
+//! while another thread streams, letting title buffers go, registering new ones and placing
 //! textures that the materials name from then on. A measurement, run by hand:
 //!
 //! `cargo test --release -p larp-gpu heavy_frame -- --ignored --nocapture`
@@ -29,6 +29,10 @@ use crate::pipeline::host::meshemu::test_support::drawing_pipeline;
 #[path = "sampler_tmp.rs"]
 mod sampler;
 
+/// The program's allocator, for figures that are the program's.
+#[global_allocator]
+static HEAP: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 const RECORDERS: usize = 3;
 const LISTS: usize = 8;
 const DRAWS: usize = 300;
@@ -45,11 +49,13 @@ const BUFFER: usize = 32 << 10;
 const STREAMED: usize = 48;
 const NEW_TEXTURES: usize = 16;
 const TEXTURES: usize = 1024;
+/// The title's memory of a texture: 256x256 of a block-compressed format, one level.
+const TEXTURE: usize = 64 << 10;
 /// A material's table: four textures and a constant buffer.
 const TABLE: usize = 5;
 /// Frames before a table's slots are written again.
 const RING: usize = 3;
-const FRAMES: usize = if cfg!(debug_assertions) { 6 } else { 240 };
+const FRAMES: usize = if cfg!(debug_assertions) { 6 } else { 600 };
 const WARM: usize = if cfg!(debug_assertions) { 3 } else { 40 };
 
 /// Root parameters of the title's.
@@ -155,6 +161,27 @@ fn texture() -> IUnknown {
     committed(&desc, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)
 }
 
+/// Writes the title's view of a texture it placed at `address`, at the slot `handle`; `turn`: which
+/// of the textures that lie there one after the other.
+fn place(address: usize, turn: usize, handle: u64) {
+    // (The block format, or its sRGB twin: another texture to the layer than the one before it.)
+    let format = 98 + turn as u32 % 2;
+    let resource = [3, 0, 0, 0, 256, 0, 256, 1 << 16 | 1, format, 1, 0, 0, 0, 0];
+    let mut view = [format, 4, 0x1688, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0];
+    (view[10], view[11]) = (address as u32, (address as u64 >> 32) as u32);
+    crate::descriptor::create_placed_srv(std::ptr::null(), &resource, &view, handle);
+}
+
+/// What the streaming thread does in a frame.
+#[derive(Clone, Copy, PartialEq)]
+enum Streams {
+    Nothing,
+    /// Buffers and textures placed in the title's memory.
+    Placed,
+    /// Buffers and texture objects, each with memory of its own.
+    Objects,
+}
+
 struct Scene {
     pipelines: Vec<Title>,
     heap: Title,
@@ -162,6 +189,8 @@ struct Scene {
     /// The title's own views, which the fills copy: the textures', then one of constants a buffer.
     views: u64,
     geometry: usize,
+    /// The placed textures' memory.
+    texels: usize,
     /// What the title writes a draw's constants into, frame by frame in turn.
     constants: usize,
     layout: u64,
@@ -312,7 +341,7 @@ impl Times {
 }
 
 /// Another texture and other buffers in place of some there are, as the title's streaming does.
-fn stream(scene: &Scene, frame: usize, textures: &mut Textures, times: &[Times; 2]) {
+fn stream(scene: &Scene, frame: usize, streams: Streams, textures: &mut Textures, times: &[Times; 2]) {
     for i in 0..STREAMED {
         let buffer = scene.geometry + (BUFFERS + (frame * STREAMED + i) * 13 % BUFFERS_AWAY) * BUFFER;
         times[0].time(|| {
@@ -321,11 +350,16 @@ fn stream(scene: &Scene, frame: usize, textures: &mut Textures, times: &[Times; 
         });
     }
     for i in 0..NEW_TEXTURES {
-        let at = (frame * NEW_TEXTURES + i) * 37 % TEXTURES;
+        let n = frame * NEW_TEXTURES + i;
+        let at = n * 37 % TEXTURES;
+        let handle = scene.views + 32 * at as u64;
         times[1].time(|| {
+            if streams == Streams::Placed {
+                place(scene.texels + at * TEXTURE, 1 + n / TEXTURES, handle);
+                return;
+            }
             let new = texture();
-            let raw: This = new.as_raw().cast_const().cast();
-            crate::descriptor::create_srv(std::ptr::null(), raw, std::ptr::null(), scene.views + 32 * at as u64);
+            crate::descriptor::create_srv(std::ptr::null(), new.as_raw().cast_const().cast(), std::ptr::null(), handle);
             textures.1.push_back((frame, textures.0[at].replace(new)));
         });
     }
@@ -334,14 +368,18 @@ fn stream(scene: &Scene, frame: usize, textures: &mut Textures, times: &[Times; 
     }
 }
 
-fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: bool) {
+fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: Streams) {
     let (begin, end) = (Barrier::new(RECORDERS + 2), Barrier::new(RECORDERS + 2));
     let over = AtomicBool::new(false);
     let frame = AtomicU64::new(0);
     let recorders: Vec<Recorder> = (0..RECORDERS).map(Recorder::new).collect();
     let [lists, frames, sent, registered, made]: [Times; 5] = Default::default();
     let streaming = [registered, made];
-    let kind = if streams { "streaming" } else { "standing " };
+    let kind = match streams {
+        Streams::Nothing => "standing ",
+        Streams::Placed => "streaming",
+        Streams::Objects => "objects  ",
+    };
     let sampling = sampler::wanted().then(sampler::start);
     std::thread::scope(|s| {
         sampler::this_thread("submitter");
@@ -360,11 +398,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: b
                             if n < WARM {
                                 r.record(scene, n, at);
                             } else {
-                                let from = Instant::now();
-                                lists.time(|| r.record(scene, n, at));
-                                if from.elapsed().as_millis() >= 8 {
-                                    sampler::slow(from);
-                                }
+                                sampler::span("list", 2500, || lists.time(|| r.record(scene, n, at)));
                             }
                         }
                     };
@@ -382,8 +416,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: b
                 if over2.load(Relaxed) {
                     return;
                 }
-                if streams {
-                    stream(scene, frame2.load(Relaxed) as usize, textures, streaming2);
+                if streams != Streams::Nothing {
+                    stream(scene, frame2.load(Relaxed) as usize, streams, textures, streaming2);
                 }
                 end2.wait();
             }
@@ -398,11 +432,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: b
                 let (taken, order) = detach(&all);
                 host.execute_late(taken, order, crate::queues::GRAPHICS, [0; 2]);
             };
-            let from = Instant::now();
-            if n < WARM { submit() } else { sent.time(submit) }
-            if n >= WARM && from.elapsed().as_millis() >= 12 {
-                sampler::slow(from);
-            }
+            if n < WARM { submit() } else { sampler::span("submission", 6000, || sent.time(submit)) }
             crate::frame::next();
         }
         over.store(true, Relaxed);
@@ -456,6 +486,8 @@ fn time_heavy_frame() {
         eprintln!("skipped: no D3D12 device");
         return;
     };
+    // (It keeps the clock the layer's notes read, as in the program.)
+    crate::stall::start();
     let tables = RING * RECORDERS * LISTS * DRAWS.div_ceil(SAME_MATERIAL);
     let (heap, start) = view_heap((tables * TABLE) as u32, true);
     let (_views, views) = view_heap((TEXTURES + BUFFERS) as u32, false);
@@ -469,17 +501,11 @@ fn time_heavy_frame() {
         let desc = [at as u32, (at as u64 >> 32) as u32, 256, 0];
         crate::descriptor::create_cbv(std::ptr::null(), &desc, views + 32 * (TEXTURES + i) as u64);
     }
-    let mut textures = Textures(
-        (0..TEXTURES)
-            .map(|i| {
-                let new = texture();
-                let raw: This = new.as_raw().cast_const().cast();
-                crate::descriptor::create_srv(std::ptr::null(), raw, std::ptr::null(), views + 32 * i as u64);
-                Some(new)
-            })
-            .collect(),
-        Default::default(),
-    );
+    let texels = title_view(TEXTURES * TEXTURE);
+    for i in 0..TEXTURES {
+        place(texels + i * TEXTURE, 0, views + 32 * i as u64);
+    }
+    let mut textures = Textures((0..TEXTURES).map(|_| None).collect(), Default::default());
     // In the write-combined heap, as the arguments of its reservation say: what a title writes for
     // each draw.
     let bytes = RING * RECORDERS * LISTS * DRAWS * 256;
@@ -492,13 +518,14 @@ fn time_heavy_frame() {
         tables: start,
         views,
         geometry,
+        texels,
         constants,
         layout: std::ptr::from_ref(layout()) as u64,
         target_view: target.handle(),
     };
     eprintln!("HEAVY {} draws a frame on {RECORDERS} threads", RECORDERS * LISTS * DRAWS);
     quiet(host.device.as_raw(), VIEWING);
-    for streams in [false, true] {
+    for streams in [Streams::Nothing, Streams::Placed, Streams::Objects] {
         heavy(host, &scene, &mut textures, streams);
     }
     drop(target);
