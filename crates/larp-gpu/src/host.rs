@@ -9984,6 +9984,12 @@ fn plan_card_order(runs: &[&HostList]) {
 /// its flights have landed (`Planned::Wait`); whether a copy or a refresh
 /// was taken off (the submission may then be blocked).
 fn recheck_plan() -> bool {
+    #[cfg(test)]
+    if PLANNED.with(|p| !p.borrow().is_empty())
+        && let Some(then) = AROUND_RECHECK.with(|h| h[0].take())
+    {
+        then();
+    }
     // Whether the source piece `[a, a + n)` of `w` still holds bytes the
     // title changed after the copy took them (`kind`: 0 a copy, 1 a
     // refresh, 2 a fill; counted in `RECHECK`).
@@ -9994,7 +10000,7 @@ fn recheck_plan() -> bool {
         RECHECK[kind * 3 + why].fetch_add(1, Ordering::Relaxed);
         true
     };
-    PLANNED.with(|p| {
+    let taken_off = PLANNED.with(|p| {
         let mut p = p.borrow_mut();
         let before = p.len();
         let mut waits = Vec::new();
@@ -10017,7 +10023,28 @@ fn recheck_plan() -> bool {
         CARD_ORDER[6].fetch_add(dropped as u64, Ordering::Relaxed);
         p.extend(waits);
         before > p.len()
-    })
+    });
+    #[cfg(test)]
+    if taken_off && let Some(then) = AROUND_RECHECK.with(|h| h[1].take()) {
+        then();
+    }
+    taken_off
+}
+
+#[cfg(test)]
+thread_local! {
+    /// For tests: done once by this thread's next submission with steps on
+    /// its plan, before [`recheck_plan`] looks at them, and by its next that
+    /// takes a copy or a refresh off it, right after.
+    pub(crate) static AROUND_RECHECK: [std::cell::Cell<Option<Box<dyn FnOnce()>>>; 2] =
+        const { [const { std::cell::Cell::new(None) }; 2] };
+}
+
+/// For tests: whether the line of flights still says that one writes
+/// title memory in `[at, at + len)`.
+#[cfg(test)]
+pub(crate) fn in_the_air(at: usize, len: usize) -> bool {
+    touches(&line().written, at, at + len)
 }
 
 /// Diagnostics: a title buffer copy whose bytes flights write, said for
@@ -14954,19 +14981,26 @@ impl Host {
                 // Steps planned for the card whose source the title wrote under
                 // the flights' writes: off the plan, and if that blocks the
                 // submission now, the wait it would have had before its steps
-                // (only for the flights that write what it reads), and the
-                // asking again (the landing wrote title memory).
-                if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
-                    let settling = std::time::Instant::now();
-                    {
-                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| {
-                            blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
-                        });
+                // (only for the flights that write what it reads). Then the
+                // asking again: the landing wrote title memory. Also where
+                // nothing blocks: those flights landed since the asking, and
+                // a refresh taken off the plan would miss what they wrote in
+                // pages the title did not write.
+                if late && recheck_plan() {
+                    if late_blocked(runs) == Some(WHY_READ) {
+                        let settling = std::time::Instant::now();
+                        {
+                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+                            relay_wait(WHY_READ, |line| {
+                                blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
+                            });
+                        }
+                        let waited = settling.elapsed();
+                        CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                        settled += waited;
+                    } else {
+                        crate::submitzones::asked_again();
                     }
-                    let waited = settling.elapsed();
-                    CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
-                    settled += waited;
                     crate::watch::ask_once(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders

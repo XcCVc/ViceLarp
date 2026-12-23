@@ -3248,6 +3248,14 @@ impl Shadow {
         })
     }
 
+    /// The copy's `len` bytes at `address`, of one the processor maps.
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self, address: u64, len: usize) -> Vec<u8> {
+        assert!(!self.data.is_null() && address >= self.start && address + len as u64 <= self.start + self.len);
+        // SAFETY: inside the copy's mapping; nothing writes it now.
+        unsafe { std::slice::from_raw_parts(self.data.add((address - self.start) as usize), len) }.to_vec()
+    }
+
     /// Where [`Shadow::stale_why`] says yes: puts the bytes the
     /// title changed into the copy, in the ranges shaders may be writing,
     /// and only those bytes, so that what the shaders write beside them

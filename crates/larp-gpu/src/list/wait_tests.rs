@@ -639,3 +639,136 @@ fn the_titles_submissions_are_timed_by_stage() {
         assert!(line.contains("no snapshot 0 times, 0.00 (0.00)"), "{line}");
     });
 }
+
+/// A page of the write watch.
+const PAGE: u64 = 1 << 16;
+/// What the card writes in the tests below, and what the title does.
+const CARD: u32 = 0x1234_5678;
+const TITLE: u32 = 0x5566_7788;
+
+/// Title memory of the test's own, for the rest of its process, whose writes the kernel notes, with
+/// a buffer over all of it.
+fn watched_memory(bytes: u64) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    // SAFETY: no memory of anyone else's.
+    let at = unsafe { VirtualAlloc(null(), bytes as usize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+    assert!(!at.is_null());
+    crate::shadow::register(at as usize, at as u64, bytes);
+    at as u64
+}
+
+/// The title writes its word at `at`.
+fn title_writes(at: u64) {
+    // SAFETY: a word of the memory of one of these tests.
+    unsafe { (at as *mut u32).write_volatile(TITLE) };
+}
+
+/// Submits a list told to write `len` bytes of `copy` at `at`, which writes the card's word at each
+/// of `words`, behind a gate of its own.
+fn card_writes(
+    host: &'static Host,
+    queue: &GuestObject,
+    copy: &std::sync::Arc<crate::shadow::Shadow>,
+    (at, len): (u64, u64),
+    words: &[u64],
+) -> QueueGate {
+    use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList2, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER};
+    use windows::core::Interface;
+
+    let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
+    let next = list(DIRECT, false);
+    let to = crate::list::host_list(next.0).expect("a host list");
+    copy.refresh(to, at, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
+    copy.gpu_writes(to, at, len);
+    let to: ID3D12GraphicsCommandList2 = to.list.cast().expect("a list that writes numbers");
+    let numbers: Vec<_> =
+        words.iter().map(|&at| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: copy.gpu(at), Value: CARD }).collect();
+    // SAFETY: a recording list; the numbers lie in the copy's buffer.
+    unsafe { to.WriteBufferImmediate(numbers.len() as u32, numbers.as_ptr(), None) };
+    submit(queue, &next);
+    gate
+}
+
+/// Submits a list that reads `len` bytes of each of `copies` at an address.
+fn card_reads(queue: &GuestObject, copies: &[(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)]) {
+    let next = list(DIRECT, false);
+    let to = crate::list::host_list(next.0).expect("a host list");
+    for &(copy, at, len) in copies {
+        copy.refresh(to, at, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
+    }
+    submit(queue, &next);
+}
+
+/// Waits for `there`; whether it came.
+fn comes(there: impl Fn() -> bool) -> bool {
+    let until = Instant::now() + TIMEOUT;
+    while !there() && Instant::now() < until {
+        sleep(Duration::from_millis(1));
+    }
+    there()
+}
+
+/// The words `copy` holds at `at`.
+fn held<const N: usize>(copy: &crate::shadow::Shadow, at: [u64; N]) -> [u32; N] {
+    at.map(|at| u32::from_ne_bytes(copy.held_for_test(at, 4).try_into().unwrap()))
+}
+
+/// Four pages of title memory with two copies: one of a buffer over the first three, which shaders
+/// write, and one of a buffer over all, which they read. Both hold the memory as it is now.
+fn two_copies(queue: &GuestObject) -> (u64, [std::sync::Arc<crate::shadow::Shadow>; 2]) {
+    let at = watched_memory(4 * PAGE);
+    crate::shadow::register(at as usize + 1, at, 3 * PAGE);
+    let copies = [3, 4].map(|pages| crate::shadow::find(at, pages * PAGE).expect("a copy of the buffer"));
+    let [written, read] = &copies;
+    assert!(!std::sync::Arc::ptr_eq(written, read), "two copies of the memory");
+    assert!(!written.carded() && !read.carded(), "copies the processor maps");
+    card_reads(queue, &[(written, at, 3 * PAGE), (read, at, 4 * PAGE)]);
+    (at, copies)
+}
+
+/// A flight writes two pages through one copy of title memory, and the title a word in the first of
+/// them. The next submission reads both through another copy, which its plan has the card fill from
+/// the first copy. The flight lands before (0) or after (1) the plan is looked through again
+/// (`crate::host::AROUND_RECHECK`). What the reader holds then: the title's word, and the card's in
+/// both pages; `again` is what the timed line says of second askings.
+fn read_through_another_copy(name: &str, moment: usize, again: &str) {
+    crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_CARD_TIMES", "1")], || {
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        println!("D3D12 adapter: {}", adapter_name(host));
+        assert!(late(), "test requires deferred submissions");
+        assert!(host.card_ready(), "test requires the card's own copies between buffers");
+        let queue = queue(DIRECT);
+        let (at, [written, read]) = two_copies(&queue);
+        let words = [at, at + 1024, at + PAGE + 1024];
+        let flight = card_writes(host, &queue, &written, (at, 2 * PAGE), &words[1..]);
+        title_writes(at);
+        let landed = std::rc::Rc::new(std::cell::Cell::new(false));
+        let seen = landed.clone();
+        crate::host::AROUND_RECHECK.with(|h| {
+            h[moment].set(Some(Box::new(move || {
+                drop(flight);
+                seen.set(comes(|| !crate::host::in_the_air(at as usize, 2 * PAGE as usize)));
+            })));
+        });
+        card_reads(&queue, &[(&read, at, 2 * PAGE)]);
+        assert!(landed.get(), "the flight did not land where this test needs it");
+        assert!(comes(|| written.pending_ranges() + read.pending_ranges() == 0));
+        let line = crate::submitzones::by_stage(1.0);
+        println!("{line}");
+        assert_eq!(held(&read, words), [TITLE, CARD, CARD]);
+        assert!(line.contains(again), "{line}");
+    });
+}
+
+/// The flight lands after the title's word took the card's copy off the plan: nothing blocks the
+/// submission any more, and the reader's refresh is told of the page only the card wrote.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_flight_that_lands_under_a_dropped_plan_is_read_whole() {
+    let name = "a_flight_that_lands_under_a_dropped_plan_is_read_whole";
+    read_through_another_copy(name, 1, "taken off the card's plan 1 times");
+}

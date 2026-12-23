@@ -186,6 +186,19 @@ pub(crate) fn merge_settled(why: usize, waited: std::time::Duration) {
     ns.add(waited, waited);
 }
 
+/// With `LARP_CARD_TIMES`: since the last line, the submissions that asked the
+/// write watch again because the flights had landed that wrote the source of
+/// a step taken off the card's plan (`crate::host`'s `recheck_plan`).
+static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
+
+/// In a submission that is timed (`LARP_CARD_TIMES`): counts it in
+/// [`ASKED_AGAIN`].
+pub(crate) fn asked_again() {
+    if TIMED.with(|t| t.get()).is_some() {
+        ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// Submissions timed since the last line.
 static TIMED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
 
@@ -312,9 +325,9 @@ fn stage_words(i: usize) -> &'static str {
 
 /// The CPU time the submissions took since the last line, over the `frames`
 /// presented since: by stage, the heaviest first, each with the most in one
-/// submission; what preparing them looked through ([`Looked`]); and their
+/// submission; what preparing them looked through ([`Looked`]); their
 /// settles for title bytes ([`MERGE_SETTLED`]), each reason's longest beside
-/// its milliseconds a frame.
+/// its milliseconds a frame; and [`ASKED_AGAIN`].
 pub(crate) fn by_stage(frames: f64) -> String {
     let ns: [(u64, u64); STAGES] = std::array::from_fn(|i| STAGE_NS[i].take());
     let count = TIMED_SUBMISSIONS.swap(0, Ordering::Relaxed);
@@ -350,13 +363,15 @@ pub(crate) fn by_stage(frames: f64) -> String {
         .collect();
     format!(
         "{:.2} in all, {:.1} submissions a frame; {}; prepared in {:.1} groups of lists a frame, each against \
-         on average (at most): {}; flights settled for the title's bytes under shader writes: {}",
+         on average (at most): {}; flights settled for the title's bytes under shader writes: {}; the write watch \
+         asked again for flights landed under a step taken off the card's plan {} times",
         total as f64 / 1e6 / frames,
         count as f64 / frames,
         parts.join(", "),
         groups as f64 / frames,
         looked.join(", "),
-        settled.join(", ")
+        settled.join(", "),
+        ASKED_AGAIN.swap(0, Ordering::Relaxed)
     )
 }
 
