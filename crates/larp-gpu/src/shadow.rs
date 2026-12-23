@@ -3248,6 +3248,14 @@ impl Shadow {
         })
     }
 
+    /// The copy's `len` bytes at `address`, of one the processor maps.
+    #[cfg(test)]
+    pub(crate) fn held_for_test(&self, address: u64, len: usize) -> Vec<u8> {
+        assert!(!self.data.is_null() && address >= self.start && address + len as u64 <= self.start + self.len);
+        // SAFETY: inside the copy's mapping; nothing writes it now.
+        unsafe { std::slice::from_raw_parts(self.data.add((address - self.start) as usize), len) }.to_vec()
+    }
+
     /// Where [`Shadow::stale_why`] says yes: puts the bytes the
     /// title changed into the copy, in the ranges shaders may be writing,
     /// and only those bytes, so that what the shaders write beside them
@@ -3353,6 +3361,24 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
+                        // The flights that wrote the copy landed since
+                        // `busy` was taken. A landing puts what the card
+                        // changed into title memory first (`relay_merge`),
+                        // then takes the ranges out of `pending`, and with
+                        // the last one drops the snapshot under the same
+                        // hold of that lock (`copy_back_done`). So title
+                        // memory has the card's bytes and the title's, the
+                        // copy has the card's, and the range is open: the
+                        // refresh that follows takes the page whole, by the
+                        // journal's note that brought us here. Only the
+                        // submitting thread, here now, declares a range
+                        // again. Settling for it would wait for every
+                        // flight in the air.
+                        drop(before);
+                        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if !pending.iter().any(|r| r.0 < e && r.1 > a && !pending.closed(r)) {
+                            break;
+                        }
                         return Some(2);
                     };
                     // SAFETY: the snapshot's allocation holds the copy's

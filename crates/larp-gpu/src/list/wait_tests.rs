@@ -639,3 +639,105 @@ fn the_titles_submissions_are_timed_by_stage() {
         assert!(line.contains("no snapshot 0 times, 0.00 (0.00)"), "{line}");
     });
 }
+
+/// Title memory of the test's own, for the rest of its process, whose writes the kernel notes.
+fn watched_memory(bytes: usize) -> u64 {
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+    // SAFETY: no memory of anyone else's.
+    let at = unsafe { VirtualAlloc(null(), bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+    assert!(!at.is_null());
+    crate::shadow::register(at as usize, at as u64, bytes as u64);
+    at as u64
+}
+
+/// Bytes of a buffer in a page of 64 KiB that a flight's shaders are told to write.
+const WRITTEN: u64 = 4096;
+
+/// Submits a list told to write `[at, at + WRITTEN)` of `copy`, which writes `value` at 1,024 bytes
+/// into it, behind a gate of its own.
+fn card_writes(host: &'static Host, queue: &GuestObject, copy: &std::sync::Arc<crate::shadow::Shadow>, at: u64, value: u32) -> QueueGate {
+    use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList2, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER};
+    use windows::core::Interface;
+
+    let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
+    let next = list(DIRECT, false);
+    let to = crate::list::host_list(next.0).expect("a host list");
+    copy.refresh(to, at, WRITTEN, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, WRITTEN));
+    copy.gpu_writes(to, at, WRITTEN);
+    let to: ID3D12GraphicsCommandList2 = to.list.cast().expect("a list that writes numbers");
+    let number = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: copy.gpu(at + 1024), Value: value };
+    // SAFETY: a recording list; the number lies in the copy's buffer.
+    unsafe { to.WriteBufferImmediate(1, &number, None) };
+    submit(queue, &next);
+    gate
+}
+
+/// Submits a list that reads `[at, at + WRITTEN)` of `copy`.
+fn card_reads(queue: &GuestObject, copy: &std::sync::Arc<crate::shadow::Shadow>, at: u64) {
+    let next = list(DIRECT, false);
+    let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, WRITTEN);
+    copy.refresh(crate::list::host_list(next.0).expect("a host list"), at, WRITTEN, ask);
+    submit(queue, &next);
+}
+
+/// Waits until no flight holds a range of `copy`; whether that came.
+fn landed(copy: &crate::shadow::Shadow) -> bool {
+    let until = Instant::now() + TIMEOUT;
+    while copy.pending_ranges() > 0 && Instant::now() < until {
+        sleep(Duration::from_millis(1));
+    }
+    copy.pending_ranges() == 0
+}
+
+/// The title's word and the card's of `[at, at + WRITTEN)`: in title memory, and in `copy`.
+fn both_words(copy: &crate::shadow::Shadow, at: u64) -> [[u32; 2]; 2] {
+    let words = |bytes: &[u8]| [0, 1024].map(|i| u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()));
+    // SAFETY: the test's own memory.
+    let title = unsafe { std::slice::from_raw_parts(at as *const u8, WRITTEN as usize) };
+    [words(title), words(&copy.held_for_test(at, WRITTEN as usize))]
+}
+
+/// A flight lands while the next submission puts the title's bytes in beside what it writes, and
+/// takes the copy's snapshot with it. The submission goes on: it does not wait for the flight
+/// behind it, which has nothing to do with the range, and both the card's bytes and the title's
+/// are in the copy and in title memory.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_flight_that_lands_under_the_merge_makes_no_submission_wait() {
+    let name = "a_flight_that_lands_under_the_merge_makes_no_submission_wait";
+    crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+        const CARD: u32 = 0x1234_5678;
+        const TITLE: u32 = 0x5566_7788;
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        println!("D3D12 adapter: {}", adapter_name(host));
+        assert!(late(), "test requires deferred submissions");
+        let queue = queue(DIRECT);
+        let [at, elsewhere] = [(); 2].map(|()| watched_memory(1 << 18));
+        let [copy, other] = [at, elsewhere].map(|at| crate::shadow::find(at, WRITTEN).expect("a copy of the buffer"));
+        assert!(!copy.carded(), "a copy with a snapshot");
+        let first = card_writes(host, &queue, &copy, at, CARD);
+        let behind = card_writes(host, &queue, &other, elsewhere, CARD);
+        assert_eq!(copy.pending_ranges(), 1);
+        // SAFETY: the test's own memory.
+        unsafe { (at as *mut u32).write_volatile(TITLE) };
+        let gone = std::rc::Rc::new(std::cell::Cell::new(false));
+        crate::shadow::BETWEEN_LOOKS.set(Some(Box::new({
+            let (gone, copy) = (gone.clone(), copy.clone());
+            move || {
+                drop(first);
+                gone.set(landed(&copy));
+            }
+        })));
+        card_reads(&queue, &copy, at);
+        assert!(gone.get(), "the flight did not land between the merge's looks");
+        assert!(behind.is_closed(), "the submission waited for a flight that writes elsewhere");
+        let settles = crate::shadow::MERGE_SETTLES.each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(settles, [0; 4]);
+        assert_eq!(both_words(&copy, at), [[TITLE, CARD]; 2]);
+        drop(behind);
+    });
+}
