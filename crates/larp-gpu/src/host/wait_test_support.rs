@@ -123,3 +123,9 @@ fn wait_for_marker(fence: &ID3D12Fence, value: u64) {
         std::thread::sleep(Duration::from_millis(1));
     }
 }
+
+/// Since the last call: refreshes over bytes another copy's shaders write that were followed by card
+/// copies, those left to the settle, and the steps taken off the card's plan (`CARD_ORDER`).
+pub(crate) fn planned_refreshes() -> [u64; 3] {
+    [3, 5, 6].map(|i| CARD_ORDER[i].swap(0, Ordering::Relaxed))
+}

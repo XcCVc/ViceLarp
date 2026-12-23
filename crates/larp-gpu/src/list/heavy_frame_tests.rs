@@ -203,6 +203,51 @@ struct Writes {
     a_list: usize,
     /// How many times in a row it says so of the same one: the list brings it up to date once.
     again: usize,
+    aliased: Option<Aliased>,
+}
+
+/// Places the shaders of one frame write through small title buffers, and those of the next read
+/// through one buffer over all of them, `HEAVY_ALIASED` a frame: while the first frame is in the air
+/// the card copies them from one host copy to the other. Two sets of places, in turn, so that the
+/// copies read from are not brought up to date for anything else in that frame.
+struct Aliased {
+    at: usize,
+    /// Bytes of one set.
+    set: usize,
+    a_list: usize,
+    all: std::sync::Arc<crate::shadow::Shadow>,
+}
+
+impl Aliased {
+    fn wanted() -> Option<Aliased> {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        const MEM_WRITE_WATCH: u32 = 0x0020_0000;
+        let a_list = std::env::var("HEAVY_ALIASED").ok()?.parse::<usize>().expect("a number").div_ceil(RECORDERS * LISTS);
+        let small = 256 << 10;
+        let set = (a_list * RECORDERS * LISTS * WRITE_EVERY).next_multiple_of(small);
+        // SAFETY: memory of the measurement's own, for the rest of its process.
+        let at = unsafe {
+            VirtualAlloc(std::ptr::null(), 2 * set, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) as usize
+        };
+        assert_ne!(at, 0);
+        crate::shadow::register(1, at as u64, 2 * set as u64);
+        for buffer in (at..at + 2 * set).step_by(small) {
+            crate::shadow::register(buffer, buffer as u64, small as u64);
+        }
+        let all = crate::shadow::find(at as u64, 2 * set as u64).expect("a copy");
+        Some(Aliased { at, set, a_list, all })
+    }
+
+    fn declare(&self, host: &crate::host::HostList, list: usize, frame: usize) {
+        let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, WRITE as u64);
+        for i in 0..self.a_list {
+            let place = |set: usize| (self.at + set % 2 * self.set + (list * self.a_list + i) * WRITE_EVERY) as u64;
+            let written = crate::shadow::find(place(frame), WRITE as u64).expect("a copy");
+            written.refresh(host, place(frame), WRITE as u64, ask);
+            written.gpu_writes(host, place(frame), WRITE as u64);
+            self.all.refresh(host, place(frame + 1), WRITE as u64, ask);
+        }
+    }
 }
 
 impl Writes {
@@ -221,7 +266,7 @@ impl Writes {
                 crate::shadow::register(buffer, buffer as u64, bytes as u64);
             }
         }
-        Some(Writes { at, ranges, a_list: declared.div_ceil(RECORDERS * LISTS), again })
+        Some(Writes { at, ranges, a_list: declared.div_ceil(RECORDERS * LISTS), again, aliased: Aliased::wanted() })
     }
 
     fn range(&self, n: usize) -> usize {
@@ -372,6 +417,9 @@ impl Recorder {
             state::index_buffer(this, std::ptr::from_ref(&indices).cast());
             if let (Some(writes), Some(host)) = (&scene.writes, recording(this)) {
                 writes.declare(host, self.number * LISTS + at, draw);
+                if let (0, Some(aliased)) = (draw, &writes.aliased) {
+                    aliased.declare(host, self.number * LISTS + at, frame);
+                }
             }
             state::draw_indexed(this, 3, 1, 0, 0, 0);
         }
@@ -542,6 +590,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
                 // (With LARP_CARD_TIMES: what the frames before put into its lines.)
                 crate::submitzones::report(1.0);
                 crate::submitzones::texture_report(1.0);
+                crate::host::wait_test_support::planned_refreshes();
             }
             frame.store(n as u64, Relaxed);
             sampler::ON.store(n >= WARM, Relaxed);
@@ -593,6 +642,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     unsafe { host.device.GetDeviceRemovedReason() }.expect("the device");
     crate::submitzones::report(measured as f64);
     crate::submitzones::texture_report(measured as f64);
+    let planned = crate::host::wait_test_support::planned_refreshes().map(|n| n as f64 / measured as f64);
+    eprintln!("HEAVY {kind} refreshes a frame from what another copy's shaders write: by the card, settled for, taken off its plan: {planned:.2?}");
     let settles = crate::shadow::MERGE_SETTLES.each_ref().map(|n| n.swap(0, Relaxed));
     eprintln!("HEAVY {kind} settles for the title's bytes under shader writes: not watched, not said, no snapshot, too many: {settles:?}");
     eprintln!("HEAVY {kind} | microseconds:            median       p99      most");

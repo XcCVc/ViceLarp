@@ -92,7 +92,7 @@ jobs:
           cache-on-failure: true
       - name: Build and run
         shell: bash
-        run: bash .github/perf/heavy.sh 10 ${{ matrix.part }}
+        run: bash .github/perf/heavy.sh 8 ${{ matrix.part }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
@@ -149,7 +149,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [none, title300, title1000]
+        part: [aliased300, aliased1000]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
@@ -163,7 +163,7 @@ jobs:
           save-if: false
       - name: Build and run
         shell: bash
-        run: bash .github/perf/heavy.sh 10 ${{ matrix.part }}
+        run: bash .github/perf/heavy.sh 8 ${{ matrix.part }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

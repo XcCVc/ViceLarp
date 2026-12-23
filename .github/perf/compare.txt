@@ -1,6 +1,5 @@
 base 5714975f patch=line-alone.patch
 again 5714975f patch=line-alone.patch
-writers 5714975f patch=writers.patch
 asked 5714975f patch=asked.patch
 source 5714975f patch=source.patch
 race 5714975f patch=race.patch
