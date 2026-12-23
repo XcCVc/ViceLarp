@@ -15,7 +15,7 @@ jobs:
       - uses: actions/download-artifact@v4
         with:
           pattern: vicelarp-*
-          run-id: 51442772056
+          run-id: 51459660896
           github-token: ${{ github.token }}
           merge-multiple: true
           path: C:\Larp
@@ -48,4 +48,39 @@ jobs:
         if: always()
         with:
           name: winsmoke
+          path: C:\out
+  selfupdate:
+    runs-on: windows-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: vicelarp-*
+          run-id: 51459666016
+          github-token: ${{ github.token }}
+          merge-multiple: true
+          path: C:\Larp
+      - shell: pwsh
+        run: Get-Content C:\Larp\build.txt
+      - name: A software OpenGL (this runner has no card)
+        shell: pwsh
+        run: |
+          $pac = 'C:\msys64\usr\bin\pacman.exe'
+          & $pac -Sy | Select-Object -Last 2
+          & $pac -Ss mesa | Select-String '/mingw-w64-.*mesa' | ForEach-Object { $_.Line }
+          foreach ($e in @('ucrt64', 'ucrt-x86_64'), @('clang64', 'clang-x86_64'), @('mingw64', 'x86_64')) {
+            & $pac -S --noconfirm "mingw-w64-$($e[1])-mesa" | Select-Object -Last 2
+            $dll = "C:\msys64\$($e[0])\bin\opengl32.dll"
+            if (Test-Path $dll) { Copy-Item $dll C:\Larp\; "MESA_BIN=C:\msys64\$($e[0])\bin" >> $env:GITHUB_ENV; "software OpenGL from $dll"; exit 0 }
+          }
+          Get-ChildItem C:\msys64 -Recurse -Filter opengl32.dll -ErrorAction SilentlyContinue | ForEach-Object FullName
+          throw 'no software OpenGL'
+      - name: Left alone, it becomes the next build
+        shell: pwsh
+        run: .github/selfupdate.ps1
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: selfupdate
           path: C:\out
