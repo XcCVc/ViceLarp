@@ -362,8 +362,7 @@ impl Recorder {
                 crate::tablefill::filled(table, scene.layout);
                 state::graphics_table(this, TABLE_ROOT, table);
             }
-            let shape = (self.number * LISTS + at) * DRAWS + draw % scene.a_list;
-            let mesh = (scene.geometry + shape * 11 % MESHES * MESH) as u64;
+            let mesh = scene.mesh(self.number * LISTS + at, draw) as u64;
             let [first, second, indices] = PARTS.map(|(offset, len)| (mesh + offset as u64, len as u32));
             let view = |(at, len)| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: len, StrideInBytes: 16 };
             let streams = [view(first), view(second)];
@@ -635,6 +634,13 @@ impl tracing::Subscriber for Warnings {
     fn exit(&self, _: &tracing::span::Id) {}
 }
 
+impl Scene {
+    /// The mesh that draw `draw` of the frame's list `list` names.
+    fn mesh(&self, list: usize, draw: usize) -> usize {
+        self.geometry + (list * DRAWS + draw % self.a_list) * 11 % MESHES * MESH
+    }
+}
+
 /// The title's objects and memory of the frame, all of it registered and viewed.
 fn scene() -> Scene {
     // (It keeps the clock the layer's notes read, as in the program.)
@@ -853,7 +859,7 @@ fn a_heavy_frame_binds_what_the_title_wrote() {
         for (number, bound) in bound.iter().enumerate() {
             assert_eq!(bound.len(), LISTS * DRAWS * PARTS.len());
             let named = (0..LISTS * DRAWS).flat_map(|draw| {
-                let mesh = scene.geometry + (number * LISTS * DRAWS + draw) * 11 % MESHES * MESH;
+                let mesh = scene.mesh(number * LISTS + draw / DRAWS, draw % DRAWS);
                 PARTS.map(|(offset, len)| (mesh + offset, len))
             });
             for (&gpu, (at, len)) in bound.iter().zip(named) {
