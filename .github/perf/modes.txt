@@ -1,12 +1,9 @@
 none none-free all HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 
 none none-paced all HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600  HEAVY_PACE=12500
-none none-line line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=100  LARP_CARD_TIMES=1
-title300 title300-free base,again,settle,line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61
-title300 title300-paced base,again,settle,line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61 HEAVY_PACE=12500
-title300 title300-line line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=100 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61 LARP_CARD_TIMES=1
-title1000 title1000-free base,again,settle,line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61
-title1000 title1000-paced base,again,settle,line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61 HEAVY_PACE=12500
-title1000 title1000-line line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=100 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61 LARP_CARD_TIMES=1
-w1000 w1000-free base,again,settle,line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=200 HEAVY_WRITES=6900:1000
-w1000 w1000-paced base,again,settle,line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=200 HEAVY_WRITES=6900:1000 HEAVY_PACE=12500
-w1000 w1000-line line,note,once HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=100 HEAVY_WRITES=6900:1000 LARP_CARD_TIMES=1
+none none-line base,race HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=100  LARP_CARD_TIMES=1
+title300 title300-free all HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61
+title300 title300-paced all HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61 HEAVY_PACE=12500
+title300 title300-line base,race HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=100 HEAVY_WRITES=6900:300:3 HEAVY_MESHES=61 LARP_CARD_TIMES=1
+title1000 title1000-free all HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61
+title1000 title1000-paced all HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=600 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61 HEAVY_PACE=12500
+title1000 title1000-line base,race HEAVY_SCENES=streaming,bursts,objects HEAVY_FRAMES=100 HEAVY_WRITES=6900:1000:3 HEAVY_MESHES=61 LARP_CARD_TIMES=1

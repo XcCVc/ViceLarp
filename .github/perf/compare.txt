@@ -1,7 +1,6 @@
-base 5714975f patch=writers.patch
-again 5714975f patch=writers.patch
-settle 5714975f patch=settle.patch
-line 5714975f patch=line.patch
-note 5714975f patch=note.patch
-once 5714975f patch=once.patch
-before 5714975f patch=base2.patch
+base 5714975f patch=line-alone.patch
+again 5714975f patch=line-alone.patch
+writers 5714975f patch=writers.patch
+asked 5714975f patch=asked.patch
+source 5714975f patch=source.patch
+race 5714975f patch=race.patch

@@ -1,0 +1,1879 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 0099a12..b78a8aa 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -1720,6 +1720,7 @@ impl Spans {
+ 
+ mod copy_stream;
+ mod scopes;
++mod writers;
+ 
+ /// The copies `copies` in the order they were taken, as the copy
+ /// queue's runs: indices into `copies`, in order. The same bytes are the
+@@ -9393,10 +9394,11 @@ impl ReadSettle {
+             let line = line();
+             (line.written.clone(), line.by_copy.clone())
+         };
++        let writers = writers::Writers::new(&written, &by_copy);
+         let (mut before, mut total) = (None, 0u64);
+         for list in runs {
+             for step in &list.deferred().copies {
+-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
++                if before.is_none() && blocked_by_steps(&writers, std::iter::once(step)).is_some() {
+                     before = Some(total);
+                     read_first(step, &written, &by_copy);
+                 }
+@@ -9713,6 +9715,7 @@ fn plan_card_order(runs: &[&HostList]) {
+         }
+         (line.written.clone(), line.by_copy.clone(), owners)
+     };
++    let writers = writers::Writers::new(&written, &by_copy);
+     let any_written = |from: usize, to: usize| touches(&written, from, to);
+     // The steps, one list after another: (list, step index, step address, kind,
+     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
+@@ -9917,7 +9920,7 @@ fn plan_card_order(runs: &[&HostList]) {
+                 }
+                 let (from, to) = (t.from, t.to);
+                 let mine = t.shadow_ptr;
+-                if !touches_other(&written, &by_copy, mine, from, to) {
++                if !writers.touches_other(mine, from, to) {
+                     continue;
+                 }
+                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
+@@ -9981,6 +9984,12 @@ fn plan_card_order(runs: &[&HostList]) {
+ /// its flights have landed (`Planned::Wait`); whether a copy or a refresh
+ /// was taken off (the submission may then be blocked).
+ fn recheck_plan() -> bool {
++    #[cfg(test)]
++    if PLANNED.with(|p| !p.borrow().is_empty())
++        && let Some(then) = AROUND_RECHECK.with(|h| h[0].take())
++    {
++        then();
++    }
+     // Whether the source piece `[a, a + n)` of `w` still holds bytes the
+     // title changed after the copy took them (`kind`: 0 a copy, 1 a
+     // refresh, 2 a fill; counted in `RECHECK`).
+@@ -9991,7 +10000,7 @@ fn recheck_plan() -> bool {
+         RECHECK[kind * 3 + why].fetch_add(1, Ordering::Relaxed);
+         true
+     };
+-    PLANNED.with(|p| {
++    let taken_off = PLANNED.with(|p| {
+         let mut p = p.borrow_mut();
+         let before = p.len();
+         let mut waits = Vec::new();
+@@ -10014,7 +10023,28 @@ fn recheck_plan() -> bool {
+         CARD_ORDER[6].fetch_add(dropped as u64, Ordering::Relaxed);
+         p.extend(waits);
+         before > p.len()
+-    })
++    });
++    #[cfg(test)]
++    if taken_off && let Some(then) = AROUND_RECHECK.with(|h| h[1].take()) {
++        then();
++    }
++    taken_off
++}
++
++#[cfg(test)]
++thread_local! {
++    /// For tests: done once by this thread's next submission with steps on
++    /// its plan, before [`recheck_plan`] looks at them, and by its next that
++    /// takes a copy or a refresh off it, right after.
++    pub(crate) static AROUND_RECHECK: [std::cell::Cell<Option<Box<dyn FnOnce()>>>; 2] =
++        const { [const { std::cell::Cell::new(None) }; 2] };
++}
++
++/// For tests: whether the line of flights still says that one writes
++/// title memory in `[at, at + len)`.
++#[cfg(test)]
++pub(crate) fn in_the_air(at: usize, len: usize) -> bool {
++    touches(&line().written, at, at + len)
+ }
+ 
+ /// Diagnostics: a title buffer copy whose bytes flights write, said for
+@@ -10093,21 +10123,6 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
+     ranges.get(at).is_some_and(|r| r.0 < to)
+ }
+ 
+-/// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
+-/// another host copy or to a read-back (`owner == 0`).
+-fn touches_other(
+-    written: &[(usize, usize)],
+-    by_copy: &[(usize, usize, usize)],
+-    copy: usize,
+-    from: usize,
+-    to: usize,
+-) -> bool {
+-    touches(written, from, to)
+-        && by_copy
+-            .iter()
+-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
+-}
+-
+ /// `ranges` with `more`, in order, joined where they overlap or touch.
+ fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
+     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
+@@ -10139,6 +10154,27 @@ fn join_copy_ranges(
+     *ranges = out;
+ }
+ 
++/// With `LARP_CARD_TIMES`: what preparing `runs` looks through.
++fn looked_through(runs: &[&HostList]) -> crate::submitzones::Looked {
++    let mut l = crate::submitzones::Looked { in_the_air: line().by_copy.len() as u64, ..Default::default() };
++    for list in runs {
++        for step in &list.deferred().copies {
++            l.steps += 1;
++            match step {
++                Step::Refresh(copy, ..) | Step::Exact(copy, ..) => {
++                    let pending = copy.pending_ranges() as u64;
++                    l.refreshes += 1;
++                    l.pending += pending;
++                    l.most_pending = l.most_pending.max(pending);
++                }
++                Step::GpuWrite(..) => l.writes += 1,
++                _ => {}
++            }
++        }
++    }
++    l
++}
++
+ /// Whether anything is in the air.
+ fn flying() -> bool {
+     if !late() {
+@@ -10163,23 +10199,21 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
+         }
+         (line.written.clone(), line.by_copy.clone())
+     };
+-    blocked_by(&written, &by_copy, runs, true)
++    blocked_by(&writers::Writers::new(&written, &by_copy), runs, true)
+ }
+ 
+-/// [`blocked_by`] over one slice of steps against `written` (joined) and
+-/// `by_copy` (per owner): `(reason,
++/// [`blocked_by`] over one slice of steps against `writers`: `(reason,
+ /// read_stat)`, with `WHY_RUN` taking precedence over an earlier `WHY_READ`.
+ /// Merges #191 (aliased refreshes, read-backs, late writes) and #207
+ /// (`Step::HostRead`, run-first ordering).
+ fn blocked_by_steps<'a>(
+-    written: &[(usize, usize)],
+-    by_copy: &[(usize, usize, usize)],
++    writers: &writers::Writers,
+     steps: impl IntoIterator<Item = &'a Step>,
+ ) -> Option<(usize, Option<usize>)> {
+-    if written.is_empty() {
++    if !writers.any() {
+         return None;
+     }
+-    let any_written = |from: usize, to: usize| touches(written, from, to);
++    let any_written = |from: usize, to: usize| writers.touches(from, to);
+     let mut read_stat: Option<Option<usize>> = None;
+     for step in steps {
+         match step {
+@@ -10207,7 +10241,7 @@ fn blocked_by_steps<'a>(
+                 if read_stat.is_none() && !planned(step) {
+                     let (from, to) = (*address, *address + *len);
+                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
+-                    if touches_other(written, by_copy, copy, from, to) {
++                    if writers.touches_other(copy, from, to) {
+                         read_stat = Some(Some(17));
+                     }
+                 }
+@@ -10217,7 +10251,7 @@ fn blocked_by_steps<'a>(
+                 if read_stat.is_none() {
+                     let (from, to) = (*address, *address + *len);
+                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
+-                    if touches_other(written, by_copy, copy, from, to) {
++                    if writers.touches_other(copy, from, to) {
+                         read_stat = Some(Some(17));
+                     }
+                 }
+@@ -10229,22 +10263,21 @@ fn blocked_by_steps<'a>(
+     read_stat.map(|stat| (WHY_READ, stat))
+ }
+ 
+-/// [`late_blocked`] against `written` (joined) and `by_copy` (per owner);
++/// [`late_blocked`] against `writers`;
+ /// `count` whether the kind of read is
+ /// counted for the frame line.
+ fn blocked_by(
+-    written: &[(usize, usize)],
+-    by_copy: &[(usize, usize, usize)],
++    writers: &writers::Writers,
+     runs: &[&HostList],
+     count: bool,
+ ) -> Option<usize> {
+-    if written.is_empty() {
++    if !writers.any() {
+         return None;
+     }
+     let mut read_stat: Option<Option<usize>> = None;
+     for list in runs {
+         let deferred = list.deferred();
+-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
++        if let Some((why, stat)) = blocked_by_steps(writers, &deferred.copies) {
+             if why == WHY_RUN {
+                 return Some(WHY_RUN);
+             }
+@@ -10268,8 +10301,10 @@ fn blocked_by(
+ /// whether `runs` refresh a range of a host copy that a flight's shaders
+ /// may write and that the title wrote since it was last copied. The
+ /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
+-/// the title's bytes there would reach the card a submission late.
+-fn stale_under_flights(runs: &[&HostList]) -> bool {
++/// the title's bytes there would reach the card a submission late. The bytes
++/// are put in beside the flights' writes; where that could not be done, why
++/// ([`crate::shadow::MERGE_SETTLES`]).
++fn stale_under_flights(runs: &[&HostList]) -> Option<usize> {
+     use std::sync::Arc;
+     // Per copy, the span of what is refreshed (a flush brings that much
+     // up to date at most).
+@@ -10299,7 +10334,9 @@ fn stale_under_flights(runs: &[&HostList]) -> bool {
+     // runs go up to copies in the card's memory, each a copy of its own
+     // there.
+     let mut runs_left = 512;
+-    spans.iter().any(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))
++    let why = spans.iter().find_map(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))?;
++    crate::shadow::MERGE_SETTLES[why].fetch_add(1, Ordering::Relaxed);
++    Some(why)
+ }
+ 
+ /// A fence signal on a queue ([`late`]): goes behind the flights in the
+@@ -14407,8 +14444,12 @@ impl Host {
+     /// queue to frame generation's midframe pacer here; that pacer is not
+     /// in this fork, so the count `send` returns is not used.)
+     fn send_late(&self, _queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
++        let _zones = crate::submitzones::submission();
++        crate::submitzones::to(crate::submitzones::Place::Sweep);
+         self.sweep(true);
++        crate::submitzones::to(crate::submitzones::Place::Lock);
+         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
++        crate::submitzones::to(crate::submitzones::Place::Split);
+         send(&mut submitted);
+     }
+ 
+@@ -14795,6 +14836,7 @@ impl Host {
+         // and the ranges shaders write are per host copy, not per submission.
+         #[cfg(feature = "diagnostics")]
+         let locked = std::time::Instant::now();
++        crate::submitzones::looked(|| looked_through(runs));
+         crate::submitzones::to(crate::submitzones::Place::Plan);
+         let was_working = working(true);
+         submitting(1, runs.len());
+@@ -14815,7 +14857,9 @@ impl Host {
+                 let read_settle = ReadSettle::begin(runs);
+                 // Only until the flights that may write what is read have
+                 // landed: their copy-back's end, not the card's other work.
+-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
++                relay_wait(why, |line| {
++                    blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
++                });
+                 #[cfg(feature = "diagnostics")]
+                 read_settle.end();
+             } else {
+@@ -14937,27 +14981,38 @@ impl Host {
+                 // Steps planned for the card whose source the title wrote under
+                 // the flights' writes: off the plan, and if that blocks the
+                 // submission now, the wait it would have had before its steps
+-                // (only for the flights that write what it reads), and the
+-                // asking again (the landing wrote title memory).
+-                if late && recheck_plan() && late_blocked(runs) == Some(WHY_READ) {
+-                    let settling = std::time::Instant::now();
+-                    {
+-                        let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+-                        relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
++                // (only for the flights that write what it reads). Then the
++                // asking again: the landing wrote title memory. Also where
++                // nothing blocks: those flights landed since the asking, and
++                // a refresh taken off the plan would miss what they wrote in
++                // pages the title did not write.
++                if late && recheck_plan() {
++                    if late_blocked(runs) == Some(WHY_READ) {
++                        let settling = std::time::Instant::now();
++                        {
++                            let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
++                            relay_wait(WHY_READ, |line| {
++                                blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
++                            });
++                        }
++                        let waited = settling.elapsed();
++                        CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
++                        settled += waited;
++                    } else {
++                        crate::submitzones::asked_again();
+                     }
+-                    let waited = settling.elapsed();
+-                    CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+-                    settled += waited;
+                     crate::watch::ask_once(ranges);
+                 }
+                 // Behind flights: the title wrote memory that a flight's shaders
+                 // may write too, and this submission refreshes it. The flights
+                 // are settled, and the asking made again: the copy-back wrote
+                 // title memory, which other copies of it must see.
+-                if behind && stale_under_flights(runs) {
++                if behind && let Some(why) = stale_under_flights(runs) {
+                     let settling = std::time::Instant::now();
+                     self.settle(&mut submitted, WHY_STALE);
+-                    settled += settling.elapsed();
++                    let waited = settling.elapsed();
++                    settled += waited;
++                    crate::submitzones::merge_settled(why, waited);
+                     crate::watch::ask_once(ranges);
+                 }
+             });
+@@ -17840,6 +17895,14 @@ impl HostList {
+                         if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
+                             for (source, a, b) in pieces {
+                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
++                                    // The source's title bytes, as in
++                                    // [`HostList::copy_on_card`]: where the
++                                    // flight that writes there has landed
++                                    // since the plan was made, nothing says
++                                    // any more that the title wrote there
++                                    // too ([`recheck_plan`]). What is still
++                                    // in the air is left as it is.
++                                    batch.add(source, *a, b - a, *ask);
+                                     {
+                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                         shadow.closing(*a, b - a);
+diff --git a/crates/larp-gpu/src/host/sendprep.rs b/crates/larp-gpu/src/host/sendprep.rs
+index 4eaa976..ed80910 100644
+--- a/crates/larp-gpu/src/host/sendprep.rs
++++ b/crates/larp-gpu/src/host/sendprep.rs
+@@ -19,6 +19,7 @@
+ //!   (preventing write-after-read into host-readable shadow memory while the
+ //!   prefix is still executing on the GPU).
+ 
++use super::writers::Writers;
+ use crate::object::This;
+ 
+ /// Number of target groups for a large submission (2 groups -> single cut at 50%
+@@ -56,25 +57,44 @@ struct Summary {
+     writes: Vec<(usize, usize, usize)>,
+     /// Title memory ranges its buffer copies write: `(from, to)` (page-aligned).
+     title_writes: Vec<(usize, usize)>,
+-    /// Non-carded `Shadow` pointers refreshed in this list (cannot be refreshed
+-    /// again in a later group while the earlier group is still reading them).
++    /// Non-carded `Shadow` pointers refreshed in this list, one or more times
++    /// each (cannot be refreshed again in a later group while the earlier group
++    /// is still reading them).
+     non_carded_refreshes: Vec<usize>,
+ }
+ 
+-fn summary(
+-    hosts: &[&super::HostList],
+-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
+-) -> Summary {
++/// What refuses most cuts and costs least to know of a title list: its weight, whether a step may
++/// write title memory anywhere, and the non-carded copies it refreshes. Its ranges come after
++/// ([`ranges`]), only if a cut is left to look at.
++fn summary(hosts: &[&super::HostList]) -> Summary {
+     use super::Step;
+     let mut s = Summary::default();
+     for h in hosts {
+         let d = h.deferred();
+-        s.weight += 1;
++        s.weight += 1 + d.copies.len() as u64;
++        for step in &d.copies {
++            match step {
++                &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => s.weight += (len >> 16) as u64,
++                Step::Refresh(copy, ..) | Step::Exact(copy, ..) if !copy.carded() => {
++                    s.non_carded_refreshes.push(std::sync::Arc::as_ptr(copy) as usize);
++                }
++                Step::Run(_) => s.run = true,
++                _ => {}
++            }
++        }
++    }
++    s
++}
++
++/// The page-aligned ranges `s`'s list, recorded into `hosts`, reads and writes, into `s`. `line`: what
++/// flights in the air may write, and the same per owner.
++fn ranges(s: &mut Summary, hosts: &[&super::HostList], line: Option<(&Writers, &[(usize, usize, usize)])>) {
++    use super::Step;
++    for h in hosts {
++        let d = h.deferred();
+         for step in &d.copies {
+-            s.weight += 1;
+             match step {
+                 &Step::Copy(dst, src, len, _) => {
+-                    s.weight += (len >> 16) as u64;
+                     let src_end = src.saturating_add(len);
+                     let dst_end = dst.saturating_add(len);
+                     let (sa, sb) = page_align(src, src_end);
+@@ -83,13 +103,12 @@ fn summary(
+                     s.reads.push((0, da, db, K_COPY));
+                     s.title_writes.push((da, db));
+                     if let Some((w, _)) = line
+-                        && (super::touches(w, src, src_end) || super::touches(w, dst, dst_end))
++                        && (w.touches(src, src_end) || w.touches(dst, dst_end))
+                     {
+                         s.writes.push((0, da, db));
+                     }
+                 }
+                 &Step::Fill(_, src, len, _) => {
+-                    s.weight += (len >> 16) as u64;
+                     let (sa, sb) = page_align(src, src.saturating_add(len));
+                     s.reads.push((0, sa, sb, K_FILL));
+                 }
+@@ -102,12 +121,9 @@ fn summary(
+                     let (pa, pb) = page_align(from, to);
+                     let mine = std::sync::Arc::as_ptr(copy) as usize;
+                     s.reads.push((mine, pa, pb, K_REFRESH));
+-                    if !copy.carded() && !s.non_carded_refreshes.contains(&mine) {
+-                        s.non_carded_refreshes.push(mine);
+-                    }
+                     if matches!(step, Step::Refresh(..))
+                         && let Some((w, by)) = line
+-                        && super::touches_other(w, by, mine, from, to)
++                        && w.touches_other(mine, from, to)
+                     {
+                         for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
+                             let (oa, ob) = page_align(a.max(from), b.min(to));
+@@ -119,8 +135,7 @@ fn summary(
+                     let (wa, wb) = page_align(*address, address.saturating_add(*len));
+                     s.writes.push((std::sync::Arc::as_ptr(copy) as usize, wa, wb));
+                 }
+-                Step::Run(_) => s.run = true,
+-                Step::Host(_) => {}
++                Step::Run(_) | Step::Host(_) => {}
+             }
+         }
+         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
+@@ -131,53 +146,35 @@ fn summary(
+             }
+         }
+     }
+-    s
+ }
+ 
++/// What the lists before a cut write and read.
+ #[derive(Default)]
+ struct Prefix {
+     written: Vec<(usize, usize)>,
+     by_copy: Vec<(usize, usize, usize)>,
+     read: Vec<(usize, usize)>,
+-    non_carded_refreshes: Vec<usize>,
+ }
+ 
+ impl Prefix {
+-    fn take(&mut self, s: &Summary) {
+-        super::join_ranges(&mut self.written, s.writes.iter().map(|&(_, a, b)| (a, b)));
+-        super::join_copy_ranges(&mut self.by_copy, s.writes.iter().copied());
+-        super::join_ranges(&mut self.read, s.reads.iter().map(|&(_, a, b, _)| (a, b)));
+-        for &copy in &s.non_carded_refreshes {
+-            if !self.non_carded_refreshes.contains(&copy) {
+-                self.non_carded_refreshes.push(copy);
+-            }
+-        }
++    fn take(&mut self, lists: &[Summary]) {
++        let writes = || lists.iter().flat_map(|s| s.writes.iter());
++        super::join_ranges(&mut self.written, writes().map(|&(_, a, b)| (a, b)));
++        super::join_copy_ranges(&mut self.by_copy, writes().copied());
++        super::join_ranges(&mut self.read, lists.iter().flat_map(|s| s.reads.iter()).map(|&(_, a, b, _)| (a, b)));
+     }
+ }
+ 
+ /// Whether `[from, to)` of `copy` overlaps a prefix write belonging to `copy`
+-/// itself.
++/// itself (`by_copy`: in order, joined per owner).
+ fn touches_same(by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to: usize) -> bool {
+-    copy != 0
+-        && from < to
+-        && by_copy
+-            .iter()
+-            .any(|&(owner, a, b)| owner == copy && a < to && b > from)
++    let at = by_copy.partition_point(|&(owner, _, b)| (owner, b) <= (copy, from));
++    copy != 0 && from < to && by_copy.get(at).is_some_and(|&(owner, a, _)| owner == copy && a < to)
+ }
+ 
+-/// Returns `true` if `rest` is closed against `p` (safe to cut before `rest`).
++/// Returns `true` if the ranges of `rest` are closed against `p`: with what [`cuts`] looked at
++/// before, it is safe to cut before `rest`.
+ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
+-    if rest.iter().any(|s| s.run) {
+-        return false;
+-    }
+-    if !p.non_carded_refreshes.is_empty()
+-        && rest
+-            .iter()
+-            .flat_map(|s| s.non_carded_refreshes.iter())
+-            .any(|copy| p.non_carded_refreshes.contains(copy))
+-    {
+-        return false;
+-    }
+     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
+         return false;
+     }
+@@ -192,22 +189,18 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
+     //   *widened* envelope (`count > 1`) spanning across a prefix `GpuWrite` of
+     //   that same shadow would cause `Batch::update` to re-upload the intermediate
+     //   stale host page over the bytes the prefix GPU write just produced.
+-    let mut envelopes: Vec<(usize, usize, usize, usize)> = Vec::new();
++    let mut envelopes: super::FastMap<usize, (usize, usize, usize)> = super::FastMap::default();
+     for s in rest {
+         for &(copy, a, b, kind) in &s.reads {
+             if kind == K_REFRESH {
+-                if let Some(entry) = envelopes.iter_mut().find(|e| e.0 == copy) {
+-                    entry.1 = entry.1.min(a);
+-                    entry.2 = entry.2.max(b);
+-                    entry.3 += 1;
+-                } else {
+-                    envelopes.push((copy, a, b, 1));
+-                }
++                let entry = envelopes.entry(copy).or_insert((a, b, 0));
++                *entry = (entry.0.min(a), entry.1.max(b), entry.2 + 1);
+             }
+         }
+     }
+-    for &(copy, ea, eb, count) in &envelopes {
+-        if super::touches_other(&p.written, &p.by_copy, copy, ea, eb) {
++    let writers = Writers::new(&p.written, &p.by_copy);
++    for (&copy, &(ea, eb, count)) in &envelopes {
++        if writers.touches_other(copy, ea, eb) {
+             return false;
+         }
+         if count > 1 && touches_same(&p.by_copy, copy, ea, eb) {
+@@ -224,42 +217,56 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
+     true
+ }
+ 
+-/// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
+-fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+-    let n = sums.len();
+-    if n < 2 {
+-        return vec![0, n];
+-    }
++/// The cuts of `sums` worth a look, by the index of the list behind each: the first with half the
++/// weight before it and those after it, [`MAX_TRIES`] in all, less those with a `Step::Run` behind
++/// them or a non-carded copy refreshed on both sides.
++fn cuts(sums: &[Summary]) -> Vec<usize> {
+     let total: u64 = sums.iter().map(|s| s.weight).sum();
+     if total < MIN_WEIGHT {
+-        return vec![0, n];
++        return Vec::new();
+     }
+-    let targets: [u64; PARTS - 1] = [total >> 1];
+-    let mut bounds = vec![0];
+-    let mut t = 0;
+     let mut weight = 0u64;
+-    let mut prefix = Prefix::default();
+-    let mut tries = 0;
+-    for j in 1..n {
++    let Some(first) = (1..sums.len()).find(|&j| {
+         weight += sums[j - 1].weight;
+-        prefix.take(&sums[j - 1]);
+-        if t >= targets.len() || weight < targets[t] {
+-            continue;
++        weight >= total / PARTS as u64
++    }) else {
++        return Vec::new();
++    };
++    let last = sums.len().min(first + MAX_TRIES);
++    // Behind the last list with such a step only.
++    let first_free = sums.iter().rposition(|s| s.run).map_or(0, |at| at + 1);
++    let refreshed = |lists: std::ops::Range<usize>| sums[lists].iter().flat_map(|s| s.non_carded_refreshes.iter().copied());
++    let mut before = super::FastSet::default();
++    let mut taken = 0;
++    let mut cuts = Vec::new();
++    for j in first.max(first_free)..last {
++        before.extend(refreshed(taken..j));
++        taken = j;
++        if !refreshed(j..sums.len()).any(|copy| before.contains(&copy)) {
++            cuts.push(j);
+         }
++    }
++    cuts
++}
++
++/// Computes group boundaries `[0, ..., sums.len()]` for `sums`, whose ranges `ranges` fills in if a
++/// cut hangs on them.
++fn plan_bounds(sums: &mut [Summary], ranges: impl FnOnce(&mut [Summary])) -> Vec<usize> {
++    let cuts = cuts(sums);
++    if cuts.is_empty() {
++        return vec![0, sums.len()];
++    }
++    ranges(sums);
++    let mut prefix = Prefix::default();
++    let mut taken = 0;
++    for j in cuts {
++        prefix.take(&sums[taken..j]);
++        taken = j;
+         if is_cut_safe(&prefix, &sums[j..]) {
+-            bounds.push(j);
+-            while t < targets.len() && weight >= targets[t] {
+-                t += 1;
+-            }
+-        } else {
+-            tries += 1;
+-            if tries >= MAX_TRIES {
+-                break;
+-            }
++            return vec![0, j, sums.len()];
+         }
+     }
+-    bounds.push(n);
+-    bounds
++    vec![0, sums.len()]
+ }
+ 
+ /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
+@@ -308,12 +315,17 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This],
+         let (taken, order) = crate::list::detach(lists);
+         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
+     }
+-    let (written, by_copy) = {
+-        let line = super::line();
+-        (line.written.clone(), line.by_copy.clone())
+-    };
+-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
+-    let bounds = plan_bounds(&sums);
++    let mut sums: Vec<Summary> = hosts.iter().map(|h| summary(h)).collect();
++    let bounds = plan_bounds(&mut sums, |sums| {
++        let (written, by_copy) = {
++            let line = super::line();
++            (line.written.clone(), line.by_copy.clone())
++        };
++        let writers = Writers::new(&written, &by_copy);
++        for (s, h) in sums.iter_mut().zip(&hosts) {
++            ranges(s, h, Some((&writers, &by_copy)));
++        }
++    });
+     let mut total_lists = 0;
+     for pair in bounds.windows(2) {
+         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
+@@ -324,7 +336,115 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This],
+ 
+ #[cfg(test)]
+ mod tests {
+-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
++    use super::{K_COPY, K_FILL, K_REFRESH, Summary, page_align};
++
++    /// The bounds of `sums`, whose ranges are there from the start.
++    fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
++        let mut sums: Vec<Summary> = sums.iter().map(copy).collect();
++        super::plan_bounds(&mut sums, |_| ())
++    }
++
++    fn copy(s: &Summary) -> Summary {
++        Summary {
++            weight: s.weight,
++            run: s.run,
++            reads: s.reads.clone(),
++            writes: s.writes.clone(),
++            title_writes: s.title_writes.clone(),
++            non_carded_refreshes: s.non_carded_refreshes.clone(),
++        }
++    }
++
++    /// Whether the lists may be cut before `rest`, by the rule at the top of this file, each pair
++    /// of steps looked at.
++    fn may_cut(before: &[Summary], rest: &[Summary]) -> bool {
++        let meet = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1;
++        let writes = || before.iter().flat_map(|s| s.writes.iter());
++        let reads = || rest.iter().flat_map(|s| s.reads.iter());
++        let copies = |lists: &[Summary]| -> Vec<usize> {
++            lists.iter().flat_map(|s| s.non_carded_refreshes.iter().copied()).collect()
++        };
++        let small = copies(before);
++        !rest.iter().any(|s| s.run)
++            && !copies(rest).iter().any(|c| small.contains(c))
++            && !rest.iter().flat_map(|s| s.title_writes.iter()).any(|&w| {
++                before.iter().flat_map(|s| s.reads.iter()).any(|&(_, a, b, _)| meet(w, (a, b)))
++            })
++            && !reads().any(|&(_, a, b, kind)| kind != K_REFRESH && writes().any(|&(_, c, d)| meet((a, b), (c, d))))
++            && !reads().filter(|r| r.3 == K_REFRESH).any(|&(copy, ..)| {
++                // A copy's refreshes go up as one range from the first to the last.
++                let mine: Vec<_> = reads().filter(|r| r.3 == K_REFRESH && r.0 == copy).collect();
++                let whole = (mine.iter().map(|r| r.1).min().unwrap(), mine.iter().map(|r| r.2).max().unwrap());
++                writes().any(|&(owner, c, d)| (owner != copy || mine.len() > 1) && meet(whole, (c, d)))
++            })
++    }
++
++    #[test]
++    fn cuts_where_each_pair_of_steps_allows_it() {
++        // A small generator of numbers: the same cases each run.
++        let mut state = 0x9E37_79B9_7F4A_7C15u64;
++        let mut below = move |n: usize| {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            (state >> 20) as usize % n
++        };
++        let mut cut = [0; 2];
++        for case in 0..20_000 {
++            // From few steps over much memory to many over little.
++            let (pages, copies) = (8 << below(6), 2 << below(6));
++            let sums: Vec<Summary> = (0..1 + below(9))
++                .map(|_| {
++                    let mut s = Summary { weight: below(90) as u64, run: below(40) == 0, ..Default::default() };
++                    for _ in 0..below(6) {
++                        let from = below(pages) * crate::watch::PAGE;
++                        let to = from + (1 + below(3)) * crate::watch::PAGE;
++                        let copy = 1 + below(copies);
++                        match below(12) {
++                            0 => s.title_writes.push((from, to)),
++                            1 => s.writes.push((copy, from, to)),
++                            2 => s.writes.push((0, from, to)),
++                            3 => s.reads.push((0, from, to, K_COPY)),
++                            4 => s.reads.push((0, from, to, K_FILL)),
++                            // (The odd copies lie in the card's memory.)
++                            _ => {
++                                s.reads.push((copy, from, to, K_REFRESH));
++                                if copy % 2 == 0 {
++                                    s.non_carded_refreshes.push(copy);
++                                }
++                            }
++                        }
++                    }
++                    s
++                })
++                .collect();
++            let total: u64 = sums.iter().map(|s| s.weight).sum();
++            let mut wanted = vec![0, sums.len()];
++            if total >= super::MIN_WEIGHT {
++                let half = |&j: &usize| sums[..j].iter().map(|s| s.weight).sum::<u64>() >= total / 2;
++                let found = (1..sums.len()).filter(half).take(super::MAX_TRIES).find(|&j| may_cut(&sums[..j], &sums[j..]));
++                wanted.splice(1..1, found);
++            }
++            assert_eq!(plan_bounds(&sums), wanted, "case {case}");
++            cut[wanted.len() - 2] += 1;
++        }
++        assert!(cut.iter().all(|&n| n > 2_000), "both outcomes are looked at: {cut:?}");
++    }
++
++    #[test]
++    fn a_list_s_ranges_are_asked_for_only_if_a_cut_hangs_on_them() {
++        let lists = |copies: [usize; 4]| -> Vec<Summary> {
++            copies.map(|c| Summary { weight: 32, non_carded_refreshes: vec![c], ..Default::default() }).into()
++        };
++        let asked = |copies| {
++            let mut asked = false;
++            let bounds = super::plan_bounds(&mut lists(copies), |_| asked = true);
++            (asked, bounds)
++        };
++        assert_eq!(asked([1, 1, 1, 2]), (true, vec![0, 3, 4]));
++        assert_eq!(asked([1, 2, 1, 2]), (false, vec![0, 4]));
++        assert_eq!(asked([1, 2, 3, 4]), (true, vec![0, 2, 4]));
++    }
+ 
+     #[test]
+     fn splits_independent_heavy_lists_into_groups() {
+@@ -395,10 +515,10 @@ mod tests {
+         sums[2].reads.push((0xAAA, 0x60000, 0x61000, K_REFRESH));
+ 
+         let mut p1 = super::Prefix::default();
+-        p1.take(&sums[0]);
++        p1.take(&sums[..1]);
+         assert!(!super::is_cut_safe(&p1, &sums[1..]));
+ 
+-        p1.take(&sums[1]);
++        p1.take(&sums[1..2]);
+         assert!(!super::is_cut_safe(&p1, &sums[2..]));
+         assert_eq!(plan_bounds(&sums), vec![0, 3]);
+ 
+diff --git a/crates/larp-gpu/src/host/writers.rs b/crates/larp-gpu/src/host/writers.rs
+new file mode 100644
+index 0000000..b5e9b09
+--- /dev/null
++++ b/crates/larp-gpu/src/host/writers.rs
+@@ -0,0 +1,327 @@
++//! Who writes title memory while flights are in the air: the searches of a
++//! submission's steps.
++//!
++//! A submission asks of each of its refreshes whether another host copy's
++//! shaders, or a read-back, may still write those bytes. Where the copy's own
++//! shaders write there, as they do at each range a dispatch writes again,
++//! every range in the air was looked at to say that nobody else does:
++//! thousands of refreshes against a thousand ranges. [`Writers`] looks at each
++//! range the first [`SCANS`] times and then puts the ranges in order by
++//! address ([`Places`]), where an answer is two searches of a sorted list.
++
++use std::cell::{Cell, OnceCell};
++
++/// How often every range is looked at before they are put in order. Putting
++/// them in order costs about as much as looking at each of them this often
++/// (`time_refreshes_against_the_air`): a submission that asks less pays what
++/// it did, and one that asks more never twice what it had to.
++const SCANS: usize = 32;
++
++/// What flights may write, as one look at the line of flights found it
++/// (`super::Line`): title memory in order and joined, and `(owner, from, to)`
++/// joined per owner. Asked by the thread that prepares a submission. The order
++/// by address is made of these same lists, under no lock of its own, and goes
++/// with them: it cannot be older or newer than they are.
++pub(super) struct Writers<'a> {
++    written: &'a [(usize, usize)],
++    by_copy: &'a [(usize, usize, usize)],
++    scans: Cell<usize>,
++    places: OnceCell<Places>,
++}
++
++impl<'a> Writers<'a> {
++    pub(super) fn new(written: &'a [(usize, usize)], by_copy: &'a [(usize, usize, usize)]) -> Self {
++        Self {
++            written,
++            by_copy,
++            scans: Cell::new(0),
++            places: OnceCell::new(),
++        }
++    }
++
++    /// Whether anything may be written.
++    pub(super) fn any(&self) -> bool {
++        !self.written.is_empty()
++    }
++
++    /// Whether a byte of `[from, to)` may be written, by whomever.
++    pub(super) fn touches(&self, from: usize, to: usize) -> bool {
++        super::touches(self.written, from, to)
++    }
++
++    /// The ranges by address, once they were looked at one by one often enough.
++    fn places(&self) -> Option<&Places> {
++        let scans = self.scans.get();
++        if scans < SCANS {
++            self.scans.set(scans + 1);
++            return None;
++        }
++        Some(self.places.get_or_init(|| Places::of(self.by_copy)))
++    }
++
++    /// Whether `[from, to)` of `copy` overlaps a write of another host copy's
++    /// shaders or of a read-back (`owner == 0`).
++    pub(super) fn touches_other(&self, copy: usize, from: usize, to: usize) -> bool {
++        self.touches(from, to)
++            && match self.places() {
++                Some(places) => places.touches_other(copy, from, to),
++                None => self
++                    .by_copy
++                    .iter()
++                    .any(|&(owner, a, b)| owner != copy && a < to && b > from),
++            }
++    }
++}
++
++/// The bytes `[from, to)`, written by `who`, or by more than one if `None`.
++#[derive(Clone, Copy, Debug, PartialEq, Eq)]
++struct Place {
++    from: usize,
++    to: usize,
++    who: Option<usize>,
++    /// The first place behind this one that is not `who`'s alone (or the
++    /// number of places).
++    other: usize,
++}
++
++/// `(owner, from, to)` ranges by address: in order, none over another.
++#[derive(Debug)]
++struct Places(Vec<Place>);
++
++impl Places {
++    /// The places of `by_copy`, joined per owner (`super::join_copy_ranges`): so an owner begins
++    /// and ends once over any byte.
++    fn of(by_copy: &[(usize, usize, usize)]) -> Self {
++        debug_assert!(by_copy.iter().all(|r| r.1 < r.2));
++        debug_assert!(
++            by_copy
++                .windows(2)
++                .all(|r| r[0].0 < r[1].0 || r[0].0 == r[1].0 && r[0].2 < r[1].1)
++        );
++        let mut ends: Vec<(usize, usize, bool)> = Vec::with_capacity(by_copy.len() * 2);
++        ends.extend(
++            by_copy
++                .iter()
++                .flat_map(|&(owner, from, to)| [(from, owner, true), (to, owner, false)]),
++        );
++        ends.sort_unstable_by_key(|e| e.0);
++        let mut places: Vec<Place> = Vec::with_capacity(ends.len());
++        // How many write the bytes from `at` on, and the sum of who: the one's own if it is one.
++        let (mut at, mut writers, mut sum) = (0, 0usize, 0usize);
++        for (here, owner, begins) in ends {
++            if here > at && writers > 0 {
++                let who = (writers == 1).then_some(sum);
++                match places.last_mut() {
++                    Some(last) if last.to == at && last.who == who => last.to = here,
++                    _ => places.push(Place {
++                        from: at,
++                        to: here,
++                        who,
++                        other: 0,
++                    }),
++                }
++            }
++            at = here;
++            // (Those that end and begin at one address come in any order.)
++            (writers, sum) = if begins {
++                (writers.wrapping_add(1), sum.wrapping_add(owner))
++            } else {
++                (writers.wrapping_sub(1), sum.wrapping_sub(owner))
++            };
++        }
++        let (mut other, mut behind) = (places.len(), None);
++        for (i, place) in places.iter_mut().enumerate().rev() {
++            if behind.is_some_and(|who| who != place.who) {
++                other = i + 1;
++            }
++            behind = Some(place.who);
++            place.other = other;
++        }
++        Self(places)
++    }
++
++    /// Whether any owner but `copy` writes a byte of `[from, to)`.
++    fn touches_other(&self, copy: usize, from: usize, to: usize) -> bool {
++        if from >= to {
++            return false;
++        }
++        let at = self.0.partition_point(|p| p.to <= from);
++        let Some(place) = self.0.get(at).filter(|p| p.from < to) else {
++            return false;
++        };
++        place.who != Some(copy) || self.0.get(place.other).is_some_and(|o| o.from < to)
++    }
++}
++
++#[cfg(test)]
++mod tests {
++    use super::{Places, SCANS, Writers};
++    use crate::host::{join_copy_ranges, join_ranges, touches};
++
++    /// The answer by looking at each range.
++    fn touches_other(
++        written: &[(usize, usize)],
++        by_copy: &[(usize, usize, usize)],
++        copy: usize,
++        from: usize,
++        to: usize,
++    ) -> bool {
++        touches(written, from, to)
++            && by_copy
++                .iter()
++                .any(|&(owner, a, b)| owner != copy && a < to && b > from)
++    }
++
++    /// The same numbers in each run.
++    fn numbers() -> impl FnMut(usize) -> usize {
++        let mut state = 0x9E37_79B9_7F4A_7C15u64;
++        move |n| {
++            state ^= state << 13;
++            state ^= state >> 7;
++            state ^= state << 17;
++            (state >> 20) as usize % n
++        }
++    }
++
++    #[test]
++    fn answers_as_each_range_looked_at() {
++        let mut below = numbers();
++        // How often the answer was yes, no with nothing there, and no with the copy's own there.
++        let mut met = [0u32; 3];
++        for case in 0..3_000 {
++            // From few ranges over much memory to many over little; owner 0 is a read-back, and the
++            // others are as far apart as pointers are.
++            let (bytes, owners) = (16 << below(6), 1 + below(6));
++            let owner = |n: usize| n * 0x7FF6_1234_5670;
++            let (mut written, mut by_copy) = (Vec::new(), Vec::new());
++            // (Joined to in several goes, as submissions join the line.)
++            for _ in 0..1 + below(3) {
++                let more: Vec<(usize, usize, usize)> = (0..below(40))
++                    .map(|_| {
++                        let from = below(bytes);
++                        // Empty ones too, and some of the whole memory.
++                        let len = if below(30) == 0 { bytes } else { below(9) };
++                        (owner(below(owners + 1)), from, from + len)
++                    })
++                    .collect();
++                join_ranges(&mut written, more.iter().map(|&(_, a, b)| (a, b)));
++                join_copy_ranges(&mut by_copy, more);
++                let writers = Writers::new(&written, &by_copy);
++                let places = Places::of(&by_copy);
++                for _ in 0..200 {
++                    let from = below(bytes + 4);
++                    let to = if below(20) == 0 {
++                        from.saturating_sub(below(3))
++                    } else {
++                        from + below(bytes / 2)
++                    };
++                    let copy = owner(below(owners + 2));
++                    let wanted = touches_other(&written, &by_copy, copy, from, to);
++                    let said =
++                        format!("case {case}: {copy:#x} {from}..{to} in {by_copy:?}: {places:?}");
++                    assert_eq!(places.touches_other(copy, from, to), wanted, "{said}");
++                    assert_eq!(writers.touches_other(copy, from, to), wanted, "{said}");
++                    met[if wanted {
++                        0
++                    } else {
++                        1 + usize::from(touches(&written, from, to))
++                    }] += 1;
++                }
++            }
++        }
++        assert!(met.iter().all(|&n| n > 10_000), "{met:?}");
++    }
++
++    #[test]
++    fn touching_ranges_do_not_meet() {
++        let places = Places::of(&[
++            (1, 0x1000, 0x2000),
++            (2, 0x2000, 0x3000),
++            (3, 0x2000, 0x2800),
++        ]);
++        assert!(!places.touches_other(1, 0x1000, 0x2000));
++        assert!(places.touches_other(1, 0x1000, 0x2001));
++        assert!(places.touches_other(2, 0x1fff, 0x3000));
++        assert!(!places.touches_other(2, 0x2800, 0x3000));
++        assert!(places.touches_other(2, 0x27ff, 0x2800));
++        assert!(!places.touches_other(9, 0x3000, 0x9000));
++        assert!(!places.touches_other(9, 0x1800, 0x1800));
++        assert!(!Places::of(&[]).touches_other(9, 0, usize::MAX));
++    }
++
++    #[test]
++    fn the_order_is_made_only_when_it_is_asked_for_often() {
++        let (written, by_copy) = ([(0x1000, 0x2000)], [(1, 0x1000, 0x2000)]);
++        let writers = Writers::new(&written, &by_copy);
++        for _ in 0..SCANS {
++            // Memory nobody writes is not looked for in the ranges at all.
++            assert!(!writers.touches_other(1, 0x2000, 0x3000));
++            assert!(!writers.touches_other(1, 0x1000, 0x2000));
++        }
++        assert!(writers.places.get().is_none());
++        assert!(!writers.touches_other(1, 0x1000, 0x2000));
++        assert!(writers.places.get().is_some());
++    }
++
++    /// Refreshes over bytes their own copy's shaders write, against the ranges in the air, by each
++    /// range looked at, by [`Writers`] and by the order made at once:
++    /// `cargo test --release -p larp-gpu --lib -- --ignored --nocapture time_refreshes_against_the_air`.
++    #[test]
++    #[ignore = "a measurement"]
++    fn time_refreshes_against_the_air() {
++        use std::hint::black_box;
++        let mut below = numbers();
++        for ranges in [30, 100, 300, 1_000, 3_000] {
++            // Ranges of 100 copies of 4 MiB, which are not in the order of their memory.
++            let by: Vec<(usize, usize, usize)> = (0..ranges)
++                .map(|i| {
++                    let from = (i % 100) * 0x40_0000 + (i / 100) * 0x4000;
++                    (1 + i % 100 * 37 % 101, from, from + 0x800)
++                })
++                .collect();
++            let (mut written, mut by_copy) = (Vec::new(), Vec::new());
++            join_ranges(&mut written, by.iter().map(|&(_, a, b)| (a, b)));
++            join_copy_ranges(&mut by_copy, by.iter().copied());
++            for refreshes in [5, SCANS, SCANS + 1, 100, 700, 7_000] {
++                let asked: Vec<(usize, usize, usize)> =
++                    (0..refreshes).map(|_| by[below(ranges)]).collect();
++                let mut best = [f64::MAX; 4];
++                let mut time = |i: usize, f: &dyn Fn()| {
++                    for _ in 0..50 {
++                        let began = std::time::Instant::now();
++                        f();
++                        best[i] = best[i].min(began.elapsed().as_nanos() as f64 / 1e3);
++                    }
++                };
++                let (written, by_copy) = (black_box(&written[..]), black_box(&by_copy[..]));
++                time(0, &|| {
++                    for &(copy, from, to) in &asked {
++                        black_box(touches_other(written, by_copy, copy, from, to));
++                    }
++                });
++                time(1, &|| {
++                    let writers = Writers::new(written, by_copy);
++                    for &(copy, from, to) in &asked {
++                        black_box(writers.touches_other(copy, from, to));
++                    }
++                });
++                time(2, &|| {
++                    let places = Places::of(by_copy);
++                    for &(copy, from, to) in &asked {
++                        black_box(
++                            touches(written, from, to) && places.touches_other(copy, from, to),
++                        );
++                    }
++                });
++                time(3, &|| {
++                    black_box(Places::of(by_copy));
++                });
++                eprintln!(
++                    "AIR {ranges:5} ranges, {refreshes:5} refreshes: each looked at {:8.1} us, as it is {:8.1}, in \
++                     order at once {:8.1} (putting them in order {:6.1})",
++                    best[0], best[1], best[2], best[3]
++                );
++            }
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/list/wait_tests.rs b/crates/larp-gpu/src/list/wait_tests.rs
+index 9be5c4a..5fbedad 100644
+--- a/crates/larp-gpu/src/list/wait_tests.rs
++++ b/crates/larp-gpu/src/list/wait_tests.rs
+@@ -577,3 +577,207 @@ fn now_reports_the_current_value() {
+     };
+     assert_eq!(wait.now(), Some(word));
+ }
++
++#[test]
++#[ignore = "requires a D3D12 adapter with enhanced barriers"]
++fn the_titles_submissions_are_timed_by_stage() {
++    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++
++    use crate::submitzones::{Place, looked_through, timed};
++    let name = "the_titles_submissions_are_timed_by_stage";
++    crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_CARD_TIMES", "1")], || {
++        let Some(host) = host() else {
++            eprintln!("skipped: no host GPU here");
++            return;
++        };
++        println!("D3D12 adapter: {}", adapter_name(host));
++        assert!(late(), "test requires deferred submissions");
++        let queue = queue(DIRECT);
++        let before = timed(Place::Execute);
++        submit(&queue, &list(DIRECT, false));
++        let after = timed(Place::Execute);
++        assert_eq!(after.0 - before.0, 1, "one call of the title's, one submission in the line");
++        assert!(after.1 > before.1, "the host's execute took no time");
++
++        // Two ranges of a buffer that shaders write, in the air while a list refreshes the buffer.
++        let bytes = 1 << 18;
++        // SAFETY: memory of the test's own, for the rest of its process.
++        let at = unsafe { VirtualAlloc(null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
++        assert_ne!(at, 0);
++        crate::shadow::register(at, at as u64, bytes as u64);
++        let copy = crate::shadow::find(at as u64, 4096).expect("a copy of the buffer");
++        let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, 4096);
++        let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
++        for (declared, refreshed) in [(2, 0), (0, 3)] {
++            let next = list(DIRECT, false);
++            let to = crate::list::host_list(next.0).expect("a host list");
++            for i in 0..declared {
++                copy.gpu_writes(to, at as u64 + i * 0x1_0000, 4096);
++            }
++            for i in 0..refreshed {
++                copy.refresh(to, at as u64 + 0x2_0000 + i * 0x4000, 4096, ask);
++            }
++            submit(&queue, &next);
++        }
++        assert!(gate.is_closed(), "the test gate timed out during submission");
++        let l = looked_through();
++        assert_eq!((l.writes, l.refreshes), (2, 3));
++        assert_eq!((l.in_the_air, l.pending, l.most_pending), (2, 6, 2));
++
++        // A refresh of bytes a flight writes, of memory whose writes nobody notes: the flights are
++        // settled, and the line says why and for how long.
++        crate::shadow::BETWEEN_LOOKS.set(Some(Box::new(move || {
++            sleep(Duration::from_millis(20));
++            drop(gate);
++        })));
++        let next = list(DIRECT, false);
++        copy.refresh(crate::list::host_list(next.0).expect("a host list"), at as u64, 4096, ask);
++        submit(&queue, &next);
++        let line = crate::submitzones::by_stage(1.0);
++        println!("{line}");
++        assert!(line.contains("not write-watched 1 times, "), "{line}");
++        assert!(line.contains("no snapshot 0 times, 0.00 (0.00)"), "{line}");
++    });
++}
++
++/// A page of the write watch.
++const PAGE: u64 = 1 << 16;
++/// What the card writes in the tests below, and what the title does.
++const CARD: u32 = 0x1234_5678;
++const TITLE: u32 = 0x5566_7788;
++
++/// Title memory of the test's own, for the rest of its process, whose writes the kernel notes, with
++/// a buffer over all of it.
++fn watched_memory(bytes: u64) -> u64 {
++    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
++    // SAFETY: no memory of anyone else's.
++    let at = unsafe { VirtualAlloc(null(), bytes as usize, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
++    assert!(!at.is_null());
++    crate::shadow::register(at as usize, at as u64, bytes);
++    at as u64
++}
++
++/// The title writes its word at `at`.
++fn title_writes(at: u64) {
++    // SAFETY: a word of the memory of one of these tests.
++    unsafe { (at as *mut u32).write_volatile(TITLE) };
++}
++
++/// Submits a list told to write `len` bytes of `copy` at `at`, which writes the card's word at each
++/// of `words`, behind a gate of its own.
++fn card_writes(
++    host: &'static Host,
++    queue: &GuestObject,
++    copy: &std::sync::Arc<crate::shadow::Shadow>,
++    (at, len): (u64, u64),
++    words: &[u64],
++) -> QueueGate {
++    use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList2, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER};
++    use windows::core::Interface;
++
++    let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
++    let next = list(DIRECT, false);
++    let to = crate::list::host_list(next.0).expect("a host list");
++    copy.refresh(to, at, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
++    copy.gpu_writes(to, at, len);
++    let to: ID3D12GraphicsCommandList2 = to.list.cast().expect("a list that writes numbers");
++    let numbers: Vec<_> =
++        words.iter().map(|&at| D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: copy.gpu(at), Value: CARD }).collect();
++    // SAFETY: a recording list; the numbers lie in the copy's buffer.
++    unsafe { to.WriteBufferImmediate(numbers.len() as u32, numbers.as_ptr(), None) };
++    submit(queue, &next);
++    gate
++}
++
++/// Submits a list that reads `len` bytes of each of `copies` at an address.
++fn card_reads(queue: &GuestObject, copies: &[(&std::sync::Arc<crate::shadow::Shadow>, u64, u64)]) {
++    let next = list(DIRECT, false);
++    let to = crate::list::host_list(next.0).expect("a host list");
++    for &(copy, at, len) in copies {
++        copy.refresh(to, at, len, crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, len));
++    }
++    submit(queue, &next);
++}
++
++/// Waits for `there`; whether it came.
++fn comes(there: impl Fn() -> bool) -> bool {
++    let until = Instant::now() + TIMEOUT;
++    while !there() && Instant::now() < until {
++        sleep(Duration::from_millis(1));
++    }
++    there()
++}
++
++/// The words `copy` holds at `at`.
++fn held<const N: usize>(copy: &crate::shadow::Shadow, at: [u64; N]) -> [u32; N] {
++    at.map(|at| u32::from_ne_bytes(copy.held_for_test(at, 4).try_into().unwrap()))
++}
++
++/// Four pages of title memory with two copies: one of a buffer over the first three, which shaders
++/// write, and one of a buffer over all, which they read. Both hold the memory as it is now.
++fn two_copies(queue: &GuestObject) -> (u64, [std::sync::Arc<crate::shadow::Shadow>; 2]) {
++    let at = watched_memory(4 * PAGE);
++    crate::shadow::register(at as usize + 1, at, 3 * PAGE);
++    let copies = [3, 4].map(|pages| crate::shadow::find(at, pages * PAGE).expect("a copy of the buffer"));
++    let [written, read] = &copies;
++    assert!(!std::sync::Arc::ptr_eq(written, read), "two copies of the memory");
++    assert!(!written.carded() && !read.carded(), "copies the processor maps");
++    card_reads(queue, &[(written, at, 3 * PAGE), (read, at, 4 * PAGE)]);
++    (at, copies)
++}
++
++/// A flight writes two pages through one copy of title memory, and the title a word in the first of
++/// them. The next submission reads both through another copy, which its plan has the card fill from
++/// the first copy. The flight lands before (0) or after (1) the plan is looked through again
++/// (`crate::host::AROUND_RECHECK`). What the reader holds then: the title's word, and the card's in
++/// both pages; `again` is what the timed line says of second askings.
++fn read_through_another_copy(name: &str, moment: usize, again: &str) {
++    crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_CARD_TIMES", "1")], || {
++        let Some(host) = host() else {
++            eprintln!("skipped: no host GPU here");
++            return;
++        };
++        println!("D3D12 adapter: {}", adapter_name(host));
++        assert!(late(), "test requires deferred submissions");
++        assert!(host.card_ready(), "test requires the card's own copies between buffers");
++        let queue = queue(DIRECT);
++        let (at, [written, read]) = two_copies(&queue);
++        let words = [at, at + 1024, at + PAGE + 1024];
++        let flight = card_writes(host, &queue, &written, (at, 2 * PAGE), &words[1..]);
++        title_writes(at);
++        let landed = std::rc::Rc::new(std::cell::Cell::new(false));
++        let seen = landed.clone();
++        crate::host::AROUND_RECHECK.with(|h| {
++            h[moment].set(Some(Box::new(move || {
++                drop(flight);
++                seen.set(comes(|| !crate::host::in_the_air(at as usize, 2 * PAGE as usize)));
++            })));
++        });
++        card_reads(&queue, &[(&read, at, 2 * PAGE)]);
++        assert!(landed.get(), "the flight did not land where this test needs it");
++        assert!(comes(|| written.pending_ranges() + read.pending_ranges() == 0));
++        let line = crate::submitzones::by_stage(1.0);
++        println!("{line}");
++        assert_eq!(held(&read, words), [TITLE, CARD, CARD]);
++        assert!(line.contains(again), "{line}");
++    });
++}
++
++/// The flight lands after the title's word took the card's copy off the plan: nothing blocks the
++/// submission any more, and the reader's refresh is told of the page only the card wrote.
++#[test]
++#[ignore = "requires a D3D12 adapter with enhanced barriers"]
++fn a_flight_that_lands_under_a_dropped_plan_is_read_whole() {
++    let name = "a_flight_that_lands_under_a_dropped_plan_is_read_whole";
++    read_through_another_copy(name, 1, "taken off the card's plan 1 times");
++}
++
++/// The flight lands before the plan is looked through again: the card's copy stays on the plan, and
++/// the copy it reads has the title's word by then.
++#[test]
++#[ignore = "requires a D3D12 adapter with enhanced barriers"]
++fn a_flight_that_lands_under_the_plan_leaves_no_title_bytes_behind() {
++    let name = "a_flight_that_lands_under_the_plan_leaves_no_title_bytes_behind";
++    read_through_another_copy(name, 0, "taken off the card's plan 0 times");
++}
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 688cdf5..af1d031 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -264,6 +264,13 @@ pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+ /// takes for copies in the card's memory.
+ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ 
++#[cfg(test)]
++thread_local! {
++    /// For tests: done once by this thread's next `Shadow::merge_under_writes`,
++    /// between its look at the ranges shaders may be writing and the rest.
++    pub(crate) static BETWEEN_LOOKS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
++}
++
+ /// The host copies of big title buffers are in the card's own memory
+ /// (since one run showed it holds: the BVH skinning list went from 50.5 to
+ /// 4.5 ms on the card).
+@@ -2823,6 +2830,11 @@ impl Shadow {
+         list.defer_gpu_write(self, address as usize, len as usize);
+     }
+ 
++    /// How many ranges of the copy shaders may be writing.
++    pub(crate) fn pending_ranges(&self) -> usize {
++        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
++    }
++
+     /// At submission: a card copy of a flight writes `[address, address +
+     /// len)` of this copy from another copy's bytes (`crate::host`'s
+     /// refreshes done on the card, its `Closed` ranges). As [`Shadow::writing`]
+@@ -3209,6 +3221,14 @@ impl Shadow {
+         })
+     }
+ 
++    /// The copy's `len` bytes at `address`, of one the processor maps.
++    #[cfg(test)]
++    pub(crate) fn held_for_test(&self, address: u64, len: usize) -> Vec<u8> {
++        assert!(!self.data.is_null() && address >= self.start && address + len as u64 <= self.start + self.len);
++        // SAFETY: inside the copy's mapping; nothing writes it now.
++        unsafe { std::slice::from_raw_parts(self.data.add((address - self.start) as usize), len) }.to_vec()
++    }
++
+     /// Where [`Shadow::stale_why`] says yes: puts the bytes the
+     /// title changed into the copy, in the ranges shaders may be writing,
+     /// and only those bytes, so that what the shaders write beside them
+@@ -3222,15 +3242,14 @@ impl Shadow {
+     /// snapshot, so the compare after the card ran takes them for the
+     /// title's and not the shaders').
+     ///
+-    /// Whether the caller must still settle the flights: the journal
+-    /// cannot say what was written, a snapshot is missing, or `runs_left`
+-    /// ran out. Pages done before that stay done.
+-    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> bool {
++    /// Why the caller must still settle the flights, if it must: a place
++    /// of [`MERGE_SETTLES`]. Pages done before that stay done.
++    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> Option<usize> {
+         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
+         let (from, to) = (address.max(start), (address + len).min(end));
+         // Memory the GPU owns: the title's bytes are never put in.
+         if from >= to || self.owned {
+-            return false;
++            return None;
+         }
+         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
+         // flight writes them over whatever is put in now, and the step
+@@ -3244,11 +3263,14 @@ impl Shadow {
+                 .collect()
+         };
+         if busy.is_empty() {
+-            return false;
++            return None;
++        }
++        #[cfg(test)]
++        if let Some(then) = BETWEEN_LOOKS.take() {
++            then();
+         }
+         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+-            MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
+-            return true;
++            return Some(0);
+         }
+         let base = start / PAGE;
+         let mut title = vec![0u8; PAGE];
+@@ -3270,8 +3292,7 @@ impl Shadow {
+                     .collect();
+                 Some((now, stale))
+             }) else {
+-                MERGE_SETTLES[1].fetch_add(1, Ordering::Relaxed);
+-                return true;
++                return Some(1);
+             };
+             for page in stale {
+                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
+@@ -3302,8 +3323,7 @@ impl Shadow {
+                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
+                     let runs = changed_runs(title, held);
+                     if runs.len() > *runs_left {
+-                        MERGE_SETTLES[3].fetch_add(1, Ordering::Relaxed);
+-                        return true;
++                        return Some(3);
+                     }
+                     *runs_left -= runs.len();
+                     for (r, m) in runs {
+@@ -3314,8 +3334,7 @@ impl Shadow {
+                     }
+                 } else {
+                     let Some(snapshot) = before.as_mut() else {
+-                        MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+-                        return true;
++                        return Some(2);
+                     };
+                     // SAFETY: the snapshot's allocation holds the copy's
+                     // bytes at the copy's offsets (`writing`), and these
+@@ -3343,7 +3362,7 @@ impl Shadow {
+                 }
+             }
+         }
+-        false
++        None
+     }
+ 
+     /// At submission: copies what changed of `[address, address + len)`
+diff --git a/crates/larp-gpu/src/submitzones.rs b/crates/larp-gpu/src/submitzones.rs
+index b1641ac..e0cf27c 100644
+--- a/crates/larp-gpu/src/submitzones.rs
++++ b/crates/larp-gpu/src/submitzones.rs
+@@ -22,6 +22,8 @@ pub(crate) enum Place {
+     // `Host::submit`, stage by stage.
+     /// Waiting for the submission lock.
+     Lock,
++    /// Where to cut the title's submission into groups (`crate::host::sendprep`).
++    Split,
+     /// `plan_card_order`.
+     Plan,
+     /// `late_blocked` and the settle or wait it asks for.
+@@ -47,7 +49,8 @@ pub(crate) enum Place {
+     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
+     /// card clock's signal.
+     Execute,
+-    /// After the send: the ranges the flight declares, until the return.
++    /// After the send: the ranges the flight declares and its joining the
++    /// line, until the next group or the return.
+     After,
+     /// A submission that is waited for: from its execute to the return.
+     Sync,
+@@ -88,17 +91,113 @@ pub(crate) enum Kind {
+ thread_local! {
+     /// The zone of the stage this thread is in.
+     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
+-    /// With `LARP_CARD_TIMES`: the stage of `Host::submit` this thread is
+-    /// in and when it began ([`STAGE_US`]).
++    /// With `LARP_CARD_TIMES`: the stage of a submission this thread is
++    /// in and when it began ([`STAGE_NS`]).
+     static TIMED: Cell<Option<(Place, std::time::Instant)>> = const { Cell::new(None) };
++    /// With `LARP_CARD_TIMES`: nanoseconds the submission this thread is in
++    /// has spent in each stage so far.
++    static STAGE_SO_FAR: Cell<[u64; STAGES]> = const { Cell::new([0; STAGES]) };
+ }
+ 
+-/// The stages of `Host::submit` up to [`Place::Sync`].
++/// The stages of a submission up to [`Place::Sync`].
+ const STAGES: usize = Place::Sync as usize + 1;
+ 
+-/// With `LARP_CARD_TIMES`: microseconds the submissions spent in each
+-/// stage since the last line, on whatever thread prepared them ([`report`]).
+-static STAGE_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
++/// With `LARP_CARD_TIMES`: nanoseconds the submissions spent in each
++/// stage since the last line, on whatever thread prepared them ([`report`]),
++/// and the most one of them did.
++static STAGE_NS: [Seen; STAGES] = [const { Seen::new() }; STAGES];
++
++/// A number of each submission: all of them together, and the most in one.
++struct Seen(AtomicU64, AtomicU64);
++
++impl Seen {
++    const fn new() -> Self {
++        Self(AtomicU64::new(0), AtomicU64::new(0))
++    }
++
++    fn add(&self, all: u64, most: u64) {
++        self.0.fetch_add(all, Ordering::Relaxed);
++        self.1.fetch_max(most, Ordering::Relaxed);
++    }
++
++    /// Both since the last time.
++    fn take(&self) -> (u64, u64) {
++        (self.0.swap(0, Ordering::Relaxed), self.1.swap(0, Ordering::Relaxed))
++    }
++}
++
++/// What preparing a group of lists looks through ([`looked`]).
++#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
++pub(crate) struct Looked {
++    /// The lists' steps, and of them the refreshes of host copies and the
++    /// ranges their shaders are declared to write.
++    pub(crate) steps: u64,
++    pub(crate) refreshes: u64,
++    pub(crate) writes: u64,
++    /// The ranges flights in the air may write, joined per host copy: each
++    /// refresh is held against them.
++    pub(crate) in_the_air: u64,
++    /// The ranges shaders may be writing in the copy refreshed, over all
++    /// the refreshes, and the most in one copy.
++    pub(crate) pending: u64,
++    pub(crate) most_pending: u64,
++}
++
++/// [`Looked`] of the groups prepared since the last line, in its order
++/// (`most_pending` as the most of `pending`), and how many groups.
++static LOOKED: [Seen; 5] = [const { Seen::new() }; 5];
++static GROUPS: AtomicU64 = AtomicU64::new(0);
++
++/// In a submission that is timed (`LARP_CARD_TIMES`): what preparing the
++/// next group of its lists looks through. The time counting it takes is not
++/// the submission's.
++pub(crate) fn looked(count: impl FnOnce() -> Looked) {
++    let Some((place, since)) = TIMED.with(|t| t.get()) else { return };
++    let began = std::time::Instant::now();
++    let l = count();
++    for (seen, (all, most)) in LOOKED.iter().zip([
++        (l.steps, l.steps),
++        (l.refreshes, l.refreshes),
++        (l.writes, l.writes),
++        (l.in_the_air, l.in_the_air),
++        (l.pending, l.most_pending),
++    ]) {
++        seen.add(all, most);
++    }
++    GROUPS.fetch_add(1, Ordering::Relaxed);
++    TIMED.with(|t| t.set(Some((place, since + began.elapsed()))));
++}
++
++/// With `LARP_CARD_TIMES`: since the last line, the submissions that settled
++/// the flights because title bytes could not be put in beside what they
++/// write, by why (`crate::shadow::MERGE_SETTLES`), and the nanoseconds they
++/// waited.
++static MERGE_SETTLED: [(AtomicU64, Seen); 4] = [const { (AtomicU64::new(0), Seen::new()) }; 4];
++
++/// In a submission that is timed (`LARP_CARD_TIMES`): it settled the flights
++/// for reason `why` of [`MERGE_SETTLED`], for so long.
++pub(crate) fn merge_settled(why: usize, waited: std::time::Duration) {
++    if TIMED.with(|t| t.get()).is_none() {
++        return;
++    }
++    let (count, ns) = &MERGE_SETTLED[why];
++    count.fetch_add(1, Ordering::Relaxed);
++    let waited = waited.as_nanos() as u64;
++    ns.add(waited, waited);
++}
++
++/// With `LARP_CARD_TIMES`: since the last line, the submissions that asked the
++/// write watch again because the flights had landed that wrote the source of
++/// a step taken off the card's plan (`crate::host`'s `recheck_plan`).
++static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
++
++/// In a submission that is timed (`LARP_CARD_TIMES`): counts it in
++/// [`ASKED_AGAIN`].
++pub(crate) fn asked_again() {
++    if TIMED.with(|t| t.get()).is_some() {
++        ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
++    }
++}
+ 
+ /// Submissions timed since the last line.
+ static TIMED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
+@@ -165,15 +264,46 @@ fn time_to(next: Option<Place>) {
+     if let Some((place, since)) = TIMED.with(|t| t.replace(next.map(|p| (p, now)))) {
+         let i = place as usize;
+         if i < STAGES {
+-            STAGE_US[i].fetch_add(now.duration_since(since).as_micros() as u64, Ordering::Relaxed);
++            STAGE_SO_FAR.with(|s| {
++                let mut ns = s.get();
++                ns[i] += now.duration_since(since).as_nanos() as u64;
++                s.set(ns);
++            });
++        }
++    }
++    if next.is_none() {
++        for (seen, ns) in STAGE_NS.iter().zip(STAGE_SO_FAR.with(|s| s.replace([0; STAGES]))) {
++            seen.add(ns, ns);
+         }
+     }
+ }
+ 
++/// How many submissions were timed since the last line, and nanoseconds of
++/// them in `place`.
++#[cfg(test)]
++pub(crate) fn timed(place: Place) -> (u64, u64) {
++    (TIMED_SUBMISSIONS.load(Ordering::Relaxed), STAGE_NS[place as usize].0.load(Ordering::Relaxed))
++}
++
++/// What the groups prepared since the last line looked through, together.
++#[cfg(test)]
++pub(crate) fn looked_through() -> Looked {
++    let all = |i: usize| LOOKED[i].0.load(Ordering::Relaxed);
++    Looked {
++        steps: all(0),
++        refreshes: all(1),
++        writes: all(2),
++        in_the_air: all(3),
++        pending: all(4),
++        most_pending: LOOKED[4].1.load(Ordering::Relaxed),
++    }
++}
++
+ /// The words of a stage in [`report`].
+ fn stage_words(i: usize) -> &'static str {
+     [
+         "the submission lock",
++        "splitting it",
+         "plan_card_order",
+         "late_blocked",
+         "sweep",
+@@ -193,28 +323,68 @@ fn stage_words(i: usize) -> &'static str {
+     ][i]
+ }
+ 
+-/// With `LARP_CARD_TIMES`: an INFO line of the CPU time the submissions
+-/// took per frame, by stage, the heaviest first.
+-pub(crate) fn report(frames: f64) {
+-    if !crate::cardzones::times() || frames <= 0.0 {
+-        return;
+-    }
+-    let us: [u64; STAGES] = std::array::from_fn(|i| STAGE_US[i].swap(0, Ordering::Relaxed));
++/// The CPU time the submissions took since the last line, over the `frames`
++/// presented since: by stage, the heaviest first, each with the most in one
++/// submission; what preparing them looked through ([`Looked`]); their
++/// settles for title bytes ([`MERGE_SETTLED`]), each reason's longest beside
++/// its milliseconds a frame; and [`ASKED_AGAIN`].
++pub(crate) fn by_stage(frames: f64) -> String {
++    let ns: [(u64, u64); STAGES] = std::array::from_fn(|i| STAGE_NS[i].take());
+     let count = TIMED_SUBMISSIONS.swap(0, Ordering::Relaxed);
+-    let total: u64 = us.iter().sum();
++    let total: u64 = ns.iter().map(|n| n.0).sum();
+     let mut order: Vec<usize> = (0..STAGES).collect();
+-    order.sort_by_key(|&i| std::cmp::Reverse(us[i]));
++    order.sort_by_key(|&i| std::cmp::Reverse(ns[i].0));
+     let parts: Vec<String> = order
+         .iter()
+-        .filter(|&&i| us[i] > 0)
+-        .map(|&i| format!("{} {:.2}", stage_words(i), us[i] as f64 / 1e3 / frames))
++        .filter(|&&i| ns[i].0 > 0)
++        .map(|&i| format!("{} {:.2} ({:.2})", stage_words(i), ns[i].0 as f64 / 1e6 / frames, ns[i].1 as f64 / 1e6))
+         .collect();
+-    tracing::info!(
+-        "the submissions' CPU time by stage (LARP_CARD_TIMES), ms per frame over {frames:.0} frames: {:.2} in all, \
+-         {:.1} submissions a frame; {}",
+-        total as f64 / 1e3 / frames,
++    let groups = GROUPS.swap(0, Ordering::Relaxed);
++    let looked: [(u64, u64); 5] = std::array::from_fn(|i| LOOKED[i].take());
++    // Per group of lists, the last per refresh.
++    let of = [groups, groups, groups, groups, looked[1].0];
++    let words = [
++        "steps",
++        "of them refreshes",
++        "declared shader writes",
++        "ranges flights in the air may write",
++        "ranges shaders may be writing in the copy a refresh is of",
++    ];
++    let looked: Vec<String> = (0..5)
++        .map(|i| format!("{} {:.1} ({})", words[i], looked[i].0 as f64 / of[i].max(1) as f64, looked[i].1))
++        .collect();
++    let settled: Vec<String> = MERGE_SETTLED
++        .iter()
++        .zip(["not write-watched", "the journal could not say", "no snapshot", "too many changed runs"])
++        .map(|((count, ns), why)| {
++            let (count, (all, most)) = (count.swap(0, Ordering::Relaxed), ns.take());
++            format!("{why} {count} times, {:.2} ({:.2})", all as f64 / 1e6 / frames, most as f64 / 1e6)
++        })
++        .collect();
++    format!(
++        "{:.2} in all, {:.1} submissions a frame; {}; prepared in {:.1} groups of lists a frame, each against \
++         on average (at most): {}; flights settled for the title's bytes under shader writes: {}; the write watch \
++         asked again for flights landed under a step taken off the card's plan {} times",
++        total as f64 / 1e6 / frames,
+         count as f64 / frames,
+-        parts.join(", ")
++        parts.join(", "),
++        groups as f64 / frames,
++        looked.join(", "),
++        settled.join(", "),
++        ASKED_AGAIN.swap(0, Ordering::Relaxed)
++    )
++}
++
++/// With `LARP_CARD_TIMES`: INFO lines of the submissions' CPU time by stage
++/// ([`by_stage`]) and of the title's present by part.
++pub(crate) fn report(frames: f64) {
++    if !crate::cardzones::times() || frames <= 0.0 {
++        return;
++    }
++    tracing::info!(
++        "the submissions' CPU time by stage (LARP_CARD_TIMES), ms per frame over {frames:.0} frames (the most in one \
++         submission): {}",
++        by_stage(frames)
+     );
+     let p: [f64; PRESENT_PARTS] =
+         std::array::from_fn(|i| PRESENT_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);
+@@ -241,6 +411,7 @@ fn of(place: Place) -> Zone {
+     }
+     Zone::at(match place {
+         Place::Lock => at!("submit: the submission lock"),
++        Place::Split => at!("submit: where to split it"),
+         Place::Plan => at!("submit: plan_card_order"),
+         Place::Blocked => at!("submit: late_blocked"),
+         Place::Sweep => at!("submit: sweep"),
+@@ -288,7 +459,8 @@ pub(crate) fn enter(place: Place) -> Opened {
+     Opened { zone: Some(zone), outer, timed: false }
+ }
+ 
+-/// `Host::submit` until the guard goes: its first stage is the lock.
++/// A submission, the title's (`Host::send_late`) or one of the layer's own
++/// (`Host::submit`), until the guard goes: its first stage is the lock.
+ pub(crate) fn submission() -> Opened {
+     if crate::cardzones::times() {
+         TIMED_SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
+@@ -321,7 +493,8 @@ impl Drop for Opened {
+ 
+ /// The next stage of a submission (or the next part of a place).
+ pub(crate) fn to(place: Place) {
+-    if (place as usize) < STAGES && TIMED.with(|t| t.get().is_some()) {
++    // (A place that is no stage ends the stage before it and is not counted.)
++    if TIMED.with(|t| t.get().is_some()) {
+         time_to(Some(place));
+     }
+     if !larp_tracy::ON {
+diff --git a/crates/larp-gpu/src/watch.rs b/crates/larp-gpu/src/watch.rs
+index 309a971..d647f9e 100644
+--- a/crates/larp-gpu/src/watch.rs
++++ b/crates/larp-gpu/src/watch.rs
+@@ -457,12 +457,19 @@ pub(crate) fn writes_into(start: usize, end: usize, out: &mut Vec<(usize, u64)>)
+     out.clear();
+     let (first, last) = (start / PAGE, end.div_ceil(PAGE));
+     // Fast read-only path: when asked ahead for the submission, parallel
+-    // refresh threads share the journal without serializing on a mutex.
++    // refresh threads share the journal without serializing on a mutex. So
++    // they do for a view the title has not written since it was last taken,
++    // which most refreshes are.
+     {
+         let j = journal_read();
+         if let Some(asked) = writes_ahead_into(&j, first, last, out) {
+             return Some(asked);
+         }
++        if clean_view(&guards(), first, last) {
++            crate::vmcalls::spared();
++            out.extend(j.written.range(first..last).map(|(&p, &w)| (p, w)));
++            return Some(j.asked);
++        }
+     }
+     let mut j = journal_write();
+     let j = &mut *j;
+@@ -758,6 +765,17 @@ fn known_view(g: &Guards, block: usize) -> bool {
+     g.views.contains(&block) || g.protected.contains(&block) || g.absent.contains(&block)
+ }
+ 
++/// Whether `[first, last)` is a known view with no block written, mapped or
++/// new since each was last taken: [`guard`] would find nothing to do. Asked
++/// with the journal held (then the guards, the order [`writes_into`] and
++/// [`ask_once`] take them in): what took the blocks noted them in the journal
++/// under its exclusive lock, so the journal has every write to them, each
++/// with a number no higher than its last asking's, and a write from now on
++/// opens its block and gets a higher one.
++fn clean_view(g: &Guards, first: usize, last: usize) -> bool {
++    g.views.contains(&first) && first_missing(&g.clean, first, last) == last
++}
++
+ fn guards() -> std::sync::MutexGuard<'static, Guards> {
+     locked(&GUARDS, 0)
+ }
+@@ -2615,6 +2633,87 @@ mod tests {
+         assert_eq!(block_runs(10, 10, &[]), []);
+     }
+ 
++    /// A view of this test's own, of `blocks` blocks, given back when dropped.
++    struct View(usize);
++
++    impl View {
++        fn new(blocks: usize) -> View {
++            use windows_sys::Win32::Foundation::{CloseHandle, INVALID_HANDLE_VALUE};
++            use windows_sys::Win32::System::Memory::{
++                CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE,
++            };
++            let len = blocks * BLOCK;
++            // SAFETY: memory of the test's own; the view keeps the mapping.
++            unsafe {
++                let mapping =
++                    CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, len as u32, std::ptr::null());
++                assert!(!mapping.is_null());
++                let view = MapViewOfFile(mapping, FILE_MAP_ALL_ACCESS, 0, 0, len);
++                CloseHandle(mapping);
++                assert!(!view.Value.is_null());
++                View(view.Value as usize)
++            }
++        }
++    }
++
++    impl Drop for View {
++        fn drop(&mut self) {
++            use windows_sys::Win32::System::Memory::{MEMORY_MAPPED_VIEW_ADDRESS, UnmapViewOfFile};
++            title_memory_remapped(self.0, 1);
++            // SAFETY: the view this made.
++            unsafe { UnmapViewOfFile(MEMORY_MAPPED_VIEW_ADDRESS { Value: self.0 as *mut _ }) };
++        }
++    }
++
++    /// Asked again with nothing written since, a view is answered while others read the journal,
++    /// and as before: the pages with the asking that found them written. A write by the title is
++    /// in the next answer, with a later number.
++    #[test]
++    fn a_view_with_nothing_written_is_answered_beside_other_readers() {
++        let view = View::new(4);
++        let (start, end) = (view.0, view.0 + 4 * BLOCK);
++        let first = start / PAGE;
++        let mut out = Vec::new();
++        let asked = writes_into(start, end, &mut out).expect("a view");
++        assert_eq!(out, (first..first + 4).map(|p| (p, asked)).collect::<Vec<_>>(), "all of it is new");
++        // Another thread asks while this one reads: it is not kept waiting for this one.
++        let ask = || {
++            let reading = journal_read();
++            let (tell, told) = std::sync::mpsc::channel();
++            let asking = std::thread::spawn(move || {
++                let mut out = Vec::new();
++                let now = writes_into(start, end, &mut out);
++                let _ = tell.send(());
++                (now, out)
++            });
++            let beside = told.recv_timeout(std::time::Duration::from_secs(5)).is_ok();
++            drop(reading);
++            let (now, out) = asking.join().unwrap();
++            (beside, now.expect("a view"), out)
++        };
++        let (beside, now, again) = ask();
++        assert!(beside, "the asking waited for a reader");
++        assert!(now >= asked);
++        assert_eq!(again, out);
++        // SAFETY: the test's own view: a write by the title, which the guards see.
++        unsafe { ((start + 2 * BLOCK + 8) as *mut u64).write_volatile(1) };
++        let later = writes_into(start, end, &mut out).expect("a view");
++        assert!(later > now);
++        let expected = [(first, asked), (first + 1, asked), (first + 2, later), (first + 3, asked)];
++        assert_eq!(out, expected);
++        // (Under Wine the block just written rests unguarded a moment, [`hot`]: not clean yet.)
++        if hot().is_none() {
++            let (beside, _, again) = ask();
++            assert!(beside);
++            assert_eq!(again, expected);
++        }
++        // Mapped anew: all of it is new, whatever the guards knew.
++        title_memory_remapped(start, 4 * BLOCK);
++        let anew = writes_into(start, end, &mut out).expect("a view");
++        assert!(anew > later);
++        assert!(out.iter().all(|w| w.1 == anew) && out.len() == 4, "{out:?}");
++    }
++
+     /// Against real memory: a view with another allocation right behind it,
+     /// guarded as one run. The view's blocks are made read-only and noted;
+     /// the other allocation keeps its protection and is in no set.
