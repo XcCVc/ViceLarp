@@ -201,15 +201,18 @@ struct Writes {
     ranges: usize,
     /// How many times a list says that its shaders write one of them.
     a_list: usize,
+    /// How many times in a row it says so of the same one: the list brings it up to date once.
+    again: usize,
 }
 
 impl Writes {
-    /// As `HEAVY_WRITES` asks, `<declarations a frame>:<places>`: half the places in small title
-    /// buffers, half in large ones, whose copies lie in the card's memory.
+    /// As `HEAVY_WRITES` asks, `<declarations a frame>:<places>[:<times in a row>]`: half the places
+    /// in small title buffers, half in large ones, whose copies lie in the card's memory.
     fn wanted() -> Option<Writes> {
         let wanted = std::env::var("HEAVY_WRITES").ok()?;
-        let (declared, ranges) = wanted.split_once(':')?;
-        let (declared, ranges): (usize, usize) = (declared.parse().ok()?, ranges.parse().ok()?);
+        let mut numbers = wanted.split(':').map(|n| n.parse::<usize>().expect("a number"));
+        let (declared, ranges) = (numbers.next()?, numbers.next()?);
+        let again = numbers.next().unwrap_or(1);
         let (small, large) = (256 << 10, 4 << 20);
         let half = (ranges / 2 * WRITE_EVERY).next_multiple_of(large);
         let at = title_view(2 * half);
@@ -218,7 +221,7 @@ impl Writes {
                 crate::shadow::register(buffer, buffer as u64, bytes as u64);
             }
         }
-        Some(Writes { at, ranges, a_list: declared.div_ceil(RECORDERS * LISTS) })
+        Some(Writes { at, ranges, a_list: declared.div_ceil(RECORDERS * LISTS), again })
     }
 
     fn range(&self, n: usize) -> usize {
@@ -232,7 +235,7 @@ impl Writes {
     fn declare(&self, host: &crate::host::HostList, list: usize, draw: usize) {
         let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, WRITE as u64);
         for i in self.a_list * draw / DRAWS..self.a_list * (draw + 1) / DRAWS {
-            let at = self.range(list * self.a_list + i) as u64;
+            let at = self.range(list * self.a_list.div_ceil(self.again) + i / self.again) as u64;
             let shadow = crate::shadow::find(at, WRITE as u64).expect("a copy");
             shadow.refresh(host, at, WRITE as u64, ask);
             shadow.gpu_writes(host, at, WRITE as u64);
@@ -248,6 +251,8 @@ impl Writes {
 struct Scene {
     pipelines: Vec<Title>,
     writes: Option<Writes>,
+    /// How many different meshes a list draws, `HEAVY_MESHES`, or a new one each draw.
+    a_list: usize,
     heap: Title,
     tables: u64,
     /// The title's own views, which the fills copy: the textures', then one of constants a buffer.
@@ -357,7 +362,8 @@ impl Recorder {
                 crate::tablefill::filled(table, scene.layout);
                 state::graphics_table(this, TABLE_ROOT, table);
             }
-            let mesh = (scene.geometry + pick * 11 % MESHES * MESH) as u64;
+            let shape = (self.number * LISTS + at) * DRAWS + draw % scene.a_list;
+            let mesh = (scene.geometry + shape * 11 % MESHES * MESH) as u64;
             let [first, second, indices] = PARTS.map(|(offset, len)| (mesh + offset as u64, len as u32));
             let view = |(at, len)| D3D12_VERTEX_BUFFER_VIEW { BufferLocation: at, SizeInBytes: len, StrideInBytes: 16 };
             let streams = [view(first), view(second)];
@@ -662,6 +668,7 @@ fn scene() -> Scene {
     let scene = Scene {
         pipelines: pipelines(),
         writes: Writes::wanted(),
+        a_list: std::env::var("HEAVY_MESHES").ok().and_then(|n| n.parse().ok()).unwrap_or(DRAWS),
         heap: Title(heap.as_raw().cast_const().cast()),
         tables: start,
         views,
