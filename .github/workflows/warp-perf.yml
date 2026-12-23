@@ -142,3 +142,29 @@ jobs:
         with:
           name: quick-${{ matrix.part }}
           path: runs
+  items:
+    if: contains(github.event.head_commit.message, '[items]')
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [none, tenth, w300, w1000, w3450, title300, title1000]
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-dec23
+          save-if: false
+      - name: Build and run
+        shell: bash
+        run: bash .github/perf/heavy.sh 10 ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: items-${{ matrix.part }}
+          path: runs

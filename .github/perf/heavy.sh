@@ -15,6 +15,7 @@ for w in "${wanted[@]}"; do
   [ "$ref" = HEAD ] && ref=$here
   # The tests are this commit's for all: only the product's files are that commit's.
   git checkout -q --force "$here"
+  rm -f crates/larp-gpu/src/host/writers.rs
   git checkout -q "$ref" -- $(tr -d '\r' < ../perf/product.txt) || exit 1
   [ -z "$patch" ] || git apply --ignore-whitespace "../perf/$patch" || exit 1
   find crates/larp-gpu/src -name '*.rs' -exec touch {} +
@@ -46,6 +47,11 @@ for ((r = 0; r < rounds; r++)); do
       done
     done < <(tr -d '\r' < ../perf/names-now.txt)
   done
+done
+# The search by itself, where a build has it.
+for ((i = 0; i < ${#wanted[@]}; i++)); do
+  read -r name _ <<< "${wanted[$i]}"
+  "$(ls exes/$name/larp-gpu/*.exe)" --ignored --nocapture --test-threads=1 time_refreshes_against_the_air < /dev/null 2>&1 | grep AIR | tee "runs/air.$name.txt"
 done
 # One more round, sampled.
 export PATH="$PATH:/c/Program Files/LLVM/bin"
