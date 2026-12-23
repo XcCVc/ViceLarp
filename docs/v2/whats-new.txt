@@ -20,6 +20,9 @@
 [Better]
 - Go back keeps the older build: the one you left does not come back by
   itself. The next new one does.
+[Fixed]
+- Downloads (updates, mods, runtimes) could stop with "Get-FileHash is not
+  recognized" when ViceLarp was started from PowerShell 7.
 
 == 2026-12-23.7 | See what your graphics card spends each frame on
 [New]
