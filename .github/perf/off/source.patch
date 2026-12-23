@@ -1,0 +1,12 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 190a8fc1..8d797d9a 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -17918,7 +17918,6 @@ impl HostList {
+                                     // any more that the title wrote there
+                                     // too ([`recheck_plan`]). What is still
+                                     // in the air is left as it is.
+-                                    batch.add(source, *a, b - a, *ask);
+                                     {
+                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                         shadow.closing(*a, b - a);

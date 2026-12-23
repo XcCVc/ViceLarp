@@ -1,0 +1,23 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 190a8fc1..5ec09719 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15007,7 +15007,9 @@ impl Host {
+                     } else {
+                         crate::submitzones::asked_again(0);
+                     }
+-                    crate::watch::ask_once(ranges);
++                    if settled > std::time::Duration::ZERO {
++                        crate::watch::ask_once(ranges);
++                    }
+                 }
+                 // Behind flights: the title wrote memory that a flight's shaders
+                 // may write too, and this submission refreshes it. The flights
+@@ -15026,7 +15028,6 @@ impl Host {
+                         }
+                         Ok(true) => {
+                             crate::submitzones::asked_again(1);
+-                            crate::watch::ask_once(ranges);
+                         }
+                         Ok(false) => {}
+                     }

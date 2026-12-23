@@ -1,0 +1,29 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 190a8fc1..9313a9ed 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15007,7 +15007,9 @@ impl Host {
+                     } else {
+                         crate::submitzones::asked_again(0);
+                     }
+-                    crate::watch::ask_once(ranges);
++                    if settled > std::time::Duration::ZERO {
++                        crate::watch::ask_once(ranges);
++                    }
+                 }
+                 // Behind flights: the title wrote memory that a flight's shaders
+                 // may write too, and this submission refreshes it. The flights
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 782503a1..900c934a 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -3384,7 +3384,8 @@ impl Shadow {
+                             return Err(2);
+                         }
+                         landed = true;
+-                        break;
++                        let _ = landed;
++                        return Err(2);
+                     };
+                     // SAFETY: the snapshot's allocation holds the copy's
+                     // bytes at the copy's offsets (`writing`), and these

@@ -1,0 +1,12 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 190a8fc1..6ea8b8aa 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -15026,7 +15026,6 @@ impl Host {
+                         }
+                         Ok(true) => {
+                             crate::submitzones::asked_again(1);
+-                            crate::watch::ask_once(ranges);
+                         }
+                         Ok(false) => {}
+                     }
