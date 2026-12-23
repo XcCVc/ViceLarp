@@ -1,4 +1,4 @@
-# The generated pictures and their time before and after, on WARP. Not for the main branch.
+# What crashes the generator's tests on WARP, and on which commit. Not for the main branch.
 name: WARP render
 on:
   push:
@@ -6,136 +6,68 @@ on:
 permissions:
   contents: read
 jobs:
-  time:
+  crash:
     runs-on: windows-latest
-    timeout-minutes: 150
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
         include:
-          - { part: a, rows: "1440", rounds: "3", scenes: "=fast turn;=driving, turn" }
-          - { part: b, rows: "1440", rounds: "3", scenes: "=fast turn;=driving, turn" }
-          - { part: c, rows: "1440", rounds: "3", scenes: "=fence;=wires" }
-          - { part: d, rows: "1440", rounds: "3", scenes: "=fence;=wires" }
-          - { part: e, rows: "1440", rounds: "3", scenes: "=still;=wheels" }
-          - { part: f, rows: "1440", rounds: "3", scenes: "=still;=wheels" }
-          - { part: g, rows: "720", rounds: "7", scenes: "=fast turn;=driving, turn;=fence;=wires;=still;=wheels" }
-          - { part: h, rows: "720", rounds: "7", scenes: "=fast turn;=driving, turn;=fence;=wires;=still;=wheels" }
+          - { at: 3030ae18, threads: "", n: 1 }
+          - { at: 3030ae18, threads: "", n: 2 }
+          - { at: 3030ae18, threads: "1", n: 1 }
+          - { at: 668d5970, threads: "", n: 1 }
+          - { at: 668d5970, threads: "", n: 2 }
+          - { at: ed5540c9, threads: "", n: 1 }
+          - { at: ed5540c9, threads: "", n: 2 }
+          - { at: ed5540c9, threads: "1", n: 1 }
+          - { at: ca257a65, threads: "", n: 1 }
+          - { at: ca257a65, threads: "", n: 2 }
     steps:
       - uses: actions/checkout@v4
         with: { persist-credentials: false, fetch-depth: 0 }
       - run: rustup toolchain install --no-self-update
       - uses: Swatinem/rust-cache@v2
         with: { shared-key: warp-fg, save-if: false }
-      - name: The time of each pass, in many processes
-        shell: bash
-        env: { MVFG_ROWS: "${{ matrix.rows }}", MVFG_ROUNDS: "${{ matrix.rounds }}", MVFG_SCENES: "${{ matrix.scenes }}" }
+      - name: Dumps
+        shell: powershell
         run: |
-          powershell -c "(Get-CimInstance Win32_Processor).Name" | sed 's/^/CPU /'
-          mkdir -p out
-          cp crates/larp-gpu/src/mvfg/tries/*.hlsl out/
-          for v in 1live:3030ae18 4first:eca513ea 5map:668d5970 6final:ed5540c9; do
-            git show "${v#*:}:crates/larp-gpu/src/mvfg.hlsl" > "out/${v%:*}.hlsl"
-          done
-          # (3 to 5 as they were built then: with the switches)
-          sed -i '1i #undef ALL_RULES' out/4first.hlsl out/5map.hlsl
-          files=(out/[2-6]*.hlsl)
-          n=${#files[@]}
-          for launch in 1 2 3 4 5 6; do
-            list="$(cygpath -w "$PWD/out/1live.hlsl");"
-            for ((i = 0; i < n; i++)); do list="$list$(cygpath -w "$PWD/${files[(i * 2 + launch) % n]}");"; done
-            echo "LAUNCH $launch"
-            MVFG_SHADER="$list" cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --ignored --nocapture the_time_of_each_pass
-          done
-  compile:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@v2
-        with: { shared-key: warp-fg, save-if: false }
-      - name: The time to compile
+          (Get-CimInstance Win32_Processor).Name
+          (Get-Item C:\Windows\System32\d3d10warp.dll).VersionInfo.FileVersion
+          $k = 'HKLM:\SOFTWARE\Microsoft\Windows\Windows Error Reporting\LocalDumps'
+          New-Item -Path $k -Force | Out-Null
+          New-Item -ItemType Directory -Force D:\dumps | Out-Null
+          New-ItemProperty -Path $k -Name DumpFolder -Value 'D:\dumps' -PropertyType ExpandString -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpType -Value 2 -PropertyType DWord -Force | Out-Null
+          New-ItemProperty -Path $k -Name DumpCount -Value 3 -PropertyType DWord -Force | Out-Null
+          Test-Path 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+      - name: Again and again
         shell: bash
+        env: { AT: "${{ matrix.at }}", THREADS: "${{ matrix.threads }}" }
         run: |
-          mkdir -p out
-          list=""
-          for v in 1live:3030ae18 3new:ed5540c9 4live:3030ae18; do
-            git show "${v#*:}:crates/larp-gpu/src/mvfg.hlsl" > "out/${v%:*}.hlsl"
-            grep -q F_CUT "out/${v%:*}.hlsl" || sed -i 's/^    if ((flags \& F_ANEW) == 0u \&\& o.x < int(rszA.x)/    if (level != 0u) return;\n&/' "out/${v%:*}.hlsl"
-            list="$list$(cygpath -w "$PWD/out/${v%:*}.hlsl");"
-          done
-          export MVFG_SHADER="$list"
-          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --ignored --nocapture the_time_to_compile
-  tests:
-    runs-on: windows-latest
-    timeout-minutes: 60
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@v2
-        with: { shared-key: warp-fg, save-if: false }
-      - name: Green
-        shell: bash
-        run: "cargo test --locked -p larp-gpu --lib -- --nocapture mvfg::"
-      - name: Red with the shader before each fix
-        if: always()
-        shell: bash
-        run: |
-          for v in 3030ae18:every_generated_picture_is bbe07bb0:a_map_stays_where; do
-            at=${v%:*}
-            git show "$at:crates/larp-gpu/src/mvfg.hlsl" > crates/larp-gpu/src/mvfg.hlsl
-            if cargo test --locked -p larp-gpu --lib -- --nocapture "${v#*:}" > red.txt 2>&1; then
-              echo "RED $at: passed"; cat red.txt; exit 1
+          cp .github/crash/catch.py ../catch.py
+          git checkout -q "$AT" -- crates
+          python ../catch.py
+          cargo test --locked -p larp-gpu --lib --no-run 2> built.txt || { tail -n 40 built.txt; exit 1; }
+          exe=$(grep -oE 'target.debug.deps.larp_gpu-[0-9a-f]+\.exe' built.txt | tail -n 1 | tr '\\' '/')
+          runs=0; bad=0; end=$((SECONDS + 2400))
+          while [ $SECONDS -lt $end ] && [ $bad -lt 6 ]; do
+            runs=$((runs + 1)); code=0
+            "./$exe" ${THREADS:+--test-threads=$THREADS} --nocapture mvfg:: > one.txt 2>&1 || code=$?
+            if [ $code -ne 0 ]; then
+              bad=$((bad + 1)); echo "=== $AT threads=${THREADS:-all} run $runs: exit $code"
+              grep -aE "^test |CAUGHT|panicked|result" one.txt
             fi
-            echo "RED $at: failed as it should"; grep -E "wheels|own pixels|panicked|dB" red.txt | tail -n 12
           done
-  table:
-    runs-on: windows-latest
-    timeout-minutes: 170
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - { part: p0, rows: "1440", scenes: "still;slow pan" }
-          - { part: p1, rows: "1440", scenes: "fast turn;faster turn" }
-          - { part: p2, rows: "1440", scenes: "turn begins;mover" }
-          - { part: p3, rows: "1440", scenes: "hole;posts" }
-          - { part: p4, rows: "1440", scenes: "leaving;from above" }
-          - { part: p5, rows: "1440", scenes: "driving" }
-          - { part: p6, rows: "1440", scenes: "on foot;night" }
-          - { part: p7, rows: "1440", scenes: "glass;=interface" }
-          - { part: p8, rows: "1440", scenes: "dot" }
-          - { part: p9, rows: "1440", scenes: "=fence;rain" }
-          - { part: p10, rows: "1440", scenes: "=fence and interface" }
-          - { part: p11, rows: "1440", scenes: "=wheels;wires" }
-          - { part: p12, rows: "1440", scenes: "wheels, crossing;mirror" }
-          - { part: p13, rows: "1440", scenes: "wheels, aslant" }
-          - { part: q0, rows: "720", scenes: "still;slow pan;fast turn;faster turn;turn begins;mover;hole" }
-          - { part: q1, rows: "720", scenes: "posts;leaving;from above;driving;on foot" }
-          - { part: q2, rows: "720", scenes: "night;glass;=interface;dot;rain" }
-          - { part: q3, rows: "720", scenes: "fence;wires;mirror" }
-          - { part: q4, rows: "720", scenes: "wheels" }
-    steps:
-      - uses: actions/checkout@v4
-        with: { persist-credentials: false, fetch-depth: 0 }
-      - run: rustup toolchain install --no-self-update
-      - uses: Swatinem/rust-cache@v2
-        with: { shared-key: warp-fg, save-if: false }
-      - name: The table
-        shell: bash
-        env:
-          MVFG_ROWS: ${{ matrix.rows }}
-          MVFG_SCENES: ${{ matrix.scenes }}
+          echo "CRASHES $AT threads=${THREADS:-all}: $bad of $runs runs"
+      - name: What the dumps say
+        if: always()
+        shell: powershell
         run: |
-          mkdir -p out
-          list=""
-          for v in 52ffc3b7:52ffc3b7 3030ae18:3030ae18 new:ed5540c9 again:ed5540c9; do
-            git show "${v#*:}:crates/larp-gpu/src/mvfg.hlsl" > "out/${v%:*}.hlsl"
-            grep -q F_CUT "out/${v%:*}.hlsl" || sed -i 's/^    if ((flags \& F_ANEW) == 0u \&\& o.x < int(rszA.x)/    if (level != 0u) return;\n&/' "out/${v%:*}.hlsl"
-            list="$list$(cygpath -w "$PWD/out/${v%:*}.hlsl");"
-          done
-          export MVFG_SHADER="$list"
-          cargo test --locked -p larp-gpu --lib --config "profile.dev.package.larp-gpu.opt-level=1" -- --ignored --nocapture the_table_of_generated_pictures
+          $cdb = 'C:\Program Files (x86)\Windows Kits\10\Debuggers\x64\cdb.exe'
+          Get-ChildItem D:\dumps
+          if (Test-Path $cdb) {
+            Get-ChildItem D:\dumps\*.dmp | Select-Object -First 2 | ForEach-Object {
+              & $cdb -z $_.FullName -y 'srv*D:\sym*https://msdl.microsoft.com/download/symbols' -c '.ecxr; r; k 40; lmvm d3d10warp; ~*k 25; q'
+            }
+          }
