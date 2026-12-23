@@ -17,9 +17,7 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - { part: tail, script: tail, seconds: 9000 }
-          - { part: tailp, script: tail, seconds: 9000 }
-          - { part: parts, script: parts, seconds: 5400 }
+          - { part: stages, script: stages, seconds: 3000 }
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -30,7 +28,7 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: perf2-dec23
-          save-if: ${{ matrix.part == 'parts' }}
+          save-if: ${{ matrix.part == 'stages' }}
       - name: Build and run
         shell: bash
         run: cp -r .github/perf ../perf && part=${{ matrix.part }} bash ../perf/${{ matrix.script }}.sh ${{ matrix.seconds }}
