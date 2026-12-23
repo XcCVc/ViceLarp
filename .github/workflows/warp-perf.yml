@@ -148,7 +148,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [none, tenth, w300, w1000, w3450, title300, title1000]
+        part: [none, title300, title1000, w1000]
     timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
