@@ -790,7 +790,7 @@ pub fn run_script(tag: &str, script: &str, args: &[std::ffi::OsString], limit: D
     if let Err(e) = std::fs::write(&file, script) {
         return Ran { failed: Some(format!("could not write {}: {e}", file.display())), ..Ran::default() };
     }
-    let mut cmd = crate::run::quiet(Path::new("powershell.exe"));
+    let mut cmd = crate::run::windows_powershell();
     cmd.args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
         .arg(&file)
         .args(args)

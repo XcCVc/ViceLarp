@@ -306,6 +306,15 @@ pub(crate) fn quiet(program: &Path) -> Command {
     cmd
 }
 
+/// Windows PowerShell (5.1), quiet, for the launcher's downloads. The module
+/// path PowerShell 7 leaves to what is started from it is taken off: with
+/// it, 5.1 takes 7's modules and has no `Get-FileHash`. It finds its own.
+pub(crate) fn windows_powershell() -> Command {
+    let mut cmd = quiet(Path::new("powershell.exe"));
+    cmd.env_remove("PSModulePath");
+    cmd
+}
+
 pub fn now_stamp() -> String {
     stamp(
         SystemTime::now()
@@ -968,6 +977,24 @@ pub fn empty_dir(dir: &Path) -> (usize, Option<String>) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Started from PowerShell 7, the launcher has its module path: Windows'
+    /// own PowerShell must not get it (no `Get-FileHash` otherwise).
+    #[test]
+    fn windows_powershell_does_not_get_powershell_7s_modules() {
+        let cmd = windows_powershell();
+        let gone = |k: &str| cmd.get_envs().any(|(n, v)| n.eq_ignore_ascii_case(k) && v.is_none());
+        assert!(gone("PSModulePath"));
+        assert_eq!(cmd.get_program(), "powershell.exe");
+        // Every script goes through it.
+        for (name, src) in [
+            ("ready.rs", include_str!("ready.rs")),
+            ("modlib.rs", include_str!("modlib.rs")),
+            ("modget.rs", include_str!("modget.rs")),
+        ] {
+            assert!(src.contains("run::windows_powershell()") && !src.contains("(\"powershell.exe\")"), "{name}");
+        }
+    }
 
     #[test]
     fn resume_offers_the_kept_spot_for_its_start_only() {

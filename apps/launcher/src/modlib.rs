@@ -1642,19 +1642,13 @@ impl Status {
 /// it ended.
 pub fn fetch(to: &Path, mut on_line: impl FnMut(Line)) -> Outcome {
     use std::io::{BufRead, Read};
-    use std::process::{Command, Stdio};
+    use std::process::Stdio;
 
     let file = std::env::temp_dir().join(format!("larpcity-modlib-{}.ps1", std::process::id()));
     if let Err(e) = std::fs::write(&file, script()) {
         return Outcome::Failed(format!("could not write {}: {e}", file.display()));
     }
-    let mut cmd = Command::new("powershell.exe");
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
+    let mut cmd = crate::run::windows_powershell();
     cmd.args([
         "-NoProfile",
         "-NonInteractive",

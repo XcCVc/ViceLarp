@@ -1227,7 +1227,7 @@ pub fn powershell(tag: &str, script: &str, args: &[std::ffi::OsString]) -> (Opti
         file.clone().into(),
     ];
     all.extend(args.iter().cloned());
-    let mut cmd = crate::run::quiet(Path::new("powershell.exe"));
+    let mut cmd = crate::run::windows_powershell();
     cmd.args(&all).current_dir(std::env::temp_dir());
     // The downloads give up on a stalled connection by themselves; this is
     // the end of the road for anything else that never returns, so the

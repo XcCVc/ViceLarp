@@ -151,9 +151,13 @@ impl App {
         if !self.auto_updates() || self.updates.handed_over || self.updates.job.is_some() {
             return;
         }
+        let now = ctx.input(|i| i.time);
+        if ctx.input(|i| !i.events.is_empty() || i.pointer.any_down()) {
+            self.updates.touched = now;
+        }
         // Nothing of it while the game runs; its end wakes the window.
         if self.autopilot_busy() {
-            self.updates.touched = ctx.input(|i| i.time);
+            self.updates.touched = now;
             return;
         }
         let (looked, clock) = (self.updates.auto_looked, fmt::now());
@@ -169,17 +173,15 @@ impl App {
         let Some((candidate, sha)) = self.auto_candidate() else {
             return;
         };
-        let now = ctx.input(|i| i.time);
-        if ctx.input(|i| !i.events.is_empty() || i.pointer.any_down()) || self.auto_waits(ctx) {
+        if self.auto_waits(ctx) {
+            // A job's end, a click or the window coming to the front draws
+            // it again; only the quiet seconds are counted below.
             self.updates.touched = now;
+            return;
         }
         let left = IDLE_SECS - (now - self.updates.touched);
         if left > 0.0 {
-            // A job's end, a click or the window coming to the front draws
-            // it again; only the quiet seconds are counted here.
-            if !self.auto_waits(ctx) {
-                ctx.request_repaint_after(Duration::from_secs_f64(left));
-            }
+            ctx.request_repaint_after(Duration::from_secs_f64(left));
             return;
         }
         // On the disk before the try: it is never made twice.

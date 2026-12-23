@@ -462,6 +462,9 @@ impl App {
                 Some(Ok(_)) => {
                     let short = update::short(&f.release.build.commit).to_owned();
                     self.updates.fetching = None;
+                    // The quiet seconds before it goes in start here at the
+                    // soonest, so the note is seen.
+                    self.updates.touched = ctx.input(|i| i.time);
                     let then = if self.auto_updates() { "it goes in by itself in a moment" } else { "ready to install" };
                     self.toast(ctx, Icon::Check, GOOD, format!("ViceLarp {short} downloaded and checked: {then}"));
                     // Offered in the What's new card once the look finds it,
