@@ -176,6 +176,49 @@ fn sub(pool: usize, place: usize, bytes: u64) {
     BYTES[pool][place].fetch_sub(bytes, Ordering::Relaxed);
 }
 
+/// Sizes a thread keeps ([`texture_bytes`]).
+const SIZES: usize = 64;
+
+/// The sizes the device gave for the texture descriptions a thread asked
+/// about, the last one in each place.
+struct Sizes([Option<(D3D12_RESOURCE_DESC, u64)>; SIZES]);
+
+impl Sizes {
+    fn of(&mut self, desc: &D3D12_RESOURCE_DESC, ask: impl FnOnce() -> u64) -> u64 {
+        let d = desc;
+        let shape = d.Width
+            ^ u64::from(d.Height) << 20
+            ^ u64::from(d.DepthOrArraySize) << 40
+            ^ u64::from(d.MipLevels) << 56
+            ^ (d.Format.0 as u64) << 32
+            ^ (d.Flags.0 as u64) << 16;
+        let kept = &mut self.0[(shape.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize % SIZES];
+        match kept {
+            Some((of, bytes)) if of == desc => *bytes,
+            _ => kept.insert((*desc, ask())).1,
+        }
+    }
+}
+
+/// The bytes the host gives a texture of `desc`
+/// (`GetResourceAllocationInfo`; 0 with no host).
+///
+/// The device's answer for a description does not change, and each texture
+/// object made is counted in two accounts by its own: asked once. An ask
+/// waits for the driver while another thread makes or destroys a texture
+/// (on the software device a third of the longest waits of threads that
+/// record while new texture objects arrive).
+pub(crate) fn texture_bytes(desc: &D3D12_RESOURCE_DESC) -> u64 {
+    thread_local! {
+        static KEPT: std::cell::RefCell<Sizes> = const { std::cell::RefCell::new(Sizes([None; SIZES])) };
+    }
+    let Some(host) = crate::host::host() else { return 0 };
+    KEPT.with_borrow_mut(|kept| {
+        // SAFETY: a plain query on a live device.
+        kept.of(desc, || unsafe { host.device.GetResourceAllocationInfo(0, &[*desc]).SizeInBytes })
+    })
+}
+
 /// `resource`, made committed in a heap of `heap`'s properties, is counted
 /// into `pool` until the host destroys it.
 pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3D12Resource) {
@@ -184,9 +227,7 @@ pub(crate) fn committed(pool: Pool, heap: &D3D12_HEAP_PROPERTIES, resource: &ID3
     let bytes = if desc.Dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         desc.Width.next_multiple_of(64 << 10)
     } else {
-        let Some(host) = crate::host::host() else { return };
-        // SAFETY: a plain query on a live device.
-        unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
+        texture_bytes(&desc)
     };
     tag(resource, pool, place_of(heap), bytes);
 }
@@ -554,10 +595,37 @@ fn continued(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{EVERY, MOST, continued, take_pass, wanted};
+    use super::{EVERY, MOST, SIZES, Sizes, continued, take_pass, wanted};
     use std::sync::atomic::AtomicBool;
 
     const E: u64 = EVERY.as_millis() as u64;
+
+    #[test]
+    fn a_description_is_asked_about_once_and_never_answered_by_another_one() {
+        use windows::Win32::Graphics::Direct3D12::{D3D12_RESOURCE_DESC, D3D12_RESOURCE_FLAGS};
+        use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT;
+        let mut sizes = Sizes([None; SIZES]);
+        let desc = |n: u64| D3D12_RESOURCE_DESC {
+            Alignment: n % 2 * 4096,
+            Width: 1 << (n % 12),
+            Height: 1 << (n % 5),
+            DepthOrArraySize: 1 + (n % 3) as u16,
+            MipLevels: 1 + (n % 4) as u16,
+            Format: DXGI_FORMAT((n % 7) as i32),
+            Flags: D3D12_RESOURCE_FLAGS((n % 6) as i32),
+            ..Default::default()
+        };
+        // Many more than are kept, each beside the last: the answer is always its own.
+        let answer = |d: &D3D12_RESOURCE_DESC| {
+            d.Alignment + d.Width * 7 + u64::from(d.Height) * 11 + u64::from(d.DepthOrArraySize) * 13_000_000
+                + u64::from(d.MipLevels) * 17_000 + d.Format.0 as u64 * 1_900_000_000 + d.Flags.0 as u64 * 23_000_000_000
+        };
+        for n in 0..5000 {
+            let d = desc(n);
+            assert_eq!(sizes.of(&d, || answer(&d)), answer(&d));
+            assert_eq!(sizes.of(&d, || unreachable!("asked again")), answer(&d));
+        }
+    }
 
     #[test]
     fn a_use_over_the_budget_is_written_without_debug() {

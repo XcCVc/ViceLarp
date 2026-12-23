@@ -2249,22 +2249,13 @@ pub(crate) fn census() -> Census {
 pub(crate) static HOST_TEXTURES: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-/// The bytes the host allocates for a texture described by `desc`.
-fn host_bytes(desc: windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_DESC) -> u64 {
-    let Some(host) = crate::host::host() else {
-        return 0;
-    };
-    // SAFETY: a plain query on a live device.
-    unsafe { host.device.GetResourceAllocationInfo(0, &[desc]).SizeInBytes }
-}
-
 impl HostTexture {
     /// The host copy of a title texture, made in host layout `layout`.
     fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource, layout: u32) -> HostTexture {
         use std::sync::atomic::Ordering::Relaxed;
         // SAFETY: a plain query on a live resource.
         let desc = unsafe { texture.GetDesc() };
-        let bytes = host_bytes(desc);
+        let bytes = crate::hostmem::texture_bytes(&desc);
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
