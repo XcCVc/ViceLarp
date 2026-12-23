@@ -1,3 +1,2 @@
-free free all HEAVY_SCENES=streaming,bursts,objects
-free keep lookup,flush HEAVY_SCENES=streaming,objects MIMALLOC_PURGE_DELAY=-1
-paced paced all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500
+alone alone all
+alone keep lookup,views HEAVY_SCENES=streaming,objects MIMALLOC_PURGE_DELAY=-1

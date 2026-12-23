@@ -1,4 +1,3 @@
 lookup 5714975f
-flush dd3d9b26
-answers 5714975f patch=answers-alone.patch
-both db429ddc
+views 5714975f patch=views-alone.patch
+viewscut 5714975f patch=views-cut.patch

@@ -331,9 +331,10 @@ impl Times {
     }
 
     /// Median, 99th of a hundred, longest by the clock; the same of the thread's own time; and the
-    /// three longest by the clock, each with its own time.
+    /// three longest by the clock, each with its own time and its place in the row.
     fn say(&self) -> String {
-        let mut t = std::mem::take(&mut *self.0.lock().unwrap());
+        let mut t: Vec<_> =
+            std::mem::take(&mut *self.0.lock().unwrap()).into_iter().enumerate().map(|(i, t)| (t.0, t.1, i)).collect();
         if t.is_empty() {
             return "none".into();
         }
@@ -341,7 +342,7 @@ impl Times {
         own.sort_by(f64::total_cmp);
         t.sort_by(|a, b| a.0.total_cmp(&b.0));
         let at = |p: f64| ((t.len() - 1) as f64 * p) as usize;
-        let longest: Vec<String> = t.iter().rev().take(3).map(|t| format!("{:.0}/{:.0}", t.0, t.1)).collect();
+        let longest: Vec<String> = t.iter().rev().take(3).map(|t| format!("{:.0}/{:.0}@{}", t.0, t.1, t.2)).collect();
         format!(
             "{:9.1} {:9.1} {:9.1} | own {:9.1} {:9.1} {:9.1} | longest/own {}",
             t[at(0.5)].0,
