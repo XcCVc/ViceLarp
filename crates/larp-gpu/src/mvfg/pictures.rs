@@ -554,7 +554,7 @@ fn scenes(named: &str) -> Vec<(Scene, Interface)> {
     let parts: Vec<&str> = named.split(';').map(str::trim).filter(|p| !p.is_empty()).collect();
     super::scenes::all()
         .into_iter()
-        .filter(|s| parts.is_empty() || parts.iter().any(|p| s.name.contains(p)))
+        .filter(|s| parts.is_empty() || parts.iter().any(|p| p.strip_prefix('=').map_or(s.name.contains(p), |p| s.name == p)))
         .flat_map(|s| {
             let both = s.hud;
             std::iter::once((s.clone(), Interface::InPicture)).chain(both.then_some((s, Interface::PutBack)))
@@ -779,7 +779,7 @@ fn the_table_of_generated_pictures() {
             for (n, (shader, generator)) in generators.iter().enumerate() {
                 let m = measure(generator, &drawn, &inputs, each, cut);
                 println!(
-                    "{:24} {:2} {:22} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:7.1}",
+                    "{:24} {:2} {:22} {:8.4} {:8.4} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:6.2} {:7.1}",
                     drawn.name() + if cut { ", cut" } else { "" },
                     each + 1,
                     shader,
@@ -822,5 +822,114 @@ fn the_table_of_generated_pictures() {
     for ((shader, _), sum) in generators.iter().zip(sums) {
         let [whole, edge, hole, blocks] = sum.map(|v| v / count);
         println!("all: {shader:22} whole {whole:.3} edge {edge:.3} hole {hole:.3} blocks {blocks:.3}");
+    }
+}
+
+/// Temporary: the time of each pass with each of `MVFG_SHADER`'s, in turn, against the first.
+#[test]
+#[ignore]
+fn the_time_of_each_pass() {
+    use crate::mvfg::stamps::HEAP;
+    let named = |name: &str| std::env::var(name).unwrap_or_default();
+    let Some(card) = Card::new() else { return };
+    let rows: u32 = named("MVFG_ROWS").parse().unwrap_or(720);
+    let rounds: usize = named("MVFG_ROUNDS").parse().unwrap_or(15);
+    let (size, render) = sizes(rows);
+    let list = named("MVFG_SHADER");
+    let files: Vec<&str> = list.split(';').filter(|f| !f.is_empty()).collect();
+    let generators: Vec<Generator> = files
+        .iter()
+        .map(|f| {
+            let source = std::fs::read_to_string(f).unwrap();
+            let started = std::time::Instant::now();
+            let passes = card.passes(&source).expect("compiles");
+            println!("COMPILE {f} {:.0} ms", started.elapsed().as_secs_f64() * 1e3);
+            Generator::new(&card, passes, size, render)
+        })
+        .collect();
+    let desc = D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 512, NodeMask: 0 };
+    let mut heap: Option<ID3D12QueryHeap> = None;
+    // SAFETY: plain creation of a query heap, and the queue's own clock.
+    let every = unsafe {
+        card.device.CreateQueryHeap(&desc, &mut heap).unwrap();
+        card.queue.GetTimestampFrequency().unwrap() as f64
+    };
+    let heap = heap.unwrap();
+    let back = card.buffer(512 * 8, D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_STATE_COPY_DEST);
+    const NAMES: [&str; 9] = ["clear", "prep", "keys", "scatter", "down", "up", "resolve", "interface", "still"];
+    for (scene, how) in scenes(&named("MVFG_SCENES")) {
+        let drawn = Drawn::new(&scene, how, rows, &[1], 1);
+        let inputs = [0, 1].map(|i| Inputs::new(&card, &drawn.given[i], size, render));
+        for (each, cut) in [(1usize, false), (3, false)] {
+        let mut ms = vec![vec![Vec::new(); 10]; files.len()];
+        for round in 0..rounds {
+            for k in 0..files.len() {
+                let n = (k + round) % files.len();
+                let moved = [0, 1].map(|i| (JITTER[i], (!cut || i == 1).then(|| drawn.scene.between(size, i as f32))));
+                generators[n].frame(&inputs[0], moved[0], each, true, how);
+                HEAP.with(|h| *h.borrow_mut() = Some((heap.clone(), Vec::new())));
+                generators[n].frame(&inputs[1], moved[1], each, false, how);
+                let passes = HEAP.with(|h| h.borrow_mut().take()).unwrap().1;
+                // SAFETY: the stamps were written by a run that was waited for; a readback buffer of 256 of them.
+                let at: Vec<u64> = card.run_and(|list| unsafe {
+                    list.ResolveQueryData(&heap, D3D12_QUERY_TYPE_TIMESTAMP, 0, passes.len() as u32, &back, 0)
+                }, || unsafe {
+                    let mut data = std::ptr::null_mut();
+                    back.Map(0, None, Some(&mut data)).unwrap();
+                    let got = std::slice::from_raw_parts(data.cast::<u64>(), passes.len()).to_vec();
+                    back.Unmap(0, None);
+                    got
+                });
+                let mut own = [0.0f64; 10];
+                for (i, &pass) in passes.iter().enumerate().skip(1) {
+                    let t = (at[i] - at[i - 1]) as f64 / every * 1e3;
+                    own[pass] += t;
+                    own[9] += t;
+                }
+                for (i, t) in own.iter().enumerate() {
+                    ms[n][i].push(*t);
+                }
+            }
+        }
+        for n in 0..files.len() {
+            let mut line = String::new();
+            for i in [1usize, 8, 0, 2, 3, 4, 5, 6, 9] {
+                let mut ratio: Vec<f64> = ms[n][i].iter().zip(&ms[0][i]).map(|(a, b)| a / b).collect();
+                ratio.sort_by(f64::total_cmp);
+                let least = ms[n][i].iter().copied().fold(f64::MAX, f64::min);
+                line += &format!(" {} {least:.1} x{:.3}", if i == 9 { "all" } else { NAMES[i] }, ratio[ratio.len() / 2]);
+            }
+            println!("PASS {rows} {:28} {}x {:10}{line}", drawn.name() + if cut { ", cut" } else { "" }, each + 1, files[n].rsplit(['/', '\\']).next().unwrap());
+        }
+        }
+    }
+}
+
+impl Card {
+    /// `run`, then what `after` reads.
+    fn run_and<T>(&self, record: impl FnOnce(&ID3D12GraphicsCommandList), after: impl FnOnce() -> T) -> T {
+        self.run(record);
+        after()
+    }
+}
+
+/// Temporary: how long the compiler takes for each pass of each of `MVFG_SHADER`'s, the least of nine.
+#[test]
+#[ignore]
+fn the_time_to_compile() {
+    let list = std::env::var("MVFG_SHADER").unwrap_or_default();
+    for pass in 0..9 {
+        for f in list.split(';').filter(|f| !f.is_empty()) {
+            let source = pass_source(pass, &std::fs::read_to_string(f).unwrap(), 0);
+            let mut ms: Vec<f64> = (0..9)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")).expect("compiles");
+                    started.elapsed().as_secs_f64() * 1e3
+                })
+                .collect();
+            ms.sort_by(f64::total_cmp);
+            println!("COMPILE pass {pass} {:12} least {:.1} middle {:.1} ms", f.rsplit(['/', '\\']).next().unwrap(), ms[0], ms[4]);
+        }
     }
 }

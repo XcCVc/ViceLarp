@@ -881,9 +881,13 @@ impl Context {
                 let (x, y) = groups(size);
                 list.Dispatch(x, y, 1);
                 list.ResourceBarrier(std::slice::from_ref(&all_uav));
+                #[cfg(test)]
+                stamps::after(list, pass);
             };
             list.SetDescriptorHeaps(&[Some(shared.views.clone())]);
             list.SetComputeRootSignature(&shared.root);
+            #[cfg(test)]
+            stamps::after(list, usize::MAX);
             if flags & F_CUT != 0 {
                 // One group each: the first keys cleared, then the places counted there whose motion says that the
                 // camera went on as it did.
@@ -1041,4 +1045,22 @@ fn interface_on(
         list.ResourceBarrier(std::slice::from_ref(&all_uav));
     }
     Ok(())
+}
+
+/// Temporary: a time stamp after each pass, where a heap is set.
+#[cfg(test)]
+pub(crate) mod stamps {
+    use super::*;
+    thread_local! {
+        pub(crate) static HEAP: std::cell::RefCell<Option<(ID3D12QueryHeap, Vec<usize>)>> = const { std::cell::RefCell::new(None) };
+    }
+    pub(crate) fn after(list: &ID3D12GraphicsCommandList, pass: usize) {
+        HEAP.with(|h| {
+            if let Some((heap, passes)) = h.borrow_mut().as_mut() {
+                // SAFETY: an open list; the heap lives until its run was waited for.
+                unsafe { list.EndQuery(&*heap, D3D12_QUERY_TYPE_TIMESTAMP, passes.len() as u32) };
+                passes.push(pass);
+            }
+        });
+    }
 }
