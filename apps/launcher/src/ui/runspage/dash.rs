@@ -268,7 +268,7 @@ impl App {
         if newest {
             let items = advice::advise_on(run, against, found.map(|f| &f.times), self.refresh_hz);
             let items = crate::buildwatch::told(items, kept, &self.settings.mod_runs);
-            let items = stuttermap::told(items, &read, kept, run);
+            let items = stuttermap::told(items, &read, kept, run, &self.found_slow_times());
             if !items.is_empty() {
                 gw::card_with(ui, "What to try next", |_| {}, |ui| {
                     if let Some(apply) = glassview::advice_rows(ui, &items, &self.settings) {

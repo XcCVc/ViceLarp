@@ -12,6 +12,9 @@ use std::path::{Path, PathBuf};
 
 /// What the line starts with, after the log's own prefix.
 pub(crate) const START: &str = "the card's time by what ran (LARP_CARD_TIMES)";
+/// What the line of a slow stretch starts with, which a run times by itself
+/// (`larp_gpu::cardzones::slow`), before the second of the run it began at.
+const SLOW_START: &str = "the card's time by what ran in a slow stretch (from ";
 const HEAVIEST: &str =
     "the heaviest as ms a frame (stretches a frame, the longest stretch in ms): ";
 const DRAWS: &str = "; the draws of all pipelines";
@@ -106,7 +109,26 @@ fn entry(text: &str) -> Option<Entry> {
 /// The figures of the card's line, if `line` is one (with or without the
 /// log's own prefix). A line cut short gives what it holds.
 pub fn parse(line: &str) -> Option<CardTimes> {
-    let line = &line[line.find(START)?..];
+    figures(&line[line.find(START)?..])
+}
+
+/// The card's time in a slow stretch of a run that was not timed.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SlowTimes {
+    /// The second of the run the stretch began at.
+    pub from_s: u64,
+    pub times: CardTimes,
+}
+
+/// [`parse`] for the line of a slow stretch.
+fn parse_slow(line: &str) -> Option<SlowTimes> {
+    let line = &line[line.find(SLOW_START)? + SLOW_START.len()..];
+    let from_s = line[..line.find(" s, ")?].parse().ok()?;
+    Some(SlowTimes { from_s, times: figures(line)? })
+}
+
+/// The figures of `line`, which is one of the card's.
+fn figures(line: &str) -> Option<CardTimes> {
     let mut times = CardTimes {
         frames: line
             .find("per frame over ")
@@ -123,6 +145,29 @@ pub fn parse(line: &str) -> Option<CardTimes> {
     (times.graphics.is_some() || !times.heaviest.is_empty()).then_some(times)
 }
 
+/// The kinds of work that took most of `times`, the heaviest first, with
+/// their ms a frame: `most` of them at most, and none under a tenth of the
+/// whole. (The card's waits are not work, and "other" names nothing.)
+pub fn heaviest_kinds(times: &CardTimes, most: usize) -> Vec<(&'static str, f64)> {
+    let whole: f64 = [times.graphics, times.compute].iter().flatten().map(|(ms, _)| ms).sum();
+    let mut kinds: Vec<(&str, f64)> = Vec::new();
+    for e in &times.heaviest {
+        let kind = kind(&e.name);
+        if matches!(kind, Kind::Idle | Kind::Other) {
+            continue;
+        }
+        let words = kind.words();
+        match kinds.iter_mut().find(|(k, _)| *k == words) {
+            Some((_, ms)) => *ms += e.ms,
+            None => kinds.push((words, e.ms)),
+        }
+    }
+    kinds.retain(|(_, ms)| *ms * 10.0 >= whole);
+    kinds.sort_by(|a, b| b.1.total_cmp(&a.1));
+    kinds.truncate(most);
+    kinds
+}
+
 /// What a kind of work is, as far as its name says.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Kind {
@@ -136,6 +181,21 @@ pub enum Kind {
     /// The game's own drawing and compute work.
     Game,
     Other,
+}
+
+impl Kind {
+    /// The kind in the player's words, as in the middle of a sentence.
+    pub fn words(self) -> &'static str {
+        match self {
+            Kind::Idle => "the card waiting",
+            Kind::FrameGeneration => "frame generation",
+            Kind::Upscaling => "upscaling",
+            Kind::Copies => "copies and streaming",
+            Kind::RayTracing => "ray tracing",
+            Kind::Game => "the game's own work",
+            Kind::Other => "other",
+        }
+    }
 }
 
 pub fn kind(name: &str) -> Kind {
@@ -325,25 +385,24 @@ pub fn last_line_with(log: impl BufRead, needle: &str) -> std::io::Result<Option
 
 /// For each of `needles`, the last line of `log` that holds it, in one
 /// pass a line at a time, as [`last_line_with`] finds one.
-pub fn last_lines_with(mut log: impl BufRead, needles: &[&str]) -> std::io::Result<Vec<Option<String>>> {
-    let mut line = Vec::new();
-    let mut skipping = false;
+pub fn last_lines_with(log: impl BufRead, needles: &[&str]) -> std::io::Result<Vec<Option<String>>> {
     let mut last = vec![None; needles.len()];
-    let mut check = |line: &[u8]| {
-        let lossy;
-        let text = match std::str::from_utf8(line) {
-            Ok(text) => text,
-            Err(_) => {
-                lossy = String::from_utf8_lossy(line);
-                &lossy
-            }
-        };
+    each_line(log, |text| {
         for (needle, last) in needles.iter().zip(last.iter_mut()) {
             if text.contains(needle) {
                 *last = Some(text.to_owned());
             }
         }
-    };
+    })?;
+    Ok(last)
+}
+
+/// Every line of `log` to `check`, one at a time: bytes that are not UTF-8
+/// replaced, a line past [`LONGEST_LINE`] skipped.
+fn each_line(mut log: impl BufRead, mut check: impl FnMut(&str)) -> std::io::Result<()> {
+    let mut line = Vec::new();
+    let mut skipping = false;
+    let mut check = |line: &[u8]| check(&String::from_utf8_lossy(line));
     loop {
         let buf = log.fill_buf()?;
         if buf.is_empty() {
@@ -372,7 +431,7 @@ pub fn last_lines_with(mut log: impl BufRead, needles: &[&str]) -> std::io::Resu
     if !skipping && !line.is_empty() {
         check(&line);
     }
-    Ok(last)
+    Ok(())
 }
 
 /// The card's line found in the logs, and where.
@@ -404,6 +463,20 @@ pub fn find(logs: &Path) -> Option<Found> {
             written,
         })
     })
+}
+
+/// The slow stretches the latest run timed by itself (`play.log` only).
+pub fn slow_stretches(logs: &Path) -> Vec<SlowTimes> {
+    let Ok(file) = std::fs::File::open(logs.join("play.log")) else {
+        return Vec::new();
+    };
+    let mut found = Vec::new();
+    let _ = each_line(std::io::BufReader::new(file), |line| {
+        if line.contains(SLOW_START) {
+            found.extend(parse_slow(&crate::run::strip_ansi(line)));
+        }
+    });
+    found
 }
 
 /// The line larp logs when AMD's runtime (or DittoSR) answers the title's
@@ -517,6 +590,45 @@ mod tests {
             ("layer: FSR frame generation", true)
         );
         assert_eq!(t.heaviest[0].plain_name(), ("between lists", false));
+    }
+
+    /// As `larp_gpu::cardzones::slow` writes it (change both together).
+    fn slow_line(from_s: u64) -> String {
+        let by_switch = "what ran (LARP_CARD_TIMES), per frame over 1834 frames: ";
+        assert!(LINE.contains(by_switch));
+        LINE.replace(by_switch, &format!("what ran in a slow stretch (from {from_s} s, 15.0 fps), per frame over 60 frames: "))
+    }
+
+    #[test]
+    fn a_slow_stretchs_line_is_read_and_is_not_a_timed_runs() {
+        let line = slow_line(751);
+        assert_eq!(parse(&line), None, "a run that was not timed");
+        let slow = parse_slow(&line).unwrap();
+        assert_eq!((slow.from_s, slow.times.frames), (751, Some(60.0)));
+        assert_eq!(slow.times.heaviest, parse(LINE).unwrap().heaviest);
+        assert_eq!(parse_slow(LINE), None);
+        assert_eq!(parse_slow(&line[..line.find("51 s, ").unwrap()]), None, "cut");
+        // All of them in the latest run's log, and of no other's.
+        let dir = std::env::temp_dir().join(format!("larp-slow-times-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("play.prev.log"), slow_line(5)).unwrap();
+        assert!(slow_stretches(&dir).is_empty());
+        std::fs::write(dir.join("play.log"), format!("{}\na line\n{line}\n{LINE}\n", slow_line(90))).unwrap();
+        assert_eq!(slow_stretches(&dir).iter().map(|s| s.from_s).collect::<Vec<_>>(), [90, 751]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_heaviest_kinds_are_work_summed_by_kind() {
+        let times = parse(LINE).unwrap();
+        // The game's 1.204 and 0.950, frame generation's 1.802; upscaling's
+        // 0.812 is under a tenth of the 15.51 ms, and waiting is no work.
+        let kinds = heaviest_kinds(&times, 3);
+        assert_eq!(kinds.iter().map(|(k, _)| *k).collect::<Vec<_>>(), ["the game's own work", "frame generation"]);
+        assert!((kinds[0].1 - 2.154).abs() < 1e-9);
+        assert_eq!(heaviest_kinds(&times, 1).len(), 1);
+        assert!(heaviest_kinds(&CardTimes::default(), 3).is_empty());
     }
 
     #[test]

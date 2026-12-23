@@ -9,6 +9,7 @@
 //! `logs\freezes.txt` (`crate::freezes`); nothing new runs for it.
 
 use super::*;
+use crate::cardtimes::SlowTimes;
 use crate::freezes::{self, Coverage, Fix, Map};
 use crate::ui::glass::rows::{self, Tone};
 use crate::ui::glass::tokens as g;
@@ -43,10 +44,11 @@ pub(super) fn slows_of<'a>(read: &'a freezes::Read, kept: &[Run], run: &Run) -> 
 }
 
 /// What to try next after `run` (`items`) with what the recorder saw of it:
-/// its stutters' main cause, then its worst slow stretch, first.
-pub(super) fn told(items: Vec<advice::Advice>, read: &freezes::Read, kept: &[Run], run: &Run) -> Vec<advice::Advice> {
+/// its stutters' main cause, then its worst slow stretch, first, with what
+/// the card did in it (`times`: the slow stretches the latest run timed).
+pub(super) fn told(items: Vec<advice::Advice>, read: &freezes::Read, kept: &[Run], run: &Run, times: &[SlowTimes]) -> Vec<advice::Advice> {
     let marks = of_run(read, kept, run).map_or(&[][..], |m| &m.marks);
-    freezes::told(freezes::named(items, marks), slows_of(read, kept, run), run.timing_run())
+    freezes::told(freezes::named(items, marks), slows_of(read, kept, run), run.timing_run(), times)
 }
 
 /// What the tooltip of `m` says.
@@ -323,8 +325,8 @@ mod tests {
         assert!(slows_of(&freezes::Read::default(), &runs, &runs[1]).is_empty());
         // Nor is anything else of another run's file.
         let timing = || vec![advice::Advice { tone: advice::Tone::Try, title: "Time it".into(), why: String::new(), apply: Some(Apply::CardTimes(true)) }];
-        assert_eq!(told(timing(), &read, &runs, &runs[0]), timing());
-        assert_ne!(told(timing(), &read, &runs, &runs[1]), timing());
+        assert_eq!(told(timing(), &read, &runs, &runs[0], &[]), timing());
+        assert_ne!(told(timing(), &read, &runs, &runs[1], &[]), timing());
     }
 
     #[test]

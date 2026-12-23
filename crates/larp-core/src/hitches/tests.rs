@@ -787,10 +787,13 @@ fn a_scene_held_at_fifteen_is_a_slow_stretch_with_its_cause() {
     run.gauges = Gauges { vram_used_mb: Some(9_000), vram_budget_mb: Some(15_100), ..Gauges::default() };
     run.play(80.0, 66_600, &[WORLD, (Counter::GpuWaitUs, 55_000), (Counter::SubmitUs, 6_000)]);
     // Under way: the file has it already, as one that has not ended.
+    let now = run.rec.slow_now().expect("a stretch under way");
+    assert_eq!(classify(&now.mean).cause, Cause::GpuWait);
     let under_way = run.report();
     assert_eq!((under_way.slow_count, under_way.slows.len(), run.ended.len()), (1, 1, 0));
     run.play(30.0, 12_500, &[WORLD]);
     assert_eq!(run.ended.len(), 1, "it ends where the rate comes back");
+    assert_eq!(run.rec.slow_now(), None);
     let report = run.report();
     assert_eq!(report.slow_count, 1);
     let s = &report.slows[0];

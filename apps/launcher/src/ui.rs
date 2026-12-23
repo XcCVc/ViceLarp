@@ -252,6 +252,8 @@ pub struct App {
     /// The card's time a timing run logged, read from the logs on a thread
     /// of its own (none: not found, or not read yet).
     card_times: Arc<Mutex<Option<cardtimes::Found>>>,
+    /// The slow stretches the latest run timed by itself.
+    slow_times: Arc<Mutex<Vec<cardtimes::SlowTimes>>>,
     card_times_busy: Arc<AtomicBool>,
     /// Which upscaler version answered in the latest run ("FSR 4.0.2"), read
     /// with the card's times.
@@ -515,6 +517,7 @@ impl App {
             run_open: false,
             compare_with: None,
             card_times: Arc::new(Mutex::new(None)),
+            slow_times: Arc::default(),
             card_times_busy: Arc::new(AtomicBool::new(false)),
             upscaler_ran: Arc::new(Mutex::new(None)),
             fsr_probe: crate::fsrprobe::Asker::default(),
@@ -781,6 +784,7 @@ impl App {
         }
         let logs = self.paths.logs();
         let slot = Arc::clone(&self.card_times);
+        let slow = Arc::clone(&self.slow_times);
         let ran = Arc::clone(&self.upscaler_ran);
         let busy = Arc::clone(&self.card_times_busy);
         let wake = self.wake.clone();
@@ -790,6 +794,10 @@ impl App {
                 let found = cardtimes::find(&logs);
                 if let Ok(mut s) = slot.lock() {
                     *s = found;
+                }
+                let stretches = cardtimes::slow_stretches(&logs);
+                if let Ok(mut s) = slow.lock() {
+                    *s = stretches;
                 }
                 let upscaler = cardtimes::upscaler_ran(&logs);
                 if let Ok(mut s) = ran.lock() {
@@ -802,6 +810,10 @@ impl App {
 
     fn found_card_times(&self) -> Option<cardtimes::Found> {
         self.card_times.lock().ok().and_then(|f| f.clone())
+    }
+
+    fn found_slow_times(&self) -> Vec<cardtimes::SlowTimes> {
+        self.slow_times.lock().map(|s| s.clone()).unwrap_or_default()
     }
 
     /// What the ready check depends on among the settings, and what the FSR

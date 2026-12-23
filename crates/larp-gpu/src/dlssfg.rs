@@ -2512,11 +2512,11 @@ impl Presenting {
         })
     }
 
-    /// With the card's time summed (`crate::cardzones::times`): every list
-    /// of ours that has run lands its marks, in the order the lists ran.
+    /// With the card's time summed (`crate::cardzones::may_hold`): every
+    /// list of ours that has run lands its marks, in the order the lists ran.
     /// (A list landed already lands nothing.)
     fn land(&mut self) {
-        if !crate::cardzones::times() {
+        if !crate::cardzones::may_hold() {
             return;
         }
         // SAFETY: our fence.

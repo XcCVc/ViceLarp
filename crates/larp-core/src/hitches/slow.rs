@@ -235,12 +235,17 @@ impl Slows {
         }
     }
 
+    /// The stretch under way, once it is one.
+    pub(super) fn under_way(&self) -> Option<Slow> {
+        self.open.as_ref().and_then(Open::slow)
+    }
+
     /// The stretches kept with the one under way, in the run's order, how
     /// many there were, and their time together (ms).
     pub(super) fn report(&self) -> (Vec<Slow>, u64, u64) {
         let mut all = self.kept.clone();
         let (mut count, mut long_ms) = self.ended;
-        if let Some(open) = self.open.as_ref().and_then(Open::slow) {
+        if let Some(open) = self.under_way() {
             count += 1;
             long_ms += open.length_ms();
             all.push(open);

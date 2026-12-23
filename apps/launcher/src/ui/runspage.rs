@@ -79,18 +79,6 @@ fn kind_colour(kind: Kind) -> Color32 {
     }
 }
 
-fn kind_words(kind: Kind) -> &'static str {
-    match kind {
-        Kind::Idle => "the card waiting",
-        Kind::FrameGeneration => "frame generation",
-        Kind::Upscaling => "upscaling",
-        Kind::Copies => "copies and streaming",
-        Kind::RayTracing => "ray tracing",
-        Kind::Game => "the game's own work",
-        Kind::Other => "other",
-    }
-}
-
 fn short_name(run: &Run) -> String {
     match run.number {
         0 => "An earlier run".into(),
@@ -307,7 +295,7 @@ impl App {
         let items = advice::advise_on(latest, other.map(|(_, r)| r), found.map(|f| &f.times), self.refresh_hz);
         let items = crate::buildwatch::told(items, kept, &self.settings.mod_runs);
         let read = crate::freezes::cached_all(&self.paths.logs());
-        let items = stuttermap::told(items, &read, kept, latest);
+        let items = stuttermap::told(items, &read, kept, latest, &self.found_slow_times());
         let settings = &self.settings;
         let mut picked = None;
         card_with(
@@ -948,7 +936,7 @@ fn card_times(ui: &mut egui::Ui, found: &Found, now: u64) {
         ui.spacing_mut().item_spacing = vec2(6.0, 6.0);
         for kind in kinds {
             let colour = if kind == Kind::Idle { WARN } else { WEAK };
-            chip(ui, kind_words(kind), colour);
+            chip(ui, kind.words(), colour);
         }
     });
     ui.add_space(10.0);

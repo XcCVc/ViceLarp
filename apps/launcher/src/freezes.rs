@@ -15,6 +15,7 @@ use std::time::{Duration, Instant};
 use larp_core::hitches::{Cause, Mark, Report, Slow, State, classify};
 
 use crate::advice::{Advice, Apply, Tone};
+use crate::cardtimes::{self, CardTimes, SlowTimes};
 
 /// The file is read again no sooner than this after the last read.
 const EVERY: Duration = Duration::from_secs(3);
@@ -122,19 +123,22 @@ pub fn bad_slow(slows: &[Slow]) -> Option<&Slow> {
 /// What to try next (`items`) with the run's worst slow stretch first, if
 /// it has a bad one ([`bad_slow`]): no "Nothing to change" beside it. Where
 /// the wait has no cause to act on, the next run can be timed; a run that
-/// was (`timed`) has the figures for a report.
-pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool) -> Vec<Advice> {
+/// was (`timed`) has the figures for a report, and so has a stretch the run
+/// timed by itself (`times`), whose heaviest work is said.
+pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool, times: &[SlowTimes]) -> Vec<Advice> {
     let Some(slow) = bad_slow(slows) else {
         return items;
     };
     let cause = classify(&slow.mean).cause;
-    let (next, apply) = match (to_time(cause), timed) {
-        (true, false) => (
-            "Play that part again, timed, then Tools, Help, Make a report.",
+    let work = times.iter().find(|t| t.from_s == slow.from_ms / 1000).and_then(|t| heaviest(slow, &t.times));
+    let (next, apply) = match (to_time(cause), work, timed) {
+        (true, Some(work), _) => (format!("{work} Send it with Tools, Help, Make a report."), None),
+        (true, None, false) => (
+            "Play that part again, timed, then Tools, Help, Make a report.".to_owned(),
             Some(Apply::CardTimes(true)),
         ),
-        (true, true) => ("This run was timed: send it with Tools, Help, Make a report.", None),
-        (false, _) => (to_do(cause), None),
+        (true, None, true) => ("This run was timed: send it with Tools, Help, Make a report.".to_owned(), None),
+        (false, ..) => (to_do(cause).to_owned(), None),
     };
     // The one button for it, not two.
     items.retain(|i| i.tone != Tone::Calm && (apply.is_none() || i.apply != apply));
@@ -142,6 +146,14 @@ pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool) -> Vec<Advice> 
     let why = format!("{} {next}", slow_why(cause));
     items.insert(0, Advice { tone: Tone::Try, title, why, apply });
     items
+}
+
+/// What took the card longest in `slow`, by the `times` it was given there.
+fn heaviest(slow: &Slow, times: &CardTimes) -> Option<String> {
+    let kinds: Vec<String> =
+        cardtimes::heaviest_kinds(times, 3).iter().map(|(kind, ms)| format!("{kind} {ms:.0} ms")).collect();
+    let frame = f64::from(slow.mean.us) / 1e3;
+    (!kinds.is_empty()).then(|| format!("Of the {frame:.0} ms a frame took: {}.", kinds.join(", ")))
 }
 
 /// Whether knowing `cause` leaves the question open what the time went to,
@@ -479,6 +491,7 @@ pub fn preview_into(logs: &Path) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cardtimes::Entry;
     use larp_core::hitches::{COUNTERS, Counter, Gauges, Record, Ring, Seen, text};
 
     fn record(at_ms: u64, us: u32, counts: &[(Counter, u64)]) -> Record {
@@ -558,21 +571,32 @@ mod tests {
         let item = |tone, apply| Advice { tone, title: "A line".into(), why: String::new(), apply };
         let given = || vec![item(Tone::Caution, None), item(Tone::Try, Some(Apply::CardTimes(true))), item(Tone::Calm, None)];
         let chase = [slow(751, 80, 66_600, 12_500, &[(Counter::GpuWaitUs, 50_000)])];
-        let out = told(given(), &chase, false);
+        let out = told(given(), &chase, false, &[]);
         assert_eq!(out.iter().map(|i| i.tone).collect::<Vec<_>>(), [Tone::Try, Tone::Caution]);
         assert_eq!(out[0].apply, Some(Apply::CardTimes(true)));
         assert_eq!(out[0].title, "The frame rate sank to 15 fps and stayed there");
         assert_eq!(out[0].why, "The graphics card was the wait. Play that part again, timed, then Tools, Help, Make a report.");
         // Timed already: the report is what is left to do.
-        let out = told(given(), &chase, true);
+        let out = told(given(), &chase, true, &[]);
         assert!(out[0].apply.is_none() && out[0].why.contains("Make a report"));
+        // The stretch timed itself: what was heaviest, and nothing to play again.
+        let entry = |name: &str, ms| Entry { name: name.into(), ms, stretches: None, longest_ms: None };
+        let heavy = vec![entry("draws: vertex 1 + pixel 2", 30.2), entry("compute 3", 11.0), entry("layer: FSR upscaling", 8.4)];
+        let times = |from_s| SlowTimes { from_s, times: CardTimes { graphics: Some((52.0, 3)), heaviest: heavy.clone(), ..CardTimes::default() } };
+        let out = told(given(), &chase, false, &[times(20), times(751)]);
+        assert_eq!(
+            out[0].why,
+            "The graphics card was the wait. Of the 67 ms a frame took: the game's own work 41 ms, upscaling 8 ms. Send it with Tools, Help, Make a report."
+        );
+        assert_eq!(out[0].apply, None);
+        assert_eq!(told(given(), &chase, false, &[times(20)]), told(given(), &chase, false, &[]), "another stretch's");
         // A cause with something to do says that, and times nothing.
         let compiling = [slow(60, 30, 66_600, 12_500, &[(Counter::PipelineWaitUs, 50_000), (Counter::PipelinesCompiled, 1)])];
-        let out = told(given(), &compiling, false);
+        let out = told(given(), &compiling, false, &[]);
         assert!(out[0].apply.is_none() && out[0].why.contains(to_do(Cause::ShaderCompile)));
         assert_eq!(out.len(), 3, "the other lines but the calm one stay");
         // No bad stretch: the lines as they were.
-        assert_eq!(told(given(), &[slow(60, 5, 66_600, 12_500, &[])], false), given());
+        assert_eq!(told(given(), &[slow(60, 5, 66_600, 12_500, &[])], false, &[]), given());
     }
 
     #[test]

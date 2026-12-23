@@ -1384,6 +1384,11 @@ impl Recorder {
         ended
     }
 
+    /// The slow stretch under way, once it is long enough to be one.
+    pub fn slow_now(&self) -> Option<Slow> {
+        self.slows.lock().unwrap_or_else(|e| e.into_inner()).under_way()
+    }
+
     /// A look by the watching thread, `since` after the title's first
     /// present: once no frame was presented for [`WATCH_FROM_US`], notes the
     /// waits `waits` finds the layer's threads in. Returns the freeze under
@@ -1501,6 +1506,12 @@ pub(crate) fn frame(since: Duration, us: u32) {
             tracing::info!("slow stretch {nth}: {}", slow_words(&slow));
         }
     }
+}
+
+/// This run's slow stretch under way ([`Recorder::slow_now`]), for a look
+/// once a second.
+pub fn slow_now() -> Option<Slow> {
+    RUN.slow_now()
 }
 
 /// A look by the thread that watches for stalls (`larp_gpu::stall`, every
