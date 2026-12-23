@@ -3811,6 +3811,22 @@ impl Shadow {
         joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
     }
 
+    /// The span that covers those of `ranges` of title memory which no
+    /// shader of a submission not yet copied back may be writing whole:
+    /// what [`Shadow::update`] would leave alone is not in it for its own
+    /// sake. `None` if there are none.
+    pub(crate) fn landed(&self, ranges: &[(usize, usize)]) -> Option<(usize, usize)> {
+        if ranges.is_empty() {
+            return None;
+        }
+        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+        ranges
+            .iter()
+            // (Most are a range as it was declared.)
+            .filter(|r| !pending.contains(r) && !pending.iter().any(|p| p.0 <= r.0 && r.1 <= p.1))
+            .fold(None, |span, r| Some(span.map_or(*r, |(from, to): (usize, usize)| (from.min(r.0), to.max(r.1)))))
+    }
+
     /// The ranges shaders of a submission not yet copied back may be
     /// writing, cut to title memory `[from, to)`: what a refresh leaves
     /// alone, as [`Shadow::update`] does.

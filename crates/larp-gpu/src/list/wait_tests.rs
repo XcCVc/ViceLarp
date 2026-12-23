@@ -786,6 +786,40 @@ fn a_flight_that_lands_under_the_plan_leaves_no_title_bytes_behind() {
     read_through_another_copy(name, 0, "taken off the card's plan 0 times");
 }
 
+/// Flights write two ranges of a copy, and the next submission reads both and what lies between them
+/// through another copy: the two on the card. The title's bytes between them go into the copy that is
+/// read, and not into the written one, which no list reads there; it has them once one does.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_copy_the_card_reads_in_the_air_is_not_refreshed_between_the_ranges() {
+    let name = "a_copy_the_card_reads_in_the_air_is_not_refreshed_between_the_ranges";
+    crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_CARD_TIMES", "1")], || {
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        println!("D3D12 adapter: {}", adapter_name(host));
+        assert!(late(), "test requires deferred submissions");
+        assert!(host.card_ready(), "test requires the card's own copies between buffers");
+        let queue = queue(DIRECT);
+        let (at, [written, read]) = two_copies(&queue);
+        let (between, last) = (at + PAGE, at + 2 * PAGE);
+        let flights = [at, last].map(|at| card_writes(host, &queue, &written, (at, PAGE), &[at + 1024]));
+        title_writes(between);
+        card_reads(&queue, &[(&read, at, 3 * PAGE)]);
+        assert!(flights.iter().all(QueueGate::is_closed), "the submission waited for the flights");
+        let line = crate::submitzones::by_stage(1.0);
+        assert!(line.contains("taken off the card's plan 0 times"), "{line}");
+        assert_eq!(held(&read, [between]), [TITLE]);
+        assert_eq!(held(&written, [between]), [0], "title bytes that no list reads there");
+        drop(flights);
+        assert!(comes(|| written.pending_ranges() + read.pending_ranges() == 0));
+        assert_eq!(held(&read, [at + 1024, between, last + 1024]), [CARD, TITLE, CARD]);
+        card_reads(&queue, &[(&written, between, PAGE)]);
+        assert_eq!(held(&written, [at + 1024, between, last + 1024]), [CARD, TITLE, CARD]);
+    });
+}
+
 /// A flight lands while the next submission puts the title's bytes in beside what it writes, and
 /// takes the copy's snapshot with it. The submission goes on: it does not wait for the flight
 /// behind it, which has nothing to do with the range, and both the card's bytes and the title's

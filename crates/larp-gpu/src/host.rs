@@ -17918,7 +17918,7 @@ impl HostList {
                                     // any more that the title wrote there
                                     // too ([`recheck_plan`]). What is still
                                     // in the air is left as it is.
-                                    batch.add(source, *a, b - a, *ask);
+                                    batch.add_source(source, *a, b - a);
                                     {
                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
                                         shadow.closing(*a, b - a);
@@ -18044,6 +18044,8 @@ struct Batch {
     /// for every refresh of a submission was tens of millions of
     /// comparisons a frame.
     index: FastMap<usize, usize>,
+    /// Whether some copy has [`Gathered::sources`].
+    sourced: bool,
 }
 
 /// What a batch has gathered for one copy.
@@ -18055,12 +18057,31 @@ struct Gathered {
     to: usize,
     /// The ranges to bring up to date exactly (`Step::Exact`).
     exact: Vec<(usize, usize)>,
+    /// The ranges the card copies out of it into another copy
+    /// ([`Batch::add_source`]).
+    sources: Vec<(usize, usize)>,
     /// With `LARP_ASK_WHY=1`: the plain refreshes (address, bytes, who
     /// asked) and the exact ones (`crate::askwhy`), in order.
     #[cfg(feature = "diagnostics")]
     members: Vec<(usize, usize, Ask)>,
     #[cfg(feature = "diagnostics")]
     exact_members: Vec<(usize, usize, Ask)>,
+}
+
+impl Gathered {
+    /// Its sources whose flight has landed go into its plain refreshes, the
+    /// others are let go. Returns whether anything is left to bring up to
+    /// date.
+    fn settle_sources(&mut self) -> bool {
+        if let Some((from, to)) = self.shadow.landed(&std::mem::take(&mut self.sources)) {
+            (self.from, self.to) = (self.from.min(from), self.to.max(to));
+            #[cfg(feature = "diagnostics")]
+            if crate::askwhy::on() {
+                self.members.push((from, to - from, Ask::sized(Who::Fill, (to - from) as u64)));
+            }
+        }
+        self.from <= self.to || !self.exact.is_empty()
+    }
 }
 
 impl Batch {
@@ -18076,6 +18097,7 @@ impl Batch {
                     from: usize::MAX,
                     to: 0,
                     exact: Vec::new(),
+                    sources: Vec::new(),
                     #[cfg(feature = "diagnostics")]
                     members: Vec::new(),
                     #[cfg(feature = "diagnostics")]
@@ -18112,6 +18134,17 @@ impl Batch {
         let _ = ask;
     }
 
+    /// A range of `shadow`'s copy that the card copies into another
+    /// (`Planned::Refresh`): a plain refresh if the flight that writes
+    /// there has landed by the time the copy's refreshes are done, else
+    /// nothing, as a refresh leaves what is in the air alone. Gathered as a
+    /// plain refresh at once, such ranges had the title's bytes between
+    /// them asked for and copied as well, which no list reads there.
+    fn add_source(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+        self.entry(shadow).sources.push((address, address + len));
+        self.sourced = true;
+    }
+
     /// Whether a refresh of `shadow`'s copy is gathered.
     fn has(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
         self.index.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
@@ -18123,10 +18156,13 @@ impl Batch {
         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
             return;
         };
-        let gathered = self.refreshes.swap_remove(at);
+        let mut gathered = self.refreshes.swap_remove(at);
         // The last entry took its place.
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
+        }
+        if !gathered.settle_sources() {
+            return;
         }
         PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
     }
@@ -18193,6 +18229,9 @@ impl Batch {
     fn flush(&mut self) {
         let _zone = larp_tracy::zone!("flush: refreshes");
         self.index.clear();
+        if std::mem::take(&mut self.sourced) {
+            self.refreshes.retain_mut(Gathered::settle_sources);
+        }
         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
             crate::vmcalls::Phase::RefreshWide
         } else {
