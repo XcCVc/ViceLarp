@@ -24,6 +24,7 @@ use windows::core::{IUnknown, Interface};
 use super::mesh_run_tests::{Target, committed, constants};
 use super::*;
 use crate::host::Host;
+use crate::host::wait_test_support::QueueGate;
 use crate::pipeline::host::meshemu::test_support::drawing_pipeline;
 
 #[path = "sampler_tmp.rs"]
@@ -62,6 +63,10 @@ const TABLE: usize = 5;
 const RING: usize = 3;
 const FRAMES: usize = if cfg!(debug_assertions) { 6 } else { 600 };
 const WARM: usize = if cfg!(debug_assertions) { 3 } else { 40 };
+
+/// What a declared shader write covers, and how far apart two of them lie.
+const WRITE: usize = 2 << 10;
+const WRITE_EVERY: usize = 16 << 10;
 
 /// Root parameters of the title's.
 const CONSTANTS_ROOT: u32 = 1;
@@ -183,8 +188,60 @@ enum Streams {
     Objects,
 }
 
+/// What the frame's shaders write into title buffers.
+struct Writes {
+    at: usize,
+    /// How many places they write, each [`WRITE`] bytes.
+    ranges: usize,
+    /// How many times a list says that its shaders write one of them.
+    a_list: usize,
+}
+
+impl Writes {
+    /// As `HEAVY_WRITES` asks, `<declarations a frame>:<places>`: half the places in small title
+    /// buffers, half in large ones, whose copies lie in the card's memory.
+    fn wanted() -> Option<Writes> {
+        let wanted = std::env::var("HEAVY_WRITES").ok()?;
+        let (declared, ranges) = wanted.split_once(':')?;
+        let (declared, ranges): (usize, usize) = (declared.parse().ok()?, ranges.parse().ok()?);
+        let (small, large) = (256 << 10, 4 << 20);
+        let half = (ranges / 2 * WRITE_EVERY).next_multiple_of(large);
+        let at = title_view(2 * half);
+        for (from, bytes) in [(at, small), (at + half, large)] {
+            for buffer in (from..from + half).step_by(bytes) {
+                crate::shadow::register(buffer, buffer as u64, bytes as u64);
+            }
+        }
+        Some(Writes { at, ranges, a_list: declared.div_ceil(RECORDERS * LISTS) })
+    }
+
+    fn range(&self, n: usize) -> usize {
+        let (n, half) = (n % self.ranges, self.ranges / 2);
+        let large = (half * WRITE_EVERY).next_multiple_of(4 << 20);
+        self.at + if n < half { n * WRITE_EVERY } else { large + (n - half) * WRITE_EVERY }
+    }
+
+    /// List `list` of the frame's says before its draw `draw` what its shaders write, as a bind of
+    /// buffers they write does ([`crate::draw`]).
+    fn declare(&self, host: &crate::host::HostList, list: usize, draw: usize) {
+        let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, WRITE as u64);
+        for i in self.a_list * draw / DRAWS..self.a_list * (draw + 1) / DRAWS {
+            let at = self.range(list * self.a_list + i) as u64;
+            let shadow = crate::shadow::find(at, WRITE as u64).expect("a copy");
+            shadow.refresh(host, at, WRITE as u64, ask);
+            shadow.gpu_writes(host, at, WRITE as u64);
+        }
+    }
+
+    /// How many of the places a flight that has not landed writes.
+    fn in_the_air(&self) -> usize {
+        (0..self.ranges).filter(|&n| crate::host::flights_write(self.range(n), self.range(n) + WRITE)).count()
+    }
+}
+
 struct Scene {
     pipelines: Vec<Title>,
+    writes: Option<Writes>,
     heap: Title,
     tables: u64,
     /// The title's own views, which the fills copy: the textures', then one of constants a buffer.
@@ -302,6 +359,9 @@ impl Recorder {
             let indices =
                 D3D12_INDEX_BUFFER_VIEW { BufferLocation: indices.0, SizeInBytes: indices.1, Format: DXGI_FORMAT_R32_UINT };
             state::index_buffer(this, std::ptr::from_ref(&indices).cast());
+            if let (Some(writes), Some(host)) = (&scene.writes, recording(this)) {
+                writes.declare(host, self.number * LISTS + at, draw);
+            }
             state::draw_indexed(this, 3, 1, 0, 0, 0);
         }
         crate::heapfeed::written(block as usize, DRAWS * 256, crate::heapfeed::Event::TransientKick);
@@ -408,6 +468,11 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     // `HEAVY_PACE`: microseconds from one frame's start to the next's, as a display's or a limiter's.
     let pace = std::env::var("HEAVY_PACE").ok().and_then(|p| p.parse().ok()).map(std::time::Duration::from_micros);
     let streaming = [registered, made];
+    // With shader writes the card takes its time with a frame (`HEAVY_CARD`, milliseconds from its
+    // submission on), so that flights are in the air when the next ones are sent.
+    let card = std::env::var("HEAVY_CARD").ok().and_then(|c| c.parse().ok()).unwrap_or(20);
+    let mut gates = std::collections::VecDeque::new();
+    let (flights, in_the_air): (Times, Times) = Default::default();
     let kind = match streams {
         Streams::Nothing => "standing ",
         Streams::Placed => "streaming",
@@ -473,14 +538,28 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
             let all: Vec<This> = recorders.iter().flat_map(|r| r.lists.iter().map(|l| l[1].0)).collect();
             // As the title's queue sends them (`crate::queue`).
             let submit = || crate::host::sendprep::execute(host, &all, crate::queues::GRAPHICS);
+            let waited = Instant::now();
+            if let Some(writes) = &scene.writes {
+                while gates.front().is_some_and(|g: &QueueGate| !g.is_closed()) {
+                    gates.pop_front();
+                }
+                if n >= WARM {
+                    for (times, count) in [(&flights, gates.len()), (&in_the_air, writes.in_the_air())] {
+                        times.0.lock().unwrap().push((count as f64, count as f64));
+                    }
+                }
+                gates.push_back(QueueGate::new(host, crate::queues::GRAPHICS, std::time::Duration::from_millis(card)));
+            }
+            // (The counting is not the frame's.)
+            let (began, from) = (from, from + waited.elapsed().as_nanos() as u64);
             let sending = start.elapsed().as_nanos() as u64;
             if n < WARM { submit() } else { sampler::span("submission", 6000, || sent.time(submit)) }
             if n >= WARM {
                 // From the frame's start until all its lists are sent, with the streaming thread's part
                 // and without.
                 let to = start.elapsed().as_nanos() as u64;
-                let recorded = done.iter().map(|d| d.load(Relaxed)).max().unwrap_or(from);
-                for (times, nanos) in [(&whole, to - from), (&drawn, recorded - from + (to - sending))] {
+                let recorded = done.iter().map(|d| d.load(Relaxed)).max().unwrap_or(began);
+                for (times, nanos) in [(&whole, to - from), (&drawn, recorded - began + (to - sending))] {
                     times.0.lock().unwrap().push((nanos as f64 / 1000.0, nanos as f64 / 1000.0));
                 }
             }
@@ -501,6 +580,10 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     eprintln!("HEAVY {kind} | a recorder's frame   {}", frames.say());
     eprintln!("HEAVY {kind} | a list of {DRAWS} draws  {}", lists.say());
     eprintln!("HEAVY {kind} | the submission       {}", sent.say());
+    if scene.writes.is_some() {
+        eprintln!("HEAVY {kind} | frames in the air    {}", flights.say());
+        eprintln!("HEAVY {kind} | ranges in the air    {}", in_the_air.say());
+    }
     eprintln!("HEAVY {kind} | a buffer replaced    {}", streaming[0].say());
     eprintln!("HEAVY {kind} | a texture made       {}", streaming[1].say());
 }
@@ -563,6 +646,7 @@ fn scene() -> Scene {
     let target = Target::new();
     let scene = Scene {
         pipelines: pipelines(),
+        writes: Writes::wanted(),
         heap: Title(heap.as_raw().cast_const().cast()),
         tables: start,
         views,
