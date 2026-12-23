@@ -116,3 +116,29 @@ jobs:
       - name: The test, with the change and without it
         shell: bash
         run: bash .github/perf/stages.sh
+  quick:
+    if: contains(github.event.head_commit.message, '[quick]')
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [q0, q1, q2, q3, q4, q5, q6]
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-dec23
+          save-if: false
+      - name: Build and run
+        shell: bash
+        run: bash .github/perf/heavy.sh 1 ${{ matrix.part }}
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: quick-${{ matrix.part }}
+          path: runs

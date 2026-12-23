@@ -1,4 +1,1 @@
-release 5714975f patch=cut-alone.patch
-again 5714975f patch=cut-alone.patch
 timed 5714975f patch=times-on-cut.patch
-views 5714975f patch=cut-views.patch
