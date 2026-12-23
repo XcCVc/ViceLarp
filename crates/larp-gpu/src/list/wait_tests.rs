@@ -715,9 +715,13 @@ fn held<const N: usize>(copy: &crate::shadow::Shadow, at: [u64; N]) -> [u32; N] 
 }
 
 /// Four pages of title memory with two copies: one of a buffer over the first three, which shaders
-/// write, and one of a buffer over all, which they read. Both hold the memory as it is now.
+/// write, and one of a buffer over all, which they read. Both hold the memory as it is now, and
+/// nothing counts as written since: the title wrote it before, so that reading it for the first
+/// time brings in no page the kernel would report.
 fn two_copies(queue: &GuestObject) -> (u64, [std::sync::Arc<crate::shadow::Shadow>; 2]) {
     let at = watched_memory(4 * PAGE);
+    // SAFETY: the test's own memory.
+    unsafe { std::ptr::write_bytes(at as *mut u8, 0, 4 * PAGE as usize) };
     crate::shadow::register(at as usize + 1, at, 3 * PAGE);
     let copies = [3, 4].map(|pages| crate::shadow::find(at, pages * PAGE).expect("a copy of the buffer"));
     let [written, read] = &copies;
