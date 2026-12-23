@@ -509,18 +509,6 @@ const PRIORITY_CLASSES: usize = 4;
 const COST: [u64; PRIORITY_CLASSES] = [1000, 100, 10, 1];
 /// The console's default staging buffer.
 const STAGING: u64 = 32 << 20;
-/// The staging a worker is given where the PC has memory to spare ([`staging_for`]): a merged read
-/// ([`MERGE_MAX`]), and as much again for one inflated beside its input ([`staging_bytes`]).
-const WORKER_STAGING: u64 = 2 * MERGE_MAX;
-
-/// The staging limit where the PC has memory to spare (`larp_gpu::ram_plenty`): enough for each of
-/// `workers` to hold a merged read. Twelve workers (a PC with 32 GB) share the console's 32 MiB
-/// otherwise, which eight merged reads fill, and the other four stand idle. What a read holds is
-/// allocated while it runs and freed after it, so the limit falls back to [`STAGING`] at the next
-/// start once memory is short.
-fn staging_for(workers: usize) -> u64 {
-    STAGING.max(workers as u64 * WORKER_STAGING)
-}
 /// Maximum smaller requests that may bypass a blocked minimum-virtual-time
 /// winner before `Lanes::start` pauses bypasses so in-flight staging drains.
 const MAX_HOL_BYPASS: usize = 4;
@@ -576,8 +564,6 @@ struct Lanes {
     /// Bytes of staging held by running requests, and the limit.
     staged: u64,
     staging: u64,
-    /// The limit while the PC has memory to spare ([`staging_for`]).
-    staging_plenty: u64,
     /// A start waited for staging space since the last finish.
     starved: bool,
     /// Blocked minimum-virtual-time winner and its bypass count for HoL fairness.
@@ -688,7 +674,6 @@ fn scheduler() -> Option<&'static Scheduler> {
                     next_seq: 0,
                     staged: 0,
                     staging: staging_override().unwrap_or(STAGING),
-                    staging_plenty: staging_override().unwrap_or(STAGING),
                     starved: false,
                     blocked: None,
                     clock: [0; PRIORITY_CLASSES],
@@ -723,9 +708,6 @@ fn scheduler() -> Option<&'static Scheduler> {
                     .is_ok()
             })
             .count();
-        if staging_override().is_none() {
-            scheduler.lock().staging_plenty = staging_for(started);
-        }
         scheduler.workers_started.store(started, Ordering::Release);
         tracing::debug!(workers = started, "dstorage: workers");
         #[cfg(feature = "diagnostics")]
@@ -987,11 +969,6 @@ fn say_merges() {
 }
 
 impl Lanes {
-    /// The staging limit now.
-    fn limit(&self, plenty: bool) -> u64 {
-        if plenty { self.staging_plenty } else { self.staging }
-    }
-
     /// Starts the next read of the class with the least virtual time, from
     /// its lane that has started the fewest bytes, if the staging buffer
     /// has room for it (or nothing else holds any). If the winning lane's
@@ -1013,7 +990,7 @@ impl Lanes {
 
         let clock = self.clock;
         let staged = self.staged;
-        let staging = self.limit(larp_gpu::ram_plenty());
+        let staging = self.staging;
         let key = |l: &Lane, seq: u64| (clock[l.class], l.class, l.clock, seq);
         let fits = |bytes: u64| staged == 0 || staged.saturating_add(bytes) <= staging;
 
@@ -1091,7 +1068,7 @@ impl Lanes {
             let span = (next.offset + u64::from(next.source_size)).checked_sub(jobs[0].request.offset);
             if !continues(last, next)
                 || span.is_none_or(|span| span > MERGE_MAX)
-                || self.staged + staging_bytes(next) > self.limit(larp_gpu::ram_plenty())
+                || self.staged + staging_bytes(next) > self.staging
             {
                 break;
             }
@@ -2433,7 +2410,6 @@ mod queue_tests {
             next_seq: 0,
             staged: 0,
             staging,
-            staging_plenty: staging,
             starved: false,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
@@ -2738,46 +2714,6 @@ mod queue_tests {
         assert_eq!(lanes.staged, 0);
     }
 
-    /// Each worker of a PC with memory to spare finds staging for a merged read; with the usual
-    /// limit eight do. A PC of 16 or 24 GB has too few workers to fill it either way, and its limit
-    /// stays the console's.
-    #[test]
-    fn every_worker_finds_staging_for_a_merged_read_where_memory_is_to_spare() {
-        let m = 1u32 << 20;
-        for (limit, running) in [(STAGING, 8), (staging_for(12), 12)] {
-            let mut lanes = test_lanes(limit);
-            lanes.lanes.insert(1, Lane::new(1, 128));
-            for worker in 0..12u64 {
-                for i in 0..4 {
-                    push_file_read(&mut lanes, 1, 0x1000 * (1 + worker as usize), i * u64::from(m), m);
-                }
-            }
-            let mut held = Vec::new();
-            while let Some(jobs) = lanes.start_merged() {
-                assert_eq!(jobs.len(), 4);
-                held.push(jobs);
-                if held.len() == 12 {
-                    break;
-                }
-            }
-            assert_eq!(held.len(), running);
-            for job in held.iter().flatten() {
-                lanes.finish(job, Ok(()));
-            }
-            assert_eq!(lanes.staged, 0);
-        }
-    }
-
-    /// The larger limit is only taken while memory is to spare, and is never under the usual one.
-    #[test]
-    fn the_larger_staging_limit_gives_way() {
-        let mut lanes = test_lanes(STAGING);
-        lanes.staging_plenty = staging_for(12);
-        assert_eq!(lanes.limit(false), STAGING);
-        assert_eq!(lanes.limit(true), 96 << 20);
-        assert_eq!(staging_for(1), STAGING);
-    }
-
     #[test]
     fn start_merged_stops_where_the_staging_buffer_is_full() {
         // Room for two of three 1 MiB reads: the third waits.
@@ -2788,7 +2724,6 @@ mod queue_tests {
             push_file_read(&mut lanes, 1, 0x1000, i * u64::from(m), m);
         }
         lanes.staging = 2 * u64::from(m) + 1;
-        lanes.staging_plenty = lanes.staging;
         let merged = lanes.start_merged().expect("reads queued");
         assert_eq!(merged.len(), 2);
         assert_eq!(lanes.staged, 2 * u64::from(m));
@@ -3927,7 +3862,6 @@ mod failure_tests {
             next_seq: 0,
             staged: 0,
             staging: 32 << 20,
-            staging_plenty: 32 << 20,
             starved: false,
             blocked: None,
             clock: [0; PRIORITY_CLASSES],
