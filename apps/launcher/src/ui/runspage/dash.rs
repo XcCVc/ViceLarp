@@ -145,6 +145,9 @@ impl App {
             ctx.copy_text(text);
             self.toast(&ctx, Icon::Check, GOOD, "Report copied: paste it where you keep notes or ask for help.");
         }
+        if acts.report {
+            self.problems_zip();
+        }
         if let Some(freezes::Fix::ShaderPrep) = acts.fix {
             self.go(Page::Play, &ctx);
             super::super::glass::play::jump_to(&ctx, "Shaders");
@@ -233,7 +236,15 @@ impl App {
         let timed = if newest { self.card_samples_of(run) } else { Vec::new() };
         let picked = cardbar::picked(&timed);
         if !picked.is_empty() {
-            gw::card_with(ui, "Graphics card", |_| {}, |ui| cardbar::body(ui, &picked));
+            // These figures are what a report is wanted for: made from here.
+            let (can_zip, words) = (self.problems.can_zip(), self.report_words());
+            let report = |ui: &mut egui::Ui| {
+                acts.report = button(ui, Some(Icon::Log), "Make a report", false, can_zip).on_hover_text(words).clicked();
+            };
+            gw::card_with(ui, "Graphics card", report, |ui| {
+                cardbar::body(ui, &picked);
+                self.problems_zip_line(ui);
+            });
         }
 
         // What changed against the other run: whether the two compare, and
@@ -293,6 +304,7 @@ struct Acts {
     pick: Option<usize>,
     against: Option<usize>,
     copy: bool,
+    report: bool,
     apply: Option<Apply>,
     fix: Option<freezes::Fix>,
 }
