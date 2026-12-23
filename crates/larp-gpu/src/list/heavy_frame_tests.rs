@@ -50,6 +50,8 @@ const PARTS: [(usize, usize); 3] = [(0, 16 << 10), (16 << 10, 8 << 10), (24 << 1
 /// Meshes and textures the streaming thread puts in another's place in a frame.
 const STREAMED: usize = 16;
 const NEW_TEXTURES: usize = 16;
+/// Frames from one burst to the next.
+const BURST_EVERY: usize = 20;
 const TEXTURES: usize = 1024;
 /// The title's memory of a texture: 256x256 of a block-compressed format, one level.
 const TEXTURE: usize = 64 << 10;
@@ -175,6 +177,8 @@ enum Streams {
     Nothing,
     /// Buffers and textures placed in the title's memory.
     Placed,
+    /// The same, and all the textures and the buffers away from the camera in one frame of twenty.
+    Bursts,
     /// Buffers and texture objects, each with memory of its own.
     Objects,
 }
@@ -306,8 +310,9 @@ impl Recorder {
 }
 
 /// The title's textures, by the place of their view, and those replaced lately with the frame
-/// they were replaced in: the title lets a texture go once no frame names it.
-struct Textures(Vec<Option<IUnknown>>, std::collections::VecDeque<(usize, Option<IUnknown>)>);
+/// they were replaced in: the title lets a texture go once no frame names it; and how many were
+/// placed after another where each placed one lies.
+struct Textures(Vec<Option<IUnknown>>, std::collections::VecDeque<(usize, Option<IUnknown>)>, Vec<usize>);
 // SAFETY: the title's objects, which one thread at a time holds here.
 unsafe impl Send for Textures {}
 
@@ -352,7 +357,13 @@ impl Times {
 
 /// Another texture and other buffers in place of some there are, as the title's streaming does.
 fn stream(scene: &Scene, frame: usize, streams: Streams, textures: &mut Textures, times: &[Times; 2]) {
-    for i in 0..STREAMED {
+    // A burst (the title aims or drives into a block: some thousand textures placed and buffers
+    // registered in one frame, `crate::descriptor::stage`'s log) every so many frames.
+    let (buffers, new) = match streams {
+        Streams::Bursts if frame % BURST_EVERY == 0 => (MESHES_AWAY, TEXTURES),
+        _ => (STREAMED, NEW_TEXTURES),
+    };
+    for i in 0..buffers {
         let mesh = scene.geometry + (MESHES + (frame * STREAMED + i) * 13 % MESHES_AWAY) * MESH;
         for (offset, len) in PARTS {
             let at = mesh + offset;
@@ -362,13 +373,16 @@ fn stream(scene: &Scene, frame: usize, streams: Streams, textures: &mut Textures
             });
         }
     }
-    for i in 0..NEW_TEXTURES {
+    for i in 0..new {
         let n = frame * NEW_TEXTURES + i;
         let at = n * 37 % TEXTURES;
         let handle = scene.views + 32 * at as u64;
         times[1].time(|| {
-            if streams == Streams::Placed {
-                place(scene.texels + at * TEXTURE, 1 + n / TEXTURES, handle);
+            if streams != Streams::Objects {
+                // (Each time another texture than the one there: a burst has them all.)
+                let turn = textures.2[at];
+                textures.2[at] = turn + 1;
+                place(scene.texels + at * TEXTURE, 1 + turn, handle);
                 return;
             }
             let new = texture();
@@ -392,6 +406,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
         Streams::Nothing => "standing ",
         Streams::Placed => "streaming",
         Streams::Objects => "objects  ",
+        Streams::Bursts => "bursts   ",
     };
     sampler::cycles_a_microsecond();
     let sampling = sampler::wanted().then(sampler::start);
@@ -547,10 +562,10 @@ fn time_heavy_frame() {
         return;
     };
     let scene = scene();
-    let mut textures = Textures((0..TEXTURES).map(|_| None).collect(), Default::default());
+    let mut textures = Textures((0..TEXTURES).map(|_| None).collect(), Default::default(), vec![0; TEXTURES]);
     eprintln!("HEAVY {} draws a frame on {RECORDERS} threads", RECORDERS * LISTS * DRAWS);
     quiet(host.device.as_raw(), VIEWING);
-    for streams in [Streams::Nothing, Streams::Placed, Streams::Objects] {
+    for streams in [Streams::Nothing, Streams::Placed, Streams::Bursts, Streams::Objects] {
         heavy(host, &scene, &mut textures, streams);
     }
     assert!(crate::heapfeed::made(), "the graphics heap is fed");
