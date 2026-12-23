@@ -16,8 +16,11 @@ jobs:
       fail-fast: false
       max-parallel: 3
       matrix:
-        part: [tenth, title300, title1000]
-    timeout-minutes: 150
+        include:
+          - { part: tail, script: tail, seconds: 9000 }
+          - { part: tailp, script: tail, seconds: 9000 }
+          - { part: parts, script: parts, seconds: 5400 }
+    timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
         with:
@@ -27,10 +30,10 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: perf2-dec23
-          save-if: ${{ matrix.part == 'tenth' }}
+          save-if: ${{ matrix.part == 'parts' }}
       - name: Build and run
         shell: bash
-        run: cp -r .github/perf ../perf && part=${{ matrix.part }} bash ../perf/cgu1.sh 4800
+        run: cp -r .github/perf ../perf && part=${{ matrix.part }} bash ../perf/${{ matrix.script }}.sh ${{ matrix.seconds }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

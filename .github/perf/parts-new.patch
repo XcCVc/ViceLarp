@@ -1,0 +1,245 @@
+diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
+index 935f8d7..75f2e83 100644
+--- a/crates/larp-gpu/src/host.rs
++++ b/crates/larp-gpu/src/host.rs
+@@ -13060,6 +13060,7 @@ impl Host {
+         // behind the flights' shader writes (the graphics queue's by its
+         // order, the compute queue's by the wait above), ahead of the
+         // submission's lists.
++        let parts_at = parts::now();
+         if !copies.is_empty() {
+             let Some(sync) = work.sync.pop().or_else(|| self.own_pair()) else {
+                 fail(format_args!("no host list for copies between host copies on the card"));
+@@ -13092,6 +13093,9 @@ impl Host {
+             self.card_sent(crate::queues::GRAPHICS);
+             used.push((false, sync));
+         }
++        if !copies.is_empty() {
++            parts::took(2, parts_at);
++        }
+         // The copies' buffers live until the flight lands.
+         let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
+         drop(order);
+@@ -17918,11 +17922,15 @@ impl HostList {
+                                     // any more that the title wrote there
+                                     // too ([`recheck_plan`]). What is still
+                                     // in the air is left as it is.
+-                                    batch.add_source(source, *a, b - a);
++                                    let parts_at = parts::now();
++                                    batch.add(source, *a, b - a, *ask);
++                                    parts::took(0, parts_at);
++                                    let parts_at = parts::now();
+                                     {
+                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
+                                         shadow.closing(*a, b - a);
+                                     }
++                                    parts::took(1, parts_at);
+                                     self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
+                                         shadow.clone(),
+                                         *a,
+@@ -18044,8 +18052,6 @@ struct Batch {
+     /// for every refresh of a submission was tens of millions of
+     /// comparisons a frame.
+     index: FastMap<usize, usize>,
+-    /// Whether some copy has [`Gathered::sources`].
+-    sourced: bool,
+ }
+ 
+ /// What a batch has gathered for one copy.
+@@ -18057,9 +18063,6 @@ struct Gathered {
+     to: usize,
+     /// The ranges to bring up to date exactly (`Step::Exact`).
+     exact: Vec<(usize, usize)>,
+-    /// The ranges the card copies out of it into another copy
+-    /// ([`Batch::add_source`]).
+-    sources: Vec<(usize, usize)>,
+     /// With `LARP_ASK_WHY=1`: the plain refreshes (address, bytes, who
+     /// asked) and the exact ones (`crate::askwhy`), in order.
+     #[cfg(feature = "diagnostics")]
+@@ -18068,22 +18071,6 @@ struct Gathered {
+     exact_members: Vec<(usize, usize, Ask)>,
+ }
+ 
+-impl Gathered {
+-    /// Its sources whose flight has landed go into its plain refreshes, the
+-    /// others are let go. Returns whether anything is left to bring up to
+-    /// date.
+-    fn settle_sources(&mut self) -> bool {
+-        if let Some((from, to)) = self.shadow.landed(&std::mem::take(&mut self.sources)) {
+-            (self.from, self.to) = (self.from.min(from), self.to.max(to));
+-            #[cfg(feature = "diagnostics")]
+-            if crate::askwhy::on() {
+-                self.members.push((from, to - from, Ask::sized(Who::Fill, (to - from) as u64)));
+-            }
+-        }
+-        self.from <= self.to || !self.exact.is_empty()
+-    }
+-}
+-
+ impl Batch {
+     /// The copy's entry, made if it has none.
+     fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
+@@ -18097,7 +18084,6 @@ impl Batch {
+                     from: usize::MAX,
+                     to: 0,
+                     exact: Vec::new(),
+-                    sources: Vec::new(),
+                     #[cfg(feature = "diagnostics")]
+                     members: Vec::new(),
+                     #[cfg(feature = "diagnostics")]
+@@ -18134,17 +18120,6 @@ impl Batch {
+         let _ = ask;
+     }
+ 
+-    /// A range of `shadow`'s copy that the card copies into another
+-    /// (`Planned::Refresh`): a plain refresh if the flight that writes
+-    /// there has landed by the time the copy's refreshes are done, else
+-    /// nothing, as a refresh leaves what is in the air alone. Gathered as a
+-    /// plain refresh at once, such ranges had the title's bytes between
+-    /// them asked for and copied as well, which no list reads there.
+-    fn add_source(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>, address: usize, len: usize) {
+-        self.entry(shadow).sources.push((address, address + len));
+-        self.sourced = true;
+-    }
+-
+     /// Whether a refresh of `shadow`'s copy is gathered.
+     fn has(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
+         self.index.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
+@@ -18156,14 +18131,11 @@ impl Batch {
+         let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
+             return;
+         };
+-        let mut gathered = self.refreshes.swap_remove(at);
++        let gathered = self.refreshes.swap_remove(at);
+         // The last entry took its place.
+         if let Some(moved) = self.refreshes.get(at) {
+             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
+         }
+-        if !gathered.settle_sources() {
+-            return;
+-        }
+         PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
+     }
+ 
+@@ -18187,6 +18159,7 @@ impl Batch {
+             let started = std::time::Instant::now();
+             let copied = shadow.update(*from, to - from);
+             let took = started.elapsed();
++            parts::updated(shadow, took, copied);
+             #[cfg(feature = "diagnostics")]
+             let us = took.as_micros() as u64;
+             #[cfg(feature = "diagnostics")]
+@@ -18229,9 +18202,6 @@ impl Batch {
+     fn flush(&mut self) {
+         let _zone = larp_tracy::zone!("flush: refreshes");
+         self.index.clear();
+-        if std::mem::take(&mut self.sourced) {
+-            self.refreshes.retain_mut(Gathered::settle_sources);
+-        }
+         let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
+             crate::vmcalls::Phase::RefreshWide
+         } else {
+@@ -28740,3 +28710,31 @@ fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32)
+         }
+     }
+ }
++
++/// Test runs only: what the pieces that stay on the card's plan cost, by part.
++pub(crate) mod parts {
++    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
++    /// Nanoseconds and how often: the source added, the range closed, the card copies recorded and sent, the sources
++    /// brought up to date, the reading copy brought up to date; and the bytes the last two copied.
++    pub(crate) static TIMES: [[AtomicU64; 3]; 5] = [const { [const { AtomicU64::new(0) }; 3] }; 5];
++    /// The places read through another copy, and that copy's size.
++    pub(crate) static WHERE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
++    pub(crate) fn now() -> std::time::Instant {
++        std::time::Instant::now()
++    }
++    pub(crate) fn took(part: usize, at: std::time::Instant) {
++        TIMES[part][0].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
++        TIMES[part][1].fetch_add(1, Relaxed);
++    }
++    pub(crate) fn updated(shadow: &crate::shadow::Shadow, took: std::time::Duration, copied: usize) {
++        let (at, len) = (WHERE[0].load(Relaxed), WHERE[1].load(Relaxed));
++        let start = shadow.start_for_parts();
++        if len == 0 || start < at || start >= at + len {
++            return;
++        }
++        let part = if shadow.len_for_parts() == len { 4 } else { 3 };
++        for (n, v) in [took.as_nanos() as u64, 1, copied as u64].into_iter().enumerate() {
++            TIMES[part][n].fetch_add(v, Relaxed);
++        }
++    }
++}
+diff --git a/crates/larp-gpu/src/list/heavy_frame_tests.rs b/crates/larp-gpu/src/list/heavy_frame_tests.rs
+index 5dd022c..2d503f0 100644
+--- a/crates/larp-gpu/src/list/heavy_frame_tests.rs
++++ b/crates/larp-gpu/src/list/heavy_frame_tests.rs
+@@ -235,6 +235,8 @@ impl Aliased {
+             crate::shadow::register(buffer, buffer as u64, small as u64);
+         }
+         let all = crate::shadow::find(at as u64, 2 * set as u64).expect("a copy");
++        crate::host::parts::WHERE[0].store(at, Relaxed);
++        crate::host::parts::WHERE[1].store(all.len_for_parts(), Relaxed);
+         Some(Aliased { at, set, a_list, all })
+     }
+ 
+@@ -591,6 +593,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
+                 crate::submitzones::report(1.0);
+                 crate::submitzones::texture_report(1.0);
+                 crate::host::wait_test_support::planned_refreshes();
++                crate::host::parts::TIMES.iter().flatten().for_each(|n| n.store(0, Relaxed));
+             }
+             frame.store(n as u64, Relaxed);
+             sampler::ON.store(n >= WARM, Relaxed);
+@@ -644,6 +647,10 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
+     crate::submitzones::texture_report(measured as f64);
+     let planned = crate::host::wait_test_support::planned_refreshes().map(|n| n as f64 / measured as f64);
+     eprintln!("HEAVY {kind} refreshes a frame from what another copy's shaders write: by the card, settled for, taken off its plan: {planned:.2?}");
++    for (n, part) in ["source added", "range closed", "card copies sent", "sources refreshed", "reader refreshed"].into_iter().enumerate() {
++        let [nanos, times, bytes] = crate::host::parts::TIMES[n].each_ref().map(|v| v.swap(0, Relaxed) as f64 / measured as f64);
++        eprintln!("HEAVY {kind} PART {part:18} {:9.2} us a frame, {times:7.2} times, {:9.1} KiB", nanos / 1000.0, bytes / 1024.0);
++    }
+     let settles = crate::shadow::MERGE_SETTLES.each_ref().map(|n| n.swap(0, Relaxed));
+     eprintln!("HEAVY {kind} settles for the title's bytes under shader writes: not watched, not said, no snapshot, too many: {settles:?}");
+     eprintln!("HEAVY {kind} | microseconds:            median       p99      most");
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index bd2aaa1..3e7993f 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -2830,6 +2830,12 @@ impl Shadow {
+         list.defer_gpu_write(self, address as usize, len as usize);
+     }
+ 
++    pub(crate) fn start_for_parts(&self) -> usize {
++        self.start as usize
++    }
++    pub(crate) fn len_for_parts(&self) -> usize {
++        self.len as usize
++    }
+     /// How many ranges of the copy shaders may be writing.
+     pub(crate) fn pending_ranges(&self) -> usize {
+         self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+@@ -3811,22 +3817,6 @@ impl Shadow {
+         joined(ranges.iter().map(|&(a, b)| (a.max(start), b.min(end))).filter(|r| r.0 < r.1).collect())
+     }
+ 
+-    /// The span that covers those of `ranges` of title memory which no
+-    /// shader of a submission not yet copied back may be writing whole:
+-    /// what [`Shadow::update`] would leave alone is not in it for its own
+-    /// sake. `None` if there are none.
+-    pub(crate) fn landed(&self, ranges: &[(usize, usize)]) -> Option<(usize, usize)> {
+-        if ranges.is_empty() {
+-            return None;
+-        }
+-        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+-        ranges
+-            .iter()
+-            // (Most are a range as it was declared.)
+-            .filter(|r| !pending.contains(r) && !pending.iter().any(|p| p.0 <= r.0 && r.1 <= p.1))
+-            .fold(None, |span, r| Some(span.map_or(*r, |(from, to): (usize, usize)| (from.min(r.0), to.max(r.1)))))
+-    }
+-
+     /// The ranges shaders of a submission not yet copied back may be
+     /// writing, cut to title memory `[from, to)`: what a refresh leaves
+     /// alone, as [`Shadow::update`] does.

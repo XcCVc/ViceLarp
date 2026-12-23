@@ -1,5 +1,5 @@
 diff --git a/Cargo.lock b/Cargo.lock
-index ed3d31bb..0119a519 100644
+index ed3d31b..0119a51 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
 @@ -1796,6 +1796,7 @@ dependencies = [
@@ -11,7 +11,7 @@ index ed3d31bb..0119a519 100644
   "quote",
   "syn 2.0.119",
 diff --git a/crates/larp-gpu/Cargo.toml b/crates/larp-gpu/Cargo.toml
-index 377189ed..ffc979a0 100644
+index 377189e..ffc979a 100644
 --- a/crates/larp-gpu/Cargo.toml
 +++ b/crates/larp-gpu/Cargo.toml
 @@ -45,6 +45,7 @@ syn = { version = "2", features = ["full"] }
@@ -23,7 +23,7 @@ index 377189ed..ffc979a0 100644
  larp-gpu = { path = ".", features = ["test-shim"] }
  
 diff --git a/crates/larp-gpu/src/descriptor.rs b/crates/larp-gpu/src/descriptor.rs
-index 08a54279..73e8779d 100644
+index 08a5427..73e8779 100644
 --- a/crates/larp-gpu/src/descriptor.rs
 +++ b/crates/larp-gpu/src/descriptor.rs
 @@ -2161,7 +2161,7 @@ extern "system" fn desc(this: This, out: *mut HeapDesc) {
@@ -36,7 +36,7 @@ index 08a54279..73e8779d 100644
  }
  
 diff --git a/crates/larp-gpu/src/frame.rs b/crates/larp-gpu/src/frame.rs
-index eb3c6239..1b584344 100644
+index eb3c623..1b58434 100644
 --- a/crates/larp-gpu/src/frame.rs
 +++ b/crates/larp-gpu/src/frame.rs
 @@ -450,6 +450,12 @@ pub(crate) extern "system" fn statistics(
@@ -53,7 +53,7 @@ index eb3c6239..1b584344 100644
  mod tests {
      use super::*;
 diff --git a/crates/larp-gpu/src/host/wait_test_support.rs b/crates/larp-gpu/src/host/wait_test_support.rs
-index c1bfdf14..bd286e7c 100644
+index c1bfdf1..bd286e7 100644
 --- a/crates/larp-gpu/src/host/wait_test_support.rs
 +++ b/crates/larp-gpu/src/host/wait_test_support.rs
 @@ -123,3 +123,9 @@ fn wait_for_marker(fence: &ID3D12Fence, value: u64) {
@@ -67,7 +67,7 @@ index c1bfdf14..bd286e7c 100644
 +    [3, 5, 6].map(|i| CARD_ORDER[i].swap(0, Ordering::Relaxed))
 +}
 diff --git a/crates/larp-gpu/src/list.rs b/crates/larp-gpu/src/list.rs
-index 3938a742..17f43d2c 100644
+index 3938a74..17f43d2 100644
 --- a/crates/larp-gpu/src/list.rs
 +++ b/crates/larp-gpu/src/list.rs
 @@ -3834,6 +3834,8 @@ const fn list_table(newer: bool) -> [*const (); 160] {
@@ -81,10 +81,10 @@ index 3938a742..17f43d2c 100644
  #[cfg(test)]
 diff --git a/crates/larp-gpu/src/list/heavy_frame_tests.rs b/crates/larp-gpu/src/list/heavy_frame_tests.rs
 new file mode 100644
-index 00000000..5dd022c8
+index 0000000..fb61b66
 --- /dev/null
 +++ b/crates/larp-gpu/src/list/heavy_frame_tests.rs
-@@ -0,0 +1,948 @@
+@@ -0,0 +1,956 @@
 +//! What the layer's own code costs the title's threads in a heavy frame: thousands of draws with
 +//! changing materials recorded through the title's list functions on several threads at once,
 +//! while another thread streams, letting title buffers go, registering new ones and placing
@@ -536,11 +536,16 @@ index 00000000..5dd022c8
 +        t
 +    }
 +
++    /// Every one in its order, in microseconds by the clock.
++    fn raw(&self) -> String {
++        self.0.lock().unwrap().iter().map(|t| format!(" {:.0}", t.0)).collect()
++    }
++
 +    /// Median, 99th of a hundred, longest by the clock; the same of the thread's own time; and the
 +    /// three longest by the clock, each with its own time and its place in the row.
 +    fn say(&self) -> String {
 +        let mut t: Vec<_> =
-+            std::mem::take(&mut *self.0.lock().unwrap()).into_iter().enumerate().map(|(i, t)| (t.0, t.1, i)).collect();
++            self.0.lock().unwrap().clone().into_iter().enumerate().map(|(i, t)| (t.0, t.1, i)).collect();
 +        if t.is_empty() {
 +            return "none".into();
 +        }
@@ -745,6 +750,9 @@ index 00000000..5dd022c8
 +    }
 +    eprintln!("HEAVY {kind} | a buffer replaced    {}", streaming[0].say());
 +    eprintln!("HEAVY {kind} | a texture made       {}", streaming[1].say());
++    eprintln!("RAW {kind} | the whole frame |{}", whole.raw());
++    eprintln!("RAW {kind} | a recorder's frame |{}", frames.raw());
++    eprintln!("RAW {kind} | the submission |{}", sent.raw());
 +}
 +
 +/// Says the layer's warnings: a draw it drops is one the measurement lacks.
@@ -1034,7 +1042,7 @@ index 00000000..5dd022c8
 +    eprintln!("COMMANDS {}", calls.join(", "));
 +}
 diff --git a/crates/larp-gpu/src/list/mesh_run_tests.rs b/crates/larp-gpu/src/list/mesh_run_tests.rs
-index f10645ac..0d4fd451 100644
+index f10645a..0d4fd45 100644
 --- a/crates/larp-gpu/src/list/mesh_run_tests.rs
 +++ b/crates/larp-gpu/src/list/mesh_run_tests.rs
 @@ -25,7 +25,7 @@ use crate::resource::{self, HostTexture};
@@ -1098,7 +1106,7 @@ index f10645ac..0d4fd451 100644
  
 diff --git a/crates/larp-gpu/src/list/sampler_tmp.rs b/crates/larp-gpu/src/list/sampler_tmp.rs
 new file mode 100644
-index 00000000..92c91770
+index 0000000..92c9177
 --- /dev/null
 +++ b/crates/larp-gpu/src/list/sampler_tmp.rs
 @@ -0,0 +1,269 @@
@@ -1372,7 +1380,7 @@ index 00000000..92c91770
 +    eprintln!("SAMPLES {name} {}", all.len());
 +}
 diff --git a/crates/larp-gpu/src/pipeline/host/meshemu.rs b/crates/larp-gpu/src/pipeline/host/meshemu.rs
-index 247048f9..24e37264 100644
+index 247048f..24e3726 100644
 --- a/crates/larp-gpu/src/pipeline/host/meshemu.rs
 +++ b/crates/larp-gpu/src/pipeline/host/meshemu.rs
 @@ -194,15 +194,26 @@ pub(crate) mod test_support {
