@@ -37,7 +37,7 @@ pub struct Slow {
     pub from_ms: u64,
     pub frames: u64,
     /// Its mean frame: `at_ms` the stretch's end, `median_us` the run's
-    /// usual frame of the world before it (0: none yet), `delta` a frame's
+    /// usual frame of the world before it (0: no quick second yet), `delta` a frame's
     /// share of what each counter moved by, rounded up.
     pub mean: Record,
 }
@@ -106,6 +106,9 @@ pub(super) struct Look {
     frames: u64,
     delta: [u64; COUNTERS],
     world: bool,
+    /// Its mean frame was quick: neither slow, nor one with a freeze in it
+    /// nor the first of a fall the median does not show yet.
+    quick: bool,
     pub(super) slow: bool,
 }
 
@@ -149,7 +152,8 @@ pub(super) struct Slows {
     /// The look under way: when it began, and the frames counted and the
     /// counters then. `None` before the first.
     start: Option<(u64, u64, [u64; COUNTERS])>,
-    /// The world's seconds that were not slow: their time (µs) and frames.
+    /// The world's quick seconds ([`Look::quick`]): their time (µs) and
+    /// frames.
     usual: (u64, u64),
     open: Option<Open>,
     kept: Vec<Slow>,
@@ -174,8 +178,9 @@ impl Slows {
         let delta: [u64; COUNTERS] = std::array::from_fn(|i| now[i].saturating_sub(base[i]));
         let world = delta[Counter::Draws as usize] / frames >= WORLD_DRAWS;
         let from_us = u64::from(if self.open.is_some() { STAY_US } else { SLOW_US });
-        let slow = world && long_us / frames >= from_us && median.is_none_or(|m| u64::from(m) >= from_us);
-        Some(Look { since_us, long_us, frames, delta, world, slow })
+        let quick = long_us / frames < from_us;
+        let slow = world && !quick && median.is_none_or(|m| u64::from(m) >= from_us);
+        Some(Look { since_us, long_us, frames, delta, world, quick, slow })
     }
 
     /// Takes `look` in, with the layer's state (`gauges`, asked for where
@@ -183,7 +188,7 @@ impl Slows {
     /// whether the file lacks something now.
     pub(super) fn take(&mut self, look: &Look, gauges: Option<Gauges>) -> (Option<Slow>, bool) {
         if !look.slow {
-            if look.world {
+            if look.world && look.quick {
                 self.usual.0 += look.long_us;
                 self.usual.1 += look.frames;
             }

@@ -896,6 +896,30 @@ fn the_stretches_that_lost_the_most_are_kept_and_all_are_counted() {
     assert_eq!(parse(&text(&report)), Some(report));
 }
 
+/// From a player's log: the world's first frame took 6.4 s, among quick
+/// ones, and the 43 s after it at 117 ms were held against "the run's usual
+/// 6451.4 ms". A second with a freeze in it says nothing of the usual rate.
+#[test]
+fn a_second_with_a_freeze_in_it_is_not_the_runs_usual() {
+    let menu = [(Counter::Draws, 30)];
+    let mut run = Played::new();
+    run.play(4.0, 16_600, &menu);
+    run.frame(6_451_493, &[WORLD]);
+    run.play(40.0, 117_404, &[WORLD, (Counter::GpuWaitUs, 93_404)]);
+    let s = &run.report().slows[0];
+    assert_eq!(s.usual_fps(), None, "no quick second of the world yet: {} us", s.mean.median_us);
+    // With quick seconds of the world before it, those alone are the usual.
+    let mut run = Played::new();
+    run.play(4.0, 16_600, &menu);
+    run.frame(6_451_493, &[WORLD]);
+    run.play(20.0, 12_500, &[WORLD]);
+    run.frame(3_000_000, &[WORLD]);
+    run.play(20.0, 12_500, &[WORLD]);
+    run.play(40.0, 66_600, &[WORLD, (Counter::GpuWaitUs, 50_000)]);
+    let usual = run.report().slows[0].usual_fps().expect("quick seconds before it");
+    assert!((76.0..=82.0).contains(&usual), "{usual:.1}");
+}
+
 #[test]
 fn slow_lines_are_read_leniently() {
     let read = parse(
