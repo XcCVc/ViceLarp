@@ -1,0 +1,418 @@
+//! What the layer's own code costs the title's threads in a heavy frame: thousands of draws with
+//! changing materials recorded through the title's list functions on several threads at once,
+//! while another thread streams, letting title buffers go, registering new ones and making
+//! textures that the materials name from then on. A measurement, run by hand:
+//!
+//! `cargo test --release -p larp-gpu heavy_frame -- --ignored --nocapture`
+
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
+use std::sync::{Barrier, Mutex};
+use std::time::Instant;
+
+use larp_shader::emit::mesh_programs::{Pixel, pixel, plain_vertex};
+use larp_shader::emit::{SLOT_TABLES, UserData};
+use larp_shader::{ResourceType, RootType, UsedResource};
+use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::Common::{
+    DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_SAMPLE_DESC,
+};
+use windows::core::{IUnknown, Interface};
+
+use super::mesh_run_tests::{Target, committed, constants};
+use super::*;
+use crate::host::Host;
+use crate::pipeline::host::meshemu::test_support::drawing_pipeline;
+
+#[path = "sampler_tmp.rs"]
+mod sampler;
+
+const RECORDERS: usize = 3;
+const LISTS: usize = 8;
+const DRAWS: usize = 300;
+/// Draws with one pipeline, and with one material.
+const SAME_PIPELINE: usize = 8;
+const SAME_MATERIAL: usize = 2;
+const PIPELINES: usize = 32;
+/// The title's vertex and index buffers, each registered on its own.
+const BUFFERS: usize = 2048;
+const BUFFER: usize = 32 << 10;
+/// Buffers and textures the streaming thread puts in another's place in a frame.
+const STREAMED: usize = 48;
+const NEW_TEXTURES: usize = 16;
+const TEXTURES: usize = 1024;
+/// A material's table: four textures and a constant buffer.
+const TABLE: usize = 5;
+/// Frames before a table's slots are written again.
+const RING: usize = 3;
+const FRAMES: usize = if cfg!(debug_assertions) { 6 } else { 240 };
+const WARM: usize = if cfg!(debug_assertions) { 3 } else { 40 };
+
+/// Root parameters of the title's.
+const CONSTANTS_ROOT: u32 = 1;
+const TABLE_ROOT: u32 = 2;
+
+/// A title object's address, which any thread may record with.
+#[derive(Clone, Copy)]
+struct Title(This);
+// SAFETY: the title's lists, heaps and pipelines are used from any thread, one at a time.
+unsafe impl Send for Title {}
+// SAFETY: as above.
+unsafe impl Sync for Title {}
+
+/// The layout of the title's transient tables here ([`crate::tablefill::entries`]).
+#[repr(C, align(8))]
+struct Layout([u32; 6 + TABLE]);
+
+fn layout() -> &'static Layout {
+    let mut words = [0u32; 6 + TABLE];
+    words[2] = TABLE as u32 | (TABLE as u32 - 1) << 24;
+    words[3] = 1 << 24;
+    for (k, word) in words[6..].iter_mut().enumerate() {
+        *word = (k as u32) << 16;
+    }
+    Box::leak(Box::new(Layout(words)))
+}
+
+fn view_heap(count: u32, visible: bool) -> (IUnknown, u64) {
+    let flags = if visible { D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE.0 as u32 } else { 0 };
+    let desc = [D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV.0 as u32, count, flags, 0, 0, 0, 0, 0];
+    let id = ID3D12DescriptorHeap::IID;
+    let iid = object::guid(id.data1, id.data2, id.data3, id.data4);
+    let mut raw = std::ptr::null();
+    assert_eq!(crate::descriptor::create_heap(std::ptr::null(), desc.as_ptr().cast(), &iid, &mut raw), S_OK);
+    // SAFETY: the title's interface just made, whose reference this takes.
+    (unsafe { IUnknown::from_raw(raw.cast_mut().cast()) }, crate::descriptor::start(raw))
+}
+
+fn pipelines() -> Vec<Title> {
+    let entry = |k: u32, kind| UsedResource {
+        kind,
+        root: RootType::Table,
+        table_offset_dwords: 8 * k,
+        lower_bound: k,
+        stride: 0,
+        dwords: 8,
+        user_data: 0,
+        slot: TABLE_ROOT as u8,
+    };
+    (0..PIPELINES)
+        .map(|_| {
+            let mut vs = plain_vertex();
+            vs.user_data =
+                (0..4).map(|i| UserData { index: i, slot: 0, root: RootType::Constants, dword: i }).collect();
+            vs.root_cbvs = vec![CONSTANTS_ROOT as u8];
+            let mut ps = pixel(Pixel::Colour);
+            ps.user_data = vec![UserData { index: 0, slot: TABLE_ROOT as u8, root: RootType::Table, dword: 0 }];
+            ps.root_cbvs = vec![CONSTANTS_ROOT as u8];
+            ps.root_srvs = vec![SLOT_TABLES];
+            let mut used: Vec<_> = (0..TABLE as u32 - 1).map(|k| entry(k, ResourceType::Srv)).collect();
+            used.push(entry(TABLE as u32 - 1, ResourceType::Cbv));
+            let stages = vec![("vertex", vs, Vec::new()), ("pixel", ps, used)];
+            Title(drawing_pipeline(stages, 2, DXGI_FORMAT_R32G32B32A32_FLOAT).expect("a pipeline"))
+        })
+        .collect()
+}
+
+/// Zeroed title memory on 64 KiB that lives as long as the process.
+fn title_memory(bytes: usize) -> usize {
+    let block = Box::leak(vec![0u8; bytes + (64 << 10)].into_boxed_slice());
+    (block.as_mut_ptr() as usize).next_multiple_of(64 << 10)
+}
+
+fn texture() -> IUnknown {
+    let desc = D3D12_RESOURCE_DESC {
+        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        Width: 64,
+        Height: 64,
+        DepthOrArraySize: 1,
+        MipLevels: 1,
+        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+        ..Default::default()
+    };
+    committed(&desc, D3D12_RESOURCE_STATE_ALL_SHADER_RESOURCE)
+}
+
+struct Scene {
+    pipelines: Vec<Title>,
+    heap: Title,
+    tables: u64,
+    /// The title's own views, which the fills copy: the textures', then one of constants a buffer.
+    views: u64,
+    geometry: usize,
+    layout: u64,
+    target_view: u64,
+}
+
+struct Recorder {
+    number: usize,
+    lists: Vec<[Title; 2]>,
+}
+
+impl Recorder {
+    fn new(number: usize) -> Recorder {
+        let lists = (0..LISTS)
+            .map(|_| {
+                let (mut allocator, mut list) = (std::ptr::null(), std::ptr::null());
+                let none = std::ptr::null();
+                assert_eq!(create_allocator(none, 0, &ALLOCATOR_IIDS[0], &mut allocator), S_OK);
+                assert_eq!(create_list(none, 0, 0, allocator, none, &LIST_IIDS[0], &mut list), S_OK);
+                assert_eq!(close(list), S_OK);
+                [Title(allocator), Title(list)]
+            })
+            .collect();
+        Recorder { number, lists }
+    }
+
+    fn record(&self, scene: &Scene, frame: usize, at: usize) {
+        let [Title(allocator), Title(this)] = self.lists[at];
+        assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
+        state::heaps(this, 1, &scene.heap.0);
+        state::targets(this, 1, &scene.target_view, 0, std::ptr::null());
+        let size = 64.0;
+        state::viewports(this, 1, &D3D12_VIEWPORT { Width: size, Height: size, MaxDepth: 1.0, ..Default::default() });
+        state::scissors(this, 1, &windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 });
+        state::topology(this, 4);
+        let block = allocate_upload(this, (DRAWS * 256) as u32, 256) as u64;
+        let list = (frame % RING * RECORDERS + self.number) * LISTS + at;
+        let tables = scene.tables + (list * DRAWS.div_ceil(SAME_MATERIAL) * TABLE * 32) as u64;
+        for draw in 0..DRAWS {
+            // Which of everything: fixed for a draw from frame to frame, as in a scene that moves on.
+            let pick = (self.number * LISTS + at) * DRAWS + draw;
+            if draw % SAME_PIPELINE == 0 {
+                set_pipeline(this, scene.pipelines[pick / SAME_PIPELINE * 7 % PIPELINES].0);
+            }
+            constants(this, [draw as u32, frame as u32, 0, 0]);
+            state::graphics_view(this, CONSTANTS_ROOT, block + (draw * 256) as u64);
+            if draw % SAME_MATERIAL == 0 {
+                let table = tables + (draw / SAME_MATERIAL * TABLE * 32) as u64;
+                for k in 0..TABLE {
+                    let view = if k + 1 < TABLE { (pick * 5 + k * 131) % TEXTURES } else { TEXTURES + pick % BUFFERS };
+                    let (from, to) = (scene.views + 32 * view as u64, table + 32 * k as u64);
+                    // SAFETY: slots of the title's two heaps, which its own fill copies as this does.
+                    unsafe { std::ptr::copy_nonoverlapping(from as *const [u32; 8], to as *mut [u32; 8], 1) };
+                }
+                crate::tablefill::filled(table, scene.layout);
+                state::graphics_table(this, TABLE_ROOT, table);
+            }
+            let mesh = (scene.geometry + pick * 11 % BUFFERS * BUFFER) as u64;
+            let view = |offset: u64, size: u32| D3D12_VERTEX_BUFFER_VIEW {
+                BufferLocation: mesh + offset,
+                SizeInBytes: size,
+                StrideInBytes: 16,
+            };
+            let streams = [view(0, 16 << 10), view(16 << 10, 8 << 10)];
+            state::vertex_buffers(this, 0, 2, streams.as_ptr().cast());
+            let indices = D3D12_INDEX_BUFFER_VIEW {
+                BufferLocation: mesh + (24 << 10),
+                SizeInBytes: 8 << 10,
+                Format: DXGI_FORMAT_R32_UINT,
+            };
+            state::index_buffer(this, std::ptr::from_ref(&indices).cast());
+            state::draw_indexed(this, 3, 1, 0, 0, 0);
+        }
+        assert_eq!(close(this), S_OK);
+    }
+}
+
+/// The title's textures, by the place of their view.
+struct Textures(Vec<Option<IUnknown>>);
+// SAFETY: the title's objects, which one thread at a time holds here.
+unsafe impl Send for Textures {}
+
+/// What a step took each time, in microseconds.
+#[derive(Default)]
+struct Times(Mutex<Vec<f64>>);
+
+impl Times {
+    fn time<T>(&self, f: impl FnOnce() -> T) -> T {
+        let at = Instant::now();
+        let t = f();
+        self.0.lock().unwrap().push(at.elapsed().as_nanos() as f64 / 1000.0);
+        t
+    }
+
+    /// Median, 99th of a hundred, longest.
+    fn say(&self) -> String {
+        let mut t = std::mem::take(&mut *self.0.lock().unwrap());
+        if t.is_empty() {
+            return "none".into();
+        }
+        t.sort_by(f64::total_cmp);
+        let at = |p: f64| t[((t.len() - 1) as f64 * p) as usize];
+        format!("{:9.1} {:9.1} {:9.1}", at(0.5), at(0.99), at(1.0))
+    }
+}
+
+/// Another texture and other buffers in place of some there are, as the title's streaming does.
+fn stream(scene: &Scene, frame: usize, textures: &mut Textures, times: &[Times; 2]) {
+    for i in 0..STREAMED {
+        let buffer = scene.geometry + (frame * STREAMED + i) * 13 % BUFFERS * BUFFER;
+        times[0].time(|| {
+            crate::shadow::unregister(buffer, buffer as u64);
+            crate::shadow::register(buffer, buffer as u64, BUFFER as u64);
+        });
+    }
+    for i in 0..NEW_TEXTURES {
+        let at = (frame * NEW_TEXTURES + i) * 37 % TEXTURES;
+        times[1].time(|| {
+            let new = texture();
+            let raw: This = new.as_raw().cast_const().cast();
+            crate::descriptor::create_srv(std::ptr::null(), raw, std::ptr::null(), scene.views + 32 * at as u64);
+            textures.0[at] = Some(new);
+        });
+    }
+}
+
+fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: bool) {
+    let (begin, end) = (Barrier::new(RECORDERS + 2), Barrier::new(RECORDERS + 2));
+    let over = AtomicBool::new(false);
+    let frame = AtomicU64::new(0);
+    let recorders: Vec<Recorder> = (0..RECORDERS).map(Recorder::new).collect();
+    let [lists, frames, sent, registered, made]: [Times; 5] = Default::default();
+    let streaming = [registered, made];
+    let kind = if streams { "streaming" } else { "standing " };
+    let sampling = sampler::wanted().then(sampler::start);
+    std::thread::scope(|s| {
+        sampler::this_thread("submitter");
+        for r in &recorders {
+            let (begin, end, over, frame, lists, frames) = (&begin, &end, &over, &frame, &lists, &frames);
+            s.spawn(move || {
+                sampler::this_thread("recorder");
+                loop {
+                    begin.wait();
+                    if over.load(Relaxed) {
+                        return;
+                    }
+                    let n = frame.load(Relaxed) as usize;
+                    let record = || {
+                        for at in 0..LISTS {
+                            if n < WARM {
+                                r.record(scene, n, at);
+                            } else {
+                                lists.time(|| r.record(scene, n, at));
+                            }
+                        }
+                    };
+                    if n < WARM { record() } else { frames.time(record) }
+                    end.wait();
+                }
+            });
+        }
+        let (begin2, end2, over2, frame2, streaming2) = (&begin, &end, &over, &frame, &streaming);
+        s.spawn(move || {
+            sampler::this_thread("streaming");
+            let textures = textures;
+            loop {
+                begin2.wait();
+                if over2.load(Relaxed) {
+                    return;
+                }
+                if streams {
+                    stream(scene, frame2.load(Relaxed) as usize, textures, streaming2);
+                }
+                end2.wait();
+            }
+        });
+        for n in 0..FRAMES + WARM {
+            frame.store(n as u64, Relaxed);
+            sampler::ON.store(n >= WARM, Relaxed);
+            begin.wait();
+            end.wait();
+            let all: Vec<This> = recorders.iter().flat_map(|r| r.lists.iter().map(|l| l[1].0)).collect();
+            let submit = || {
+                let (taken, order) = detach(&all);
+                let run: Vec<&crate::host::HostList> = order.iter().map(|&i| &taken[i].host).collect();
+                host.execute(&run);
+                recycle(taken, &order);
+            };
+            if n < WARM { submit() } else { sent.time(submit) }
+            crate::frame::next();
+        }
+        over.store(true, Relaxed);
+        begin.wait();
+        sampler::ON.store(false, Relaxed);
+        if let Some(sampling) = sampling {
+            sampler::stop(sampling, kind.trim());
+        }
+    });
+    // SAFETY: a plain query.
+    unsafe { host.device.GetDeviceRemovedReason() }.expect("the device");
+    eprintln!("HEAVY {kind} | microseconds:            median       p99      most");
+    eprintln!("HEAVY {kind} | a recorder's frame   {}", frames.say());
+    eprintln!("HEAVY {kind} | a list of {DRAWS} draws  {}", lists.say());
+    eprintln!("HEAVY {kind} | the submission       {}", sent.say());
+    eprintln!("HEAVY {kind} | a buffer replaced    {}", streaming[0].say());
+    eprintln!("HEAVY {kind} | a texture made       {}", streaming[1].say());
+}
+
+/// Says the layer's warnings: a draw it drops is one the measurement lacks.
+struct Warnings;
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, m: &tracing::Metadata<'_>) -> bool {
+        *m.level() <= tracing::Level::WARN
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        struct Said(String);
+        impl tracing::field::Visit for Said {
+            fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+                self.0 += &format!(" {field}={value:?}");
+            }
+        }
+        let mut said = Said(String::new());
+        event.record(&mut said);
+        eprintln!("WARN{}", said.0);
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+#[test]
+#[ignore = "a measurement; requires D3D12"]
+fn time_heavy_frame() {
+    let _ = tracing::subscriber::set_global_default(Warnings);
+    let Some(host) = crate::host::host() else {
+        eprintln!("skipped: no D3D12 device");
+        return;
+    };
+    let tables = RING * RECORDERS * LISTS * DRAWS.div_ceil(SAME_MATERIAL);
+    let (heap, start) = view_heap((tables * TABLE) as u32, true);
+    let (_views, views) = view_heap((TEXTURES + BUFFERS) as u32, false);
+    let geometry = title_memory(BUFFERS * BUFFER);
+    for i in 0..BUFFERS {
+        let at = geometry + i * BUFFER;
+        crate::shadow::register(at, at as u64, BUFFER as u64);
+        let desc = [at as u32, (at as u64 >> 32) as u32, 256, 0];
+        crate::descriptor::create_cbv(std::ptr::null(), &desc, views + 32 * (TEXTURES + i) as u64);
+    }
+    let mut textures = Textures(
+        (0..TEXTURES)
+            .map(|i| {
+                let new = texture();
+                let raw: This = new.as_raw().cast_const().cast();
+                crate::descriptor::create_srv(std::ptr::null(), raw, std::ptr::null(), views + 32 * i as u64);
+                Some(new)
+            })
+            .collect(),
+    );
+    let target = Target::new();
+    let scene = Scene {
+        pipelines: pipelines(),
+        heap: Title(heap.as_raw().cast_const().cast()),
+        tables: start,
+        views,
+        geometry,
+        layout: std::ptr::from_ref(layout()) as u64,
+        target_view: target.handle(),
+    };
+    eprintln!("HEAVY {} draws a frame on {RECORDERS} threads", RECORDERS * LISTS * DRAWS);
+    for streams in [false, true] {
+        heavy(host, &scene, &mut textures, streams);
+    }
+    drop(target);
+}

@@ -1,0 +1,44 @@
+#!/usr/bin/env bash
+# Builds the test programs of the commits in compare.txt ("name commit" a line; HEAD: this one) and
+# runs the measurements of names-now.txt on them in turn, $1 rounds. With a file named "profile" the last round of
+# the heavy frame is sampled as well.
+set -uo pipefail
+rounds=$1
+cp -r .github/perf ../perf
+here=$(git rev-parse HEAD)
+mapfile -t wanted < <(tr -d '\r' < ../perf/compare.txt | grep -v '^#')
+for w in "${wanted[@]}"; do
+  read -r name ref <<< "$w"
+  [ "$ref" = HEAD ] && ref=$here
+  git checkout -q --force "$ref" || exit 1
+  for p in $(tr -d '\r' < ../perf/names-now.txt | cut -d' ' -f1 | sort -u); do
+    at=$(date +%s)
+    cargo test --locked --release -p "$p" --lib --no-run > "build-$name-$p.txt" 2>&1 || { grep -A12 '^error' "build-$name-$p.txt"; exit 1; }
+    exe=$(sed -n 's/.*(\(.*deps.*\.exe\)).*/\1/p' "build-$name-$p.txt" | tail -1 | tr '\\' '/')
+    mkdir -p "exes/$name/$p"; cp "$exe" "${exe%.exe}.pdb" "exes/$name/$p/"
+    echo "BUILD $name $p $(($(date +%s) - at)) s"
+  done
+done
+git checkout -q --force "$here"
+mkdir -p runs
+for ((r = 0; r < rounds; r++)); do
+  while read -r p test; do
+    [ -n "$p" ] || continue
+    for ((i = 0; i < ${#wanted[@]}; i++)); do
+      read -r name _ <<< "${wanted[$(((i + r) % ${#wanted[@]}))]}"
+      exe=$(ls exes/$name/$p/*.exe)
+      out="runs/$p.${test##*::}.$name.$r.txt"
+      timeout 400 "$exe" --ignored --nocapture --test-threads=1 "$test" < /dev/null > "$out" 2>&1 || echo "EXIT $? $out"
+    done
+  done < <(tr -d '\r' < ../perf/names-now.txt)
+done
+if [ -f ../perf/profile ]; then
+  export PATH="$PATH:/c/Program Files/LLVM/bin"
+  for w in "${wanted[@]}"; do
+    read -r name _ <<< "$w"
+    exe=$(ls exes/$name/larp-gpu/*.exe)
+    PERF_SAMPLE=1 timeout 400 "$exe" --ignored --nocapture --test-threads=1 "$(tr -d '\r' < ../perf/profile)" < /dev/null > "runs/profiled.$name.txt" 2>&1
+    for s in stacks-*.txt; do python ../perf/profile.py "$exe" "$s" > "runs/profile.$name.${s#stacks-}"; done
+  done
+fi
+tail -n +1 runs/* | head -c 400000

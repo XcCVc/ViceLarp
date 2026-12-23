@@ -25,7 +25,7 @@ use crate::resource::{self, HostTexture};
 
 /// A title texture lists draw into, and the title's view of it; and the title's buffer of
 /// indirect arguments, with a signature for records of a mesh dispatch every [`STRIDE`] bytes.
-struct Target {
+pub(super) struct Target {
     owner: IUnknown,
     texture: Arc<HostTexture>,
     view: Box<[u64; 16]>,
@@ -38,7 +38,7 @@ const STRIDE: u64 = 16;
 const COUNTERS: u64 = 48 << 10;
 
 /// The title's committed resource of `desc`.
-fn committed(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> IUnknown {
+pub(super) fn committed(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> IUnknown {
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_DEFAULT,
         CreationNodeMask: 1,
@@ -62,7 +62,7 @@ fn committed(desc: &D3D12_RESOURCE_DESC, state: D3D12_RESOURCE_STATES) -> IUnkno
 }
 
 impl Target {
-    fn new() -> Target {
+    pub(super) fn new() -> Target {
         let desc = D3D12_RESOURCE_DESC {
             Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             Width: u64::from(SIZE),
@@ -165,19 +165,19 @@ impl Target {
         }
     }
 
-    fn handle(&self) -> u64 {
+    pub(super) fn handle(&self) -> u64 {
         self.view.as_ptr() as u64
     }
 
     /// Cleared, and set with a viewport over all of it.
-    fn set(&self, this: This) {
+    pub(super) fn set(&self, this: This) {
         clear_rtv(this, self.handle(), &[0.0; 4], 0, std::ptr::null());
         state::targets(this, 1, &self.handle(), 0, std::ptr::null());
         self.view(this);
     }
 
     /// The viewport and the topology it is drawn into with.
-    fn view(&self, this: This) {
+    pub(super) fn view(&self, this: This) {
         let size = SIZE as f32;
         state::viewports(this, 1, &D3D12_VIEWPORT { Width: size, Height: size, MaxDepth: 1.0, ..Default::default() });
         state::scissors(this, 1, &RECT { left: 0, top: 0, right: SIZE as i32, bottom: SIZE as i32 });
@@ -265,7 +265,7 @@ fn submitted(host: &Host, lists: &[Recorded]) -> Vec<u64> {
     ran
 }
 
-fn constants(this: This, words: [u32; 4]) {
+pub(super) fn constants(this: This, words: [u32; 4]) {
     state::graphics_constants(this, 0, 4, words.as_ptr(), 0);
 }
 

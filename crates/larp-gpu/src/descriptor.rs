@@ -2161,7 +2161,7 @@ extern "system" fn desc(this: This, out: *mut HeapDesc) {
     }
 }
 /// The same address for the CPU and the GPU start.
-extern "system" fn start(this: This) -> u64 {
+pub(crate) extern "system" fn start(this: This) -> u64 {
     heap(this).start
 }
 

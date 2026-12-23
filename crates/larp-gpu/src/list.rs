@@ -3835,6 +3835,8 @@ static LIST_FUNCTIONS: Table<160> = Table(list_table(false));
 static NEWER_LIST_FUNCTIONS: Table<160> = Table(list_table(true));
 
 #[cfg(test)]
+mod heavy_frame_tests;
+#[cfg(test)]
 pub(crate) mod mesh_run_tests;
 #[cfg(test)]
 mod wait_tests;

@@ -450,6 +450,12 @@ pub(crate) extern "system" fn statistics(
     S_FALSE
 }
 
+/// The next frame, for a test that presents nothing.
+#[cfg(test)]
+pub(crate) fn next() {
+    FRAME.fetch_add(1, Ordering::Relaxed);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

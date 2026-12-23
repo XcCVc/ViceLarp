@@ -194,15 +194,26 @@ pub(crate) mod test_support {
     /// host the thread's translations are for. It is never let go. A compute program with a root
     /// unordered access view counts as one that stores.
     pub(crate) fn title_pipeline(stages: Vec<(&'static str, HostShader)>, format: DXGI_FORMAT) -> Option<This> {
+        drawing_pipeline(stages.into_iter().map(|(stage, host)| (stage, host, Vec::new())).collect(), 0, format)
+    }
+
+    /// [`title_pipeline`] whose programs also read the given table entries, with `streams` vertex
+    /// buffers of one element each.
+    pub(crate) fn drawing_pipeline(
+        stages: Vec<(&'static str, HostShader, Vec<larp_shader::UsedResource>)>,
+        streams: u32,
+        format: DXGI_FORMAT,
+    ) -> Option<This> {
         static NUMBER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         let shaders: Vec<_> = stages
             .into_iter()
-            .map(|(stage, host)| {
+            .map(|(stage, host, used)| {
                 let n = NUMBER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let stores = stage == "compute" && !host.root_uavs.is_empty();
                 let mut shader = layer_stage(stage, format!("test-{n:011}"), host);
                 if let Some(Some(t)) = Arc::get_mut(&mut shader).and_then(|s| s.translated.get_mut()) {
                     t.stores = stores;
+                    t.used = used;
                 }
                 shader
             })
@@ -212,6 +223,11 @@ pub(crate) mod test_support {
         g.targets.RTFormats[0] = format;
         g.rasterizer.CullMode = D3D12_CULL_MODE_NONE;
         g.depth.DepthEnable = false.into();
+        let float4 = windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT.0 as u32;
+        g.set_input_layout(
+            (0..streams).map(|_| c"STREAM".to_owned()).collect(),
+            (0..streams).map(|i| [i, float4, i, 0, 0, 0]),
+        );
         let made = HostPipeline::new(&shaders, Some(&g), false)?;
         let pipeline = Box::leak(Box::new(Pipeline {
             object: Object::new(&FUNCTIONS),
