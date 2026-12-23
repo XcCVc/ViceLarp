@@ -66,7 +66,7 @@ for m in "${modes[@]}"; do
   echo "##### $m"
   python ../perf/table.py "runs/$dir" | tee "runs/$dir/table.txt"
 done
-grep -h "COMMANDS\|panicked\|test result: F\|WARN" runs/*/larp-gpu.* | sort | uniq -c | head -100
+grep -h "COMMANDS\|panicked\|test result: F\|WARN" runs/*/larp-gpu.* | sort | uniq -c | head -200
 # Red if a run did not end, or a test failed; not for anything else.
 for f in runs/*/larp-gpu.*; do grep -q "test result: ok" "$f" || { echo "NOT DONE $f"; tail -20 "$f"; bad=1; }; done
 exit ${bad:-0}

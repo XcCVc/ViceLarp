@@ -1,12 +1,3 @@
-free none all HEAVY_SCENES=streaming,bursts,objects
-free tenth-100 all HEAVY_SCENES=streaming,bursts,objects HEAVY_WRITES=690:100
-free noted-100 all HEAVY_SCENES=streaming,bursts,objects HEAVY_WRITES=6900:100
-free noted-1000 all HEAVY_SCENES=streaming,bursts,objects HEAVY_WRITES=6900:1000
-free noted-3450 all HEAVY_SCENES=streaming,bursts,objects HEAVY_WRITES=6900:3450
-free three-3000 all HEAVY_SCENES=streaming,bursts,objects HEAVY_WRITES=20700:3000
-paced none all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500
-paced tenth-100 all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500 HEAVY_WRITES=690:100
-paced noted-100 all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500 HEAVY_WRITES=6900:100
-paced noted-1000 all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500 HEAVY_WRITES=6900:1000
-paced noted-3450 all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500 HEAVY_WRITES=6900:3450
-paced three-3000 all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500 HEAVY_WRITES=20700:3000
+free off all HEAVY_SCENES=streaming,bursts,objects
+free line timed HEAVY_SCENES=streaming,bursts,objects HEAVY_WRITES=6900:1000 LARP_CARD_TIMES=1
+paced off all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500
