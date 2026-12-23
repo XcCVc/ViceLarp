@@ -1,5 +1,5 @@
 diff --git a/crates/larp-gpu/src/host.rs b/crates/larp-gpu/src/host.rs
-index 935f8d7..a5b48e5 100644
+index 935f8d7..d7fdf21 100644
 --- a/crates/larp-gpu/src/host.rs
 +++ b/crates/larp-gpu/src/host.rs
 @@ -13060,6 +13060,7 @@ impl Host {
@@ -32,7 +32,54 @@ index 935f8d7..a5b48e5 100644
          // The copies' buffers live until the flight lands.
          let held: Vec<Arc<crate::shadow::Shadow>> = copies.into_iter().flat_map(|c| [c.src, c.dst]).collect();
          drop(order);
-@@ -17918,11 +17924,12 @@ impl HostList {
+@@ -14982,8 +14988,10 @@ impl Host {
+                         }
+                     }
+                 });
++                parts::lap(None);
+                 ranges.extend(spans.values().copied());
+                 crate::watch::ask_once(ranges);
++                parts::lap(Some(6));
+                 // Steps planned for the card whose source the title wrote under
+                 // the flights' writes: off the plan, and if that blocks the
+                 // submission now, the wait it would have had before its steps
+@@ -14992,8 +15000,12 @@ impl Host {
+                 // nothing blocks: those flights landed since the asking, and
+                 // a refresh taken off the plan would miss what they wrote in
+                 // pages the title did not write.
+-                if late && recheck_plan() {
+-                    if late_blocked(runs) == Some(WHY_READ) {
++                let parts_off = late && recheck_plan();
++                parts::lap(Some(7));
++                if parts_off {
++                    let parts_blocked = late_blocked(runs) == Some(WHY_READ);
++                    parts::lap(Some(7));
++                    if parts_blocked {
+                         let settling = std::time::Instant::now();
+                         {
+                             let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
+@@ -15004,10 +15016,12 @@ impl Host {
+                         let waited = settling.elapsed();
+                         CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
+                         settled += waited;
++                        parts::lap(Some(8));
+                     } else {
+                         crate::submitzones::asked_again(0);
+                     }
+                     crate::watch::ask_once(ranges);
++                    parts::lap(Some(9));
+                 }
+                 // Behind flights: the title wrote memory that a flight's shaders
+                 // may write too, and this submission refreshes it. The flights
+@@ -15031,6 +15045,7 @@ impl Host {
+                         Ok(false) => {}
+                     }
+                 }
++                parts::lap(Some(10));
+             });
+         }
+         crate::vmcalls::set(crate::vmcalls::Phase::Refresh);
+@@ -17918,11 +17933,12 @@ impl HostList {
                                      // any more that the title wrote there
                                      // too ([`recheck_plan`]). What is still
                                      // in the air is left as it is.
@@ -46,7 +93,7 @@ index 935f8d7..a5b48e5 100644
                                      self.card_closed.lock().unwrap_or_else(|e| e.into_inner()).push((
                                          shadow.clone(),
                                          *a,
-@@ -18044,8 +18051,6 @@ struct Batch {
+@@ -18044,8 +18060,6 @@ struct Batch {
      /// for every refresh of a submission was tens of millions of
      /// comparisons a frame.
      index: FastMap<usize, usize>,
@@ -55,7 +102,7 @@ index 935f8d7..a5b48e5 100644
  }
  
  /// What a batch has gathered for one copy.
-@@ -18057,9 +18062,6 @@ struct Gathered {
+@@ -18057,9 +18071,6 @@ struct Gathered {
      to: usize,
      /// The ranges to bring up to date exactly (`Step::Exact`).
      exact: Vec<(usize, usize)>,
@@ -65,7 +112,7 @@ index 935f8d7..a5b48e5 100644
      /// With `LARP_ASK_WHY=1`: the plain refreshes (address, bytes, who
      /// asked) and the exact ones (`crate::askwhy`), in order.
      #[cfg(feature = "diagnostics")]
-@@ -18068,22 +18070,6 @@ struct Gathered {
+@@ -18068,22 +18079,6 @@ struct Gathered {
      exact_members: Vec<(usize, usize, Ask)>,
  }
  
@@ -88,7 +135,7 @@ index 935f8d7..a5b48e5 100644
  impl Batch {
      /// The copy's entry, made if it has none.
      fn entry(&mut self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> &mut Gathered {
-@@ -18097,7 +18083,6 @@ impl Batch {
+@@ -18097,7 +18092,6 @@ impl Batch {
                      from: usize::MAX,
                      to: 0,
                      exact: Vec::new(),
@@ -96,7 +143,7 @@ index 935f8d7..a5b48e5 100644
                      #[cfg(feature = "diagnostics")]
                      members: Vec::new(),
                      #[cfg(feature = "diagnostics")]
-@@ -18134,17 +18119,6 @@ impl Batch {
+@@ -18134,17 +18128,6 @@ impl Batch {
          let _ = ask;
      }
  
@@ -114,7 +161,7 @@ index 935f8d7..a5b48e5 100644
      /// Whether a refresh of `shadow`'s copy is gathered.
      fn has(&self, shadow: &std::sync::Arc<crate::shadow::Shadow>) -> bool {
          self.index.contains_key(&(std::sync::Arc::as_ptr(shadow) as usize))
-@@ -18156,14 +18130,11 @@ impl Batch {
+@@ -18156,14 +18139,11 @@ impl Batch {
          let Some(at) = self.index.remove(&(std::sync::Arc::as_ptr(shadow) as usize)) else {
              return;
          };
@@ -130,7 +177,7 @@ index 935f8d7..a5b48e5 100644
          PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
      }
  
-@@ -18187,6 +18158,7 @@ impl Batch {
+@@ -18187,6 +18167,7 @@ impl Batch {
              let started = std::time::Instant::now();
              let copied = shadow.update(*from, to - from);
              let took = started.elapsed();
@@ -138,7 +185,7 @@ index 935f8d7..a5b48e5 100644
              #[cfg(feature = "diagnostics")]
              let us = took.as_micros() as u64;
              #[cfg(feature = "diagnostics")]
-@@ -18229,9 +18201,6 @@ impl Batch {
+@@ -18229,9 +18210,6 @@ impl Batch {
      fn flush(&mut self) {
          let _zone = larp_tracy::zone!("flush: refreshes");
          self.index.clear();
@@ -148,7 +195,7 @@ index 935f8d7..a5b48e5 100644
          let _phase = crate::vmcalls::enter(if self.refreshes.len() >= WIDE_FROM {
              crate::vmcalls::Phase::RefreshWide
          } else {
-@@ -28740,3 +28709,31 @@ fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32)
+@@ -28740,3 +28718,66 @@ fn wave_override(primary: Option<&str>, alias: Option<&str>, min: u32, max: u32)
          }
      }
  }
@@ -158,7 +205,7 @@ index 935f8d7..a5b48e5 100644
 +    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 +    /// Nanoseconds and how often: the source added, the range closed, the card copies recorded and sent, the sources
 +    /// brought up to date, the reading copy brought up to date; and the bytes the last two copied.
-+    pub(crate) static TIMES: [[AtomicU64; 3]; 6] = [const { [const { AtomicU64::new(0) }; 3] }; 6];
++    pub(crate) static TIMES: [[AtomicU64; 3]; 11] = [const { [const { AtomicU64::new(0) }; 3] }; 11];
 +    /// The places read through another copy, and that copy's size.
 +    pub(crate) static WHERE: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 +    pub(crate) fn now() -> std::time::Instant {
@@ -167,6 +214,41 @@ index 935f8d7..a5b48e5 100644
 +    pub(crate) fn took(part: usize, at: std::time::Instant) {
 +        TIMES[part][0].fetch_add(at.elapsed().as_nanos() as u64, Relaxed);
 +        TIMES[part][1].fetch_add(1, Relaxed);
++    }
++    fn cycles() -> u64 {
++        #[link(name = "kernel32")]
++        unsafe extern "system" {
++            fn GetCurrentThread() -> *mut std::ffi::c_void;
++            fn QueryThreadCycleTime(h: *mut std::ffi::c_void, n: *mut u64) -> i32;
++        }
++        let mut n = 0;
++        // SAFETY: a plain query.
++        let _ = unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) };
++        n
++    }
++    fn cycles_a_microsecond() -> f64 {
++        static N: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
++        *N.get_or_init(|| {
++            // SAFETY: the processor's own clock, which the threads' cycles are counted by.
++            let clock = || unsafe { std::arch::x86_64::_rdtsc() };
++            let (at, from) = (now(), clock());
++            std::thread::sleep(std::time::Duration::from_millis(100));
++            (clock() - from) as f64 / at.elapsed().as_micros() as f64
++        })
++    }
++    thread_local! {
++        static LAST: std::cell::Cell<Option<(std::time::Instant, u64)>> = const { std::cell::Cell::new(None) };
++    }
++    /// The time since this thread's last lap goes to `part`: by the clock, and in its place for bytes the thread's own.
++    pub(crate) fn lap(part: Option<usize>) {
++        let rate = cycles_a_microsecond();
++        let (at, own) = (now(), cycles());
++        if let (Some(part), Some((since, before))) = (part, LAST.with(|l| l.get())) {
++            TIMES[part][0].fetch_add((at - since).as_nanos() as u64, Relaxed);
++            TIMES[part][1].fetch_add(1, Relaxed);
++            TIMES[part][2].fetch_add(((own - before) as f64 / rate * 1024.0) as u64, Relaxed);
++        }
++        LAST.with(|l| l.set(Some((at, own))));
 +    }
 +    pub(crate) fn updated(shadow: &crate::shadow::Shadow, took: std::time::Duration, copied: usize) {
 +        let (at, len) = (WHERE[0].load(Relaxed), WHERE[1].load(Relaxed));
@@ -181,7 +263,7 @@ index 935f8d7..a5b48e5 100644
 +    }
 +}
 diff --git a/crates/larp-gpu/src/list/heavy_frame_tests.rs b/crates/larp-gpu/src/list/heavy_frame_tests.rs
-index 5dd022c..fa2d836 100644
+index 5dd022c..7a8dc99 100644
 --- a/crates/larp-gpu/src/list/heavy_frame_tests.rs
 +++ b/crates/larp-gpu/src/list/heavy_frame_tests.rs
 @@ -235,6 +235,8 @@ impl Aliased {
@@ -205,7 +287,7 @@ index 5dd022c..fa2d836 100644
      crate::submitzones::texture_report(measured as f64);
      let planned = crate::host::wait_test_support::planned_refreshes().map(|n| n as f64 / measured as f64);
      eprintln!("HEAVY {kind} refreshes a frame from what another copy's shaders write: by the card, settled for, taken off its plan: {planned:.2?}");
-+    for (n, part) in ["source added", "range closed", "card copies sent", "sources refreshed", "reader refreshed", "copies recorded"].into_iter().enumerate() {
++    for (n, part) in ["source added", "range closed", "card copies sent", "sources refreshed", "reader refreshed", "copies recorded", "asking", "plan looked at", "flights waited for", "asked again", "title bytes put in"].into_iter().enumerate() {
 +        let [nanos, times, bytes] = crate::host::parts::TIMES[n].each_ref().map(|v| v.swap(0, Relaxed) as f64 / measured as f64);
 +        eprintln!("HEAVY {kind} PART {part:18} {:9.2} us a frame, {times:7.2} times, {:9.1} KiB", nanos / 1000.0, bytes / 1024.0);
 +    }
