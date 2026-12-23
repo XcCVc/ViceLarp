@@ -10139,6 +10139,27 @@ fn join_copy_ranges(
     *ranges = out;
 }
 
+/// With `LARP_CARD_TIMES`: what preparing `runs` looks through.
+fn looked_through(runs: &[&HostList]) -> crate::submitzones::Looked {
+    let mut l = crate::submitzones::Looked { in_the_air: line().by_copy.len() as u64, ..Default::default() };
+    for list in runs {
+        for step in &list.deferred().copies {
+            l.steps += 1;
+            match step {
+                Step::Refresh(copy, ..) | Step::Exact(copy, ..) => {
+                    let pending = copy.pending_ranges() as u64;
+                    l.refreshes += 1;
+                    l.pending += pending;
+                    l.most_pending = l.most_pending.max(pending);
+                }
+                Step::GpuWrite(..) => l.writes += 1,
+                _ => {}
+            }
+        }
+    }
+    l
+}
+
 /// Whether anything is in the air.
 fn flying() -> bool {
     if !late() {
@@ -14799,6 +14820,7 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         #[cfg(feature = "diagnostics")]
         let locked = std::time::Instant::now();
+        crate::submitzones::looked(|| looked_through(runs));
         crate::submitzones::to(crate::submitzones::Place::Plan);
         let was_working = working(true);
         submitting(1, runs.len());

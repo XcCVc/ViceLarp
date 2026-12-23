@@ -92,16 +92,81 @@ thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
     /// With `LARP_CARD_TIMES`: the stage of a submission this thread is
-    /// in and when it began ([`STAGE_US`]).
+    /// in and when it began ([`STAGE_NS`]).
     static TIMED: Cell<Option<(Place, std::time::Instant)>> = const { Cell::new(None) };
+    /// With `LARP_CARD_TIMES`: nanoseconds the submission this thread is in
+    /// has spent in each stage so far.
+    static STAGE_SO_FAR: Cell<[u64; STAGES]> = const { Cell::new([0; STAGES]) };
 }
 
 /// The stages of a submission up to [`Place::Sync`].
 const STAGES: usize = Place::Sync as usize + 1;
 
-/// With `LARP_CARD_TIMES`: microseconds the submissions spent in each
-/// stage since the last line, on whatever thread prepared them ([`report`]).
-static STAGE_US: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+/// With `LARP_CARD_TIMES`: nanoseconds the submissions spent in each
+/// stage since the last line, on whatever thread prepared them ([`report`]),
+/// and the most one of them did.
+static STAGE_NS: [Seen; STAGES] = [const { Seen::new() }; STAGES];
+
+/// A number of each submission: all of them together, and the most in one.
+struct Seen(AtomicU64, AtomicU64);
+
+impl Seen {
+    const fn new() -> Self {
+        Self(AtomicU64::new(0), AtomicU64::new(0))
+    }
+
+    fn add(&self, all: u64, most: u64) {
+        self.0.fetch_add(all, Ordering::Relaxed);
+        self.1.fetch_max(most, Ordering::Relaxed);
+    }
+
+    /// Both since the last time.
+    fn take(&self) -> (u64, u64) {
+        (self.0.swap(0, Ordering::Relaxed), self.1.swap(0, Ordering::Relaxed))
+    }
+}
+
+/// What preparing a group of lists looks through ([`looked`]).
+#[derive(Clone, Copy, Default, PartialEq, Eq, Debug)]
+pub(crate) struct Looked {
+    /// The lists' steps, and of them the refreshes of host copies and the
+    /// ranges their shaders are declared to write.
+    pub(crate) steps: u64,
+    pub(crate) refreshes: u64,
+    pub(crate) writes: u64,
+    /// The ranges flights in the air may write, joined per host copy: each
+    /// refresh is held against them.
+    pub(crate) in_the_air: u64,
+    /// The ranges shaders may be writing in the copy refreshed, over all
+    /// the refreshes, and the most in one copy.
+    pub(crate) pending: u64,
+    pub(crate) most_pending: u64,
+}
+
+/// [`Looked`] of the groups prepared since the last line, in its order
+/// (`most_pending` as the most of `pending`), and how many groups.
+static LOOKED: [Seen; 5] = [const { Seen::new() }; 5];
+static GROUPS: AtomicU64 = AtomicU64::new(0);
+
+/// In a submission that is timed (`LARP_CARD_TIMES`): what preparing the
+/// next group of its lists looks through. The time counting it takes is not
+/// the submission's.
+pub(crate) fn looked(count: impl FnOnce() -> Looked) {
+    let Some((place, since)) = TIMED.with(|t| t.get()) else { return };
+    let began = std::time::Instant::now();
+    let l = count();
+    for (seen, (all, most)) in LOOKED.iter().zip([
+        (l.steps, l.steps),
+        (l.refreshes, l.refreshes),
+        (l.writes, l.writes),
+        (l.in_the_air, l.in_the_air),
+        (l.pending, l.most_pending),
+    ]) {
+        seen.add(all, most);
+    }
+    GROUPS.fetch_add(1, Ordering::Relaxed);
+    TIMED.with(|t| t.set(Some((place, since + began.elapsed()))));
+}
 
 /// Submissions timed since the last line.
 static TIMED_SUBMISSIONS: AtomicU64 = AtomicU64::new(0);
@@ -168,16 +233,39 @@ fn time_to(next: Option<Place>) {
     if let Some((place, since)) = TIMED.with(|t| t.replace(next.map(|p| (p, now)))) {
         let i = place as usize;
         if i < STAGES {
-            STAGE_US[i].fetch_add(now.duration_since(since).as_micros() as u64, Ordering::Relaxed);
+            STAGE_SO_FAR.with(|s| {
+                let mut ns = s.get();
+                ns[i] += now.duration_since(since).as_nanos() as u64;
+                s.set(ns);
+            });
+        }
+    }
+    if next.is_none() {
+        for (seen, ns) in STAGE_NS.iter().zip(STAGE_SO_FAR.with(|s| s.replace([0; STAGES]))) {
+            seen.add(ns, ns);
         }
     }
 }
 
-/// How many submissions were timed since the last line, and microseconds of
+/// How many submissions were timed since the last line, and nanoseconds of
 /// them in `place`.
 #[cfg(test)]
 pub(crate) fn timed(place: Place) -> (u64, u64) {
-    (TIMED_SUBMISSIONS.load(Ordering::Relaxed), STAGE_US[place as usize].load(Ordering::Relaxed))
+    (TIMED_SUBMISSIONS.load(Ordering::Relaxed), STAGE_NS[place as usize].0.load(Ordering::Relaxed))
+}
+
+/// What the groups prepared since the last line looked through, together.
+#[cfg(test)]
+pub(crate) fn looked_through() -> Looked {
+    let all = |i: usize| LOOKED[i].0.load(Ordering::Relaxed);
+    Looked {
+        steps: all(0),
+        refreshes: all(1),
+        writes: all(2),
+        in_the_air: all(3),
+        pending: all(4),
+        most_pending: LOOKED[4].1.load(Ordering::Relaxed),
+    }
 }
 
 /// The words of a stage in [`report`].
@@ -204,28 +292,55 @@ fn stage_words(i: usize) -> &'static str {
     ][i]
 }
 
-/// With `LARP_CARD_TIMES`: an INFO line of the CPU time the submissions
-/// took per frame, by stage, the heaviest first.
+/// The CPU time the submissions took since the last line, over the `frames`
+/// presented since: by stage, the heaviest first, each with the most in one
+/// submission; and what preparing them looked through ([`Looked`]).
+pub(crate) fn by_stage(frames: f64) -> String {
+    let ns: [(u64, u64); STAGES] = std::array::from_fn(|i| STAGE_NS[i].take());
+    let count = TIMED_SUBMISSIONS.swap(0, Ordering::Relaxed);
+    let total: u64 = ns.iter().map(|n| n.0).sum();
+    let mut order: Vec<usize> = (0..STAGES).collect();
+    order.sort_by_key(|&i| std::cmp::Reverse(ns[i].0));
+    let parts: Vec<String> = order
+        .iter()
+        .filter(|&&i| ns[i].0 > 0)
+        .map(|&i| format!("{} {:.2} ({:.2})", stage_words(i), ns[i].0 as f64 / 1e6 / frames, ns[i].1 as f64 / 1e6))
+        .collect();
+    let groups = GROUPS.swap(0, Ordering::Relaxed);
+    let looked: [(u64, u64); 5] = std::array::from_fn(|i| LOOKED[i].take());
+    // Per group of lists, the last per refresh.
+    let of = [groups, groups, groups, groups, looked[1].0];
+    let words = [
+        "steps",
+        "of them refreshes",
+        "declared shader writes",
+        "ranges flights in the air may write",
+        "ranges shaders may be writing in the copy a refresh is of",
+    ];
+    let looked: Vec<String> = (0..5)
+        .map(|i| format!("{} {:.1} ({})", words[i], looked[i].0 as f64 / of[i].max(1) as f64, looked[i].1))
+        .collect();
+    format!(
+        "{:.2} in all, {:.1} submissions a frame; {}; prepared in {:.1} groups of lists a frame, each against \
+         on average (at most): {}",
+        total as f64 / 1e6 / frames,
+        count as f64 / frames,
+        parts.join(", "),
+        groups as f64 / frames,
+        looked.join(", ")
+    )
+}
+
+/// With `LARP_CARD_TIMES`: INFO lines of the submissions' CPU time by stage
+/// ([`by_stage`]) and of the title's present by part.
 pub(crate) fn report(frames: f64) {
     if !crate::cardzones::times() || frames <= 0.0 {
         return;
     }
-    let us: [u64; STAGES] = std::array::from_fn(|i| STAGE_US[i].swap(0, Ordering::Relaxed));
-    let count = TIMED_SUBMISSIONS.swap(0, Ordering::Relaxed);
-    let total: u64 = us.iter().sum();
-    let mut order: Vec<usize> = (0..STAGES).collect();
-    order.sort_by_key(|&i| std::cmp::Reverse(us[i]));
-    let parts: Vec<String> = order
-        .iter()
-        .filter(|&&i| us[i] > 0)
-        .map(|&i| format!("{} {:.2}", stage_words(i), us[i] as f64 / 1e3 / frames))
-        .collect();
     tracing::info!(
-        "the submissions' CPU time by stage (LARP_CARD_TIMES), ms per frame over {frames:.0} frames: {:.2} in all, \
-         {:.1} submissions a frame; {}",
-        total as f64 / 1e3 / frames,
-        count as f64 / frames,
-        parts.join(", ")
+        "the submissions' CPU time by stage (LARP_CARD_TIMES), ms per frame over {frames:.0} frames (the most in one \
+         submission): {}",
+        by_stage(frames)
     );
     let p: [f64; PRESENT_PARTS] =
         std::array::from_fn(|i| PRESENT_US[i].swap(0, Ordering::Relaxed) as f64 / 1e3 / frames);

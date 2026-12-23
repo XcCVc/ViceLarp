@@ -581,7 +581,9 @@ fn now_reports_the_current_value() {
 #[test]
 #[ignore = "requires a D3D12 adapter with enhanced barriers"]
 fn the_titles_submissions_are_timed_by_stage() {
-    use crate::submitzones::{Place, timed};
+    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+
+    use crate::submitzones::{Place, looked_through, timed};
     let name = "the_titles_submissions_are_timed_by_stage";
     crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_CARD_TIMES", "1")], || {
         let Some(host) = host() else {
@@ -596,5 +598,30 @@ fn the_titles_submissions_are_timed_by_stage() {
         let after = timed(Place::Execute);
         assert_eq!(after.0 - before.0, 1, "one call of the title's, one submission in the line");
         assert!(after.1 > before.1, "the host's execute took no time");
+
+        // Two ranges of a buffer that shaders write, in the air while a list refreshes the buffer.
+        let bytes = 1 << 18;
+        // SAFETY: memory of the test's own, for the rest of its process.
+        let at = unsafe { VirtualAlloc(null(), bytes, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) } as usize;
+        assert_ne!(at, 0);
+        crate::shadow::register(at, at as u64, bytes as u64);
+        let copy = crate::shadow::find(at as u64, 4096).expect("a copy of the buffer");
+        let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, 4096);
+        let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
+        for (declared, refreshed) in [(2, 0), (0, 3)] {
+            let next = list(DIRECT, false);
+            let to = crate::list::host_list(next.0).expect("a host list");
+            for i in 0..declared {
+                copy.gpu_writes(to, at as u64 + i * 0x1_0000, 4096);
+            }
+            for i in 0..refreshed {
+                copy.refresh(to, at as u64 + 0x2_0000 + i * 0x4000, 4096, ask);
+            }
+            submit(&queue, &next);
+        }
+        assert!(gate.is_closed(), "the test gate timed out during submission");
+        let l = looked_through();
+        assert_eq!((l.writes, l.refreshes), (2, 3));
+        assert_eq!((l.in_the_air, l.pending, l.most_pending), (2, 6, 2));
     });
 }

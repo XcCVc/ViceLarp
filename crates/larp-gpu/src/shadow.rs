@@ -2850,6 +2850,11 @@ impl Shadow {
         list.defer_gpu_write(self, address as usize, len as usize);
     }
 
+    /// How many ranges of the copy shaders may be writing.
+    pub(crate) fn pending_ranges(&self) -> usize {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner()).len()
+    }
+
     /// At submission: a card copy of a flight writes `[address, address +
     /// len)` of this copy from another copy's bytes (`crate::host`'s
     /// refreshes done on the card, its `Closed` ranges). As [`Shadow::writing`]
