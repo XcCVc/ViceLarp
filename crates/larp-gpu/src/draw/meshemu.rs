@@ -40,9 +40,9 @@
 //! # What does not fit
 //!
 //! A direct draw larger than the arena is made in pieces, each a run of its own. An indirect draw
-//! joins a run if what all of them may ask for (`crate::mesh_counts`, from what they did before)
-//! fits; one that nothing is known of has a run and the arena for itself. Groups that find no
-//! place are not drawn, and counted.
+//! joins a run if what all of them may ask for (`crate::mesh_counts`, from what they and their
+//! programs did before) fits; one of a program that nothing is known of has a run and the arena for
+//! itself. Groups that find no place are not drawn, and counted.
 //!
 //! # Without enhanced barriers
 //!
@@ -64,7 +64,9 @@
 //! - No dispatch of a run may follow a draw of it, whose state it would have to leave again. So
 //!   the first draw is behind a cut as well ([`State::mesh_run_begins_ahead`]), and one recorded
 //!   where it is ends its run. That is a wait less for a run of direct draws and one or two for
-//!   one with indirect ones; a run of one draw costs a host list more, of an indirect one two.
+//!   one with indirect ones; a run of one draw costs a host list more, of an indirect one two. So
+//!   an indirect draw that is not known itself, by which nothing tells what stands around it,
+//!   begins one only right behind another mesh draw ([`State::mesh_run_may_begin_ahead`]).
 //! - The arguments are in a buffer of the process's, not in the list's own
 //!   ([`HostList::indirect_slot`]), which the clamp of the title's indirect dispatches writes
 //!   and reads in its own time (`crate::indirect`).
@@ -382,16 +384,17 @@ fn group_bytes(e: &Emulated) -> u64 {
 }
 
 /// The bytes `draw`, an indirect one of `e`, may write (`mesh_counts::expected`), its place's
-/// alignment included. None for one that nothing is known of.
-fn expected(e: &Emulated, draw: mesh_counts::Draw) -> Option<u64> {
+/// alignment included, and whether it is known itself. None where nothing is known of `e` either.
+fn expected(e: &Emulated, draw: mesh_counts::Draw) -> (Option<u64>, bool) {
     #[cfg(test)]
     if RUNS.get() == Runs::Single {
-        return None;
+        return (None, false);
     }
     // For a program that never asked for a group: a sixteenth of what a run's indirect draws share.
     let least = ((ROOM - SHARE) / 16 / group_bytes(e)) as u32;
-    let groups = mesh_counts::expected(draw, least)?;
-    Some(u64::from(groups) * group_bytes(e) + u64::from(e.shape.record_bytes) + UNIT)
+    let (groups, known) = mesh_counts::expected(draw, least);
+    let bytes = groups.map(|n| u64::from(n) * group_bytes(e) + u64::from(e.shape.record_bytes) + UNIT);
+    (bytes, known)
 }
 
 /// A list's mesh draws, in its draw state. None on a card with mesh shaders.
@@ -403,6 +406,8 @@ pub(super) struct Recording {
     /// The bytes the indirect draw about to be recorded may write, where it was found to fit the
     /// run ([`State::mesh_run_takes`]).
     joins: Option<u64>,
+    /// That draw is known itself, not its program alone (`crate::mesh_counts`).
+    known: bool,
     /// The program's dword (`larp_shader::emit::USER_MESH_OUTPUT`).
     output: u32,
     /// What the list's runs bind in the part ahead of their draws, kept when `follows` ends.
@@ -498,8 +503,7 @@ impl State {
     pub(crate) fn mesh_run_takes(&mut self, list: &HostList, asked: Asked) -> bool {
         let Some(m) = &mut self.mesh else { return false };
         m.joins = None;
-        let run = m.run.filter(|run| run.at == (list.id(), list.mesh_breaks()));
-        run.is_some_and(|run| self.mesh_fits(&run, asked))
+        self.mesh_last_run(list).is_some_and(|run| self.mesh_fits(&run, asked))
     }
 
     /// Whether `run` has room for the mesh draw `asked` with the pipeline set now.
@@ -518,11 +522,12 @@ impl State {
         match asked {
             Asked::Groups(groups) => run.takes(place(e, groups.min(GROUPS_MOST), 0).1),
             Asked::Indirect { arguments, records } => {
-                let expected = expected(e, mesh_counts::Draw { program: e.program, arguments });
+                let (expected, known) = expected(e, mesh_counts::Draw { program: e.program, arguments });
                 if !run.shares(expected, records.min(RECORDS_MOST)) {
                     return false;
                 }
-                self.mesh.get_or_insert_default().joins = expected;
+                let m = self.mesh.get_or_insert_default();
+                (m.joins, m.known) = (expected, known);
                 true
             }
         }
@@ -530,9 +535,29 @@ impl State {
 
     /// Without enhanced barriers, where no run takes the mesh draw `asked`: whether one is to begin
     /// whose dispatches, this draw's too, all go ahead of its draws (the module's notes). Not for a
-    /// draw that has to have a run for itself.
+    /// draw that has to have a run for itself, nor for an indirect one that is not known itself
+    /// where something of the title's stands between it and the mesh draw before: more such may
+    /// stand behind it, and two host lists a draw would cost more than they save.
     pub(crate) fn mesh_run_may_begin_ahead(&mut self, list: &HostList, asked: Asked) -> bool {
-        legacy::on() && self.mesh_fits(&Run::new(list), asked)
+        if !legacy::on() || !self.mesh_fits(&Run::new(list), asked) {
+            return false;
+        }
+        let known = self.mesh.as_ref().is_none_or(|m| m.known) || matches!(asked, Asked::Groups(_));
+        known || self.mesh_last_run(list).is_some()
+    }
+
+    /// The run of the mesh draw recorded last, if that is in `list` and nothing of the title's that
+    /// ends a run stands behind it.
+    fn mesh_last_run(&self, list: &HostList) -> Option<Run> {
+        self.mesh.as_ref()?.run.filter(|run| run.at == (list.id(), list.mesh_breaks()))
+    }
+
+    /// No run takes the mesh draw about to be recorded into `list`: counts it if only room was
+    /// wanting.
+    pub(crate) fn mesh_run_ended(&self, list: &HostList) {
+        if self.mesh_last_run(list).is_some_and(|run| !run.over) {
+            list.mesh_counts.count(What::NoRoom, 1);
+        }
     }
 
     /// Begins it in `list`, the part that is to be ahead of its draws.
@@ -589,10 +614,9 @@ impl State {
     /// A mesh draw's dispatches stand in `list` itself, behind them the wait for its draw. The run
     /// goes on, but not without enhanced barriers (the module's notes).
     fn mesh_drawn_in_place(&mut self, list: &HostList) {
+        self.mesh_run_goes_on_in(list);
         if legacy::on() {
             self.mesh_run_ends();
-        } else {
-            self.mesh_run_goes_on_in(list);
         }
     }
 
@@ -751,7 +775,7 @@ impl State {
         }
         let draw = mesh_counts::Draw { program: e.program, arguments: asked.title };
         let m = self.mesh.get_or_insert_default();
-        let expected = m.joins.take().or_else(|| expected(e, draw));
+        let expected = m.joins.take().or_else(|| expected(e, draw).0);
         let joins = m.run.is_some_and(|r| r.at == (list.id(), list.mesh_breaks()) && r.shares(expected, records));
         if !joins && ahead.is_some() {
             // (Not reached: the parts are given to a draw found to fit, and nothing is recorded

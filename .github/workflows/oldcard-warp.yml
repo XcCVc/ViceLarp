@@ -7,12 +7,9 @@ on:
 permissions:
   contents: read
 jobs:
-  waves:
+  barriers:
     runs-on: windows-latest
-    timeout-minutes: 90
-    env:
-      LARP_WARP: "1"
-      LARP_ALLOW_NO_RT: "1"
+    timeout-minutes: 120
     steps:
       - uses: actions/checkout@v4
         with:
@@ -21,30 +18,41 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: oldcard-warp-gpu
-      - name: Waves of 32 refused, the form for 64 taken, and why a pipeline is refused
-        shell: bash
+      - name: The debug layer (Graphics Tools)
+        shell: pwsh
         run: |
-          set -o pipefail
-          cargo test --locked -p larp-gpu --lib -- --include-ignored --nocapture --test-threads=1 pipeline::host::oldcard waves_of_64 2>&1 | tee waves-gpu.txt
-          if grep -q "skipped" waves-gpu.txt; then echo "no device"; exit 1; fi
-          grep -q "9 passed;" waves-gpu.txt
-      - name: The same stores in waves of 32 and of 64
+          Add-WindowsCapability -Online -Name 'Tools.Graphics.DirectX~~~~0.0.1.0' | Out-String
+          if (-not (Test-Path C:\Windows\System32\d3d12SDKLayers.dll)) { throw 'no debug layer' }
+      - name: Unit tests of the legacy barriers
         if: always()
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked -p larp-shader --lib -- --nocapture bitcode::idle 2>&1 | tee waves-shader.txt
-          grep -q "6 passed;" waves-shader.txt
-      - name: Mesh draws, each beside its native picture
+          cargo test --locked -p larp-gpu --lib -- --test-threads=1 barriers::legacy 2>&1 | tee barriers-unit.txt
+      - name: Both modes, the debug layer listening
         if: always()
         shell: bash
         run: |
           set -o pipefail
-          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 draw::meshemu::tests::mesh_draws_give_the_same_picture_with_mesh_shaders_and_without 2>&1 | tee waves-mesh.txt
-          grep -q "1 passed;" waves-mesh.txt
-          if grep -q "skipped" waves-mesh.txt; then echo "nothing was compared"; exit 1; fi
+          cargo test --locked -p larp-gpu --lib -- --ignored --exact --nocapture --test-threads=1 barriers::frame_hardware_test::legacy_barriers_draw_the_same_picture_and_no_message 2>&1 | tee barriers-both.txt
+          tail -4 barriers-both.txt | grep -q "1 passed;"
+          [ "$(grep -c 'listening: yes' barriers-both.txt)" -eq 16 ]
+          [ "$(grep -c 'listened to the end' barriers-both.txt)" -eq 16 ]
+      - name: Mesh draws in runs, each beside the draws one by one and beside mesh shaders
+        if: always()
+        shell: bash
+        env:
+          LARP_WARP: "1"
+          LARP_ALLOW_NO_RT: "1"
+        run: |
+          set -o pipefail
+          cargo test --locked -p larp-gpu --lib -- --include-ignored --nocapture --test-threads=1 mesh_run_tests meshemu mesh_counts pipeline::host::oldcard waves_of_64 2>&1 | tee runs.txt
+          if grep -q "skipped" runs.txt; then echo "no device"; exit 1; fi
+          grep -q "a break behind 24, frame 7: 48 dispatches, 5 waits" runs.txt
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: waves
-          path: waves-*.txt
+          name: runs
+          path: |
+            runs.txt
+            barriers-*.txt

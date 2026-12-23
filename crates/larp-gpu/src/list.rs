@@ -895,6 +895,7 @@ fn mesh_draw(this: This, asked: crate::draw::meshemu::Asked) {
     let state = list.state.get_mut().unwrap_or_else(|e| e.into_inner());
     let begins = !state.mesh_run_takes(current, asked);
     if begins {
+        state.mesh_run_ended(current);
         end_mesh_run(&mut list.ahead, &mut list.earlier);
         if !state.mesh_run_may_begin_ahead(current, asked) {
             return;

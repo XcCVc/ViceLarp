@@ -9,19 +9,27 @@
 //! one that is not yet is looked at again at the next present.
 //!
 //! A draw is known again by its mesh program and the title address of its arguments ([`Draw`]). One
-//! that is not known, or whose count was not read yet, shares with none. A known one is expected to
-//! ask for ([`Counts::expected`]) the most it asked for in the last [`WINDOW`] to twice that, times
-//! [`FACTOR`], and never for less than the most any draw of its program ever did: a draw that
-//! nothing was seen of for seconds comes back whole when the camera turns.
+//! that is known is expected to ask for ([`Counts::expected`]) the most it asked for in the last
+//! [`WINDOW`] to twice that, times [`FACTOR`], and never for less than the most any draw of its
+//! program ever did: a draw that nothing was seen of for seconds comes back whole when the camera
+//! turns.
 //!
-//! [`forget`] is for when the past says nothing: at a jump of the camera, a change of the picture's
-//! size, and after a second without an indirect mesh draw (a loading screen). The jump is seen at
-//! the title's upscaler dispatch, which is recorded behind the frame's geometry, so the draws of
-//! that one frame are still taken by what was seen before it.
+//! One that is not known, or whose count was not read yet, is expected to ask for that most of its
+//! program. The title puts the arguments of about a third of its draws elsewhere each frame, so
+//! those are never known; each a run of its own, they made four in five of a frame's waits. What
+//! the draws of a run ask for together is far below what is expected of them (each may be the
+//! largest of its program), so one larger than all before it finds room. A draw of a program that
+//! nothing was read of shares with none.
+//!
+//! [`forget`] is for when the past says little: at a jump of the camera, a change of the picture's
+//! size, and after a second without an indirect mesh draw (a loading screen). No draw is known then,
+//! and until notes of draws recorded since are read, each is expected to ask for [`FACTOR`] times
+//! its program's most. The jump is seen at the title's upscaler dispatch, which is recorded behind
+//! the frame's geometry, so the draws of that one frame are still taken by what was seen before it.
 //!
 //! When groups are lost all the same, [`line`] says how many, and all draws that shared the memory
 //! are expected to ask for twice as much from then on. The line also has the frames that forgot,
-//! and the most waits one frame had: the draws behind such a frame are recorded one by one.
+//! and the most waits one frame had.
 //!
 //! A list counts for itself ([`ListCounts`]) and adds that up when it is closed, so what it counted
 //! is of the frame it is closed in.
@@ -62,6 +70,8 @@ pub(crate) enum What {
     Second,
     Third,
     Tenth,
+    /// Runs begun though nothing of the title's stood behind the draw before, for want of room.
+    NoRoom,
     /// The most [`What::Waits`] between two presents, and the presents by which what was known was
     /// forgotten.
     MostWaits,
@@ -148,8 +158,9 @@ fn line_of(counts: &[u64; KINDS], frames: f64) -> String {
     format!(
         "mesh draws without mesh shaders, per frame: {:.1} direct ({:.0} groups), {:.1} indirect ({:.1} records, \
          {:.0} groups; {:.1} of them not known from before); {:.1} dispatches, {:.1} waits, {:.1} MB written, {:.1} \
-         host lists more; runs of 1 draw: {:.1}, of 2: {:.1}, of 3 to 9: {:.1}, of 10 and more: {:.1}. Since the last \
-         line: at most {} waits in one frame, counts forgotten in {} frames, groups lost: {} of {} draws",
+         host lists more; runs of 1 draw: {:.1}, of 2: {:.1}, of 3 to 9: {:.1}, of 10 and more: {:.1}, begun for want \
+         of room: {:.1}. Since the last line: at most {} waits in one frame, counts forgotten in {} frames, groups \
+         lost: {} of {} draws",
         each(What::Direct),
         each(What::DirectGroups),
         each(What::Indirect),
@@ -164,6 +175,7 @@ fn line_of(counts: &[u64; KINDS], frames: f64) -> String {
         runs(What::Second, What::Third),
         runs(What::Third, What::Tenth),
         each(What::Tenth),
+        each(What::NoRoom),
         n(What::MostWaits),
         n(What::Forgot),
         n(What::Lost),
@@ -172,8 +184,7 @@ fn line_of(counts: &[u64; KINDS], frames: f64) -> String {
 }
 
 /// An indirect mesh draw from frame to frame: its mesh program, and where the title has its
-/// arguments. (A title that puts them elsewhere each frame has only draws that are not known,
-/// which [`line`] shows.)
+/// arguments. (One whose arguments are elsewhere each frame is not known, which [`line`] shows.)
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(crate) struct Draw {
     pub(crate) program: u64,
@@ -187,9 +198,14 @@ const IDLE: Duration = Duration::from_secs(1);
 /// How many times what a draw asked for it may ask for next, and the most losses make of it.
 const FACTOR: u32 = 4;
 const FACTOR_MOST: u32 = 64;
+/// A draw that is not known is expected to ask for this part of `least` ([`Counts::expected`]) at
+/// the least, however few groups its program ever asked for.
+const LEAST_PART: u32 = 8;
 
-/// Notes in flight at most: some thousands of draws a frame for the frames the card is behind.
-const SLOTS: u32 = 1 << 14;
+/// Notes in flight at most: some thousands of draws a frame for the frames the card is behind. (A
+/// note whose slot is another draw's before it is read teaches nothing, and without any every draw
+/// would be a run of its own.)
+const SLOTS: u32 = 1 << 16;
 /// A slot's words: the groups asked for, those that found a place, where it is and how large
 /// (`crate::draw::meshemu`'s units), and all of them with the draw's number, exclusive or.
 const NOTE: usize = 5;
@@ -201,6 +217,14 @@ struct Known {
     /// where nothing was read.
     most: [Option<u32>; 2],
     factor: u32,
+}
+
+/// What is known of a mesh program.
+struct Program {
+    /// The most groups a draw of it ever asked for.
+    most: u32,
+    /// [`Counts::epoch`] when a draw of it was last recorded whose note was read.
+    epoch: u32,
 }
 
 /// A draw recorded whose note was not read yet.
@@ -216,8 +240,8 @@ struct Recorded {
 
 struct Counts {
     draws: FastMap<Draw, Known>,
-    /// The most groups a draw of each mesh program ever asked for.
-    programs: FastMap<u64, u32>,
+    /// The mesh programs a note was read of, for good.
+    programs: FastMap<u64, Program>,
     recorded: Vec<Recorded>,
     /// The draws whose notes were read last, with the groups each asked for and got.
     landed: Vec<(Recorded, u32, u32)>,
@@ -259,17 +283,30 @@ impl Counts {
     }
 
     /// The groups `draw` may ask for now, at least one: `least` where its program never asked for
-    /// any. None for a draw that is not known.
+    /// any. None for a draw of a program that nothing is known of.
     fn expected(&self, draw: Draw, least: u32) -> Option<u32> {
-        let known = self.draws.get(&draw)?;
-        let most = known.most.iter().flatten().max().copied().unwrap_or(0);
-        let floor = self.programs.get(&draw.program).copied().filter(|&n| n != 0).unwrap_or(least);
-        Some(most.saturating_mul(known.factor).max(floor).max(1))
+        let program = self.programs.get(&draw.program)?;
+        let floor = if program.most == 0 { least } else { program.most };
+        let groups = match self.draws.get(&draw) {
+            Some(known) => {
+                let most = known.most.iter().flatten().max().copied().unwrap_or(0);
+                most.saturating_mul(known.factor).max(floor)
+            }
+            None => {
+                let times = if program.epoch == self.epoch { 1 } else { FACTOR };
+                floor.saturating_mul(times).max(least / LEAST_PART)
+            }
+        };
+        Some(groups.max(1))
+    }
+
+    fn knows(&self, draw: Draw) -> bool {
+        self.draws.contains_key(&draw)
     }
 
     fn record(&mut self, draw: Draw, run: u32, group_bytes: u32) -> u32 {
         self.last = self.last.wrapping_add(1).max(1);
-        if !self.draws.contains_key(&draw) {
+        if !self.knows(draw) {
             self.unknown += 1;
         }
         self.recorded.push(Recorded { number: self.last, draw, run, group_bytes, epoch: self.epoch });
@@ -312,11 +349,13 @@ impl Counts {
             }
         }
         for &(r, asked, _) in &self.landed {
-            let most = self.programs.entry(r.draw.program).or_default();
-            *most = asked.max(*most);
+            // (One new here has the epoch of the draw read, be that now's or not.)
+            let program = self.programs.entry(r.draw.program).or_insert(Program { most: 0, epoch: r.epoch });
+            program.most = asked.max(program.most);
             if r.epoch != self.epoch {
                 continue;
             }
+            program.epoch = r.epoch;
             let known = self.draws.entry(r.draw).or_insert(Known { most: [None; 2], factor: FACTOR });
             known.most[0] = known.most[0].max(Some(asked));
             if self.losing.contains(&r.run) {
@@ -382,9 +421,10 @@ fn slots() -> Option<&'static Slots> {
     .as_ref()
 }
 
-/// The groups `draw` may ask for ([`Counts::expected`]).
-pub(crate) fn expected(draw: Draw, least: u32) -> Option<u32> {
-    counts().expected(draw, least)
+/// The groups `draw` may ask for ([`Counts::expected`]), and whether it is known itself.
+pub(crate) fn expected(draw: Draw, least: u32) -> (Option<u32>, bool) {
+    let counts = counts();
+    (counts.expected(draw, least), counts.knows(draw))
 }
 
 /// A number for a run whose indirect draws share memory.
@@ -479,7 +519,8 @@ mod tests {
         assert_eq!(counts.expected(a, LEAST), None, "not known");
         ran(&mut counts, 0, &[(a, 0, 0)]);
         assert_eq!(counts.expected(a, LEAST), Some(LEAST), "its program never asked for a group");
-        assert_eq!(counts.expected(draw(1, 0x200), LEAST), None, "another draw of the program is not known");
+        assert_eq!(counts.expected(draw(1, 0x200), LEAST), Some(LEAST), "another draw of the program");
+        assert_eq!(counts.expected(draw(2, 0x100), LEAST), None, "a draw of another program");
         ran(&mut counts, 1, &[(a, 3, 3)]);
         assert_eq!(counts.expected(a, LEAST), Some(3 * FACTOR));
         ran(&mut counts, 2, &[(a, 0, 0), (draw(1, 0x200), 500, 500)]);
@@ -517,8 +558,8 @@ mod tests {
             ran(&mut counts, i, &[(b, 5, 5)]);
             counts.pass(start + WINDOW * i / 10);
         }
-        assert_eq!(counts.expected(a, LEAST), None);
-        assert_eq!(counts.expected(b, LEAST), Some(5 * FACTOR));
+        assert_eq!((counts.knows(a), counts.expected(a, LEAST)), (false, Some(5)), "its program's most");
+        assert_eq!((counts.knows(b), counts.expected(b, LEAST)), (true, Some(5 * FACTOR)));
     }
 
     #[test]
@@ -528,12 +569,25 @@ mod tests {
         ran(&mut counts, 0, &[(a, 5, 5)]);
         let before = counts.record(a, 1, 100);
         counts.forget();
-        assert_eq!(counts.expected(a, LEAST), None);
+        let now = |counts: &Counts| (counts.knows(a), counts.expected(a, LEAST));
+        assert_eq!(now(&counts), (false, Some(5 * FACTOR)), "its program's most, and more");
         counts.take(|number| [6, 6, 0, 0, number]);
         assert!(counts.recorded.is_empty(), "read: {before}");
-        assert_eq!(counts.expected(a, LEAST), None, "of a draw recorded before the jump");
+        assert_eq!(now(&counts), (false, Some(6 * FACTOR)), "of a draw recorded before the jump");
         ran(&mut counts, 2, &[(a, 1, 1)]);
-        assert_eq!(counts.expected(a, LEAST), Some(6), "its program's most is kept");
+        assert_eq!(now(&counts), (true, Some(6)), "its program's most is kept");
+        assert_eq!(counts.expected(draw(1, 0x200), LEAST), Some(6), "and is enough for its other draws again");
+    }
+
+    #[test]
+    fn a_draw_that_is_not_known_asks_for_a_part_of_the_least_at_the_least() {
+        let mut counts = Counts::new(Instant::now());
+        ran(&mut counts, 0, &[(draw(1, 0x100), 1, 1), (draw(2, 0x100), 0, 0)]);
+        let least = 100 * LEAST_PART;
+        assert_eq!(counts.expected(draw(1, 0x200), least), Some(100), "of a program that asked for one group");
+        assert_eq!(counts.expected(draw(1, 0x100), least), Some(FACTOR), "the one that did");
+        assert_eq!(counts.expected(draw(2, 0x200), least), Some(least), "of a program that never asked for any");
+        assert_eq!(counts.expected(draw(3, 0x100), least), None, "of a program nothing was read of");
     }
 
     #[test]
@@ -543,9 +597,9 @@ mod tests {
         ran(&mut counts, 0, &[(a, 5, 5)]);
         counts.pass(start);
         counts.pass(start + IDLE / 2);
-        assert!(counts.expected(a, LEAST).is_some());
+        assert!(counts.knows(a));
         counts.pass(start + IDLE);
-        assert_eq!(counts.expected(a, LEAST), None);
+        assert!(!counts.knows(a));
     }
 
     #[test]
@@ -616,6 +670,7 @@ mod tests {
             (What::Second, 6),
             (What::Third, 4),
             (What::Tenth, 2),
+            (What::NoRoom, 3),
             (What::MostWaits, 11),
             (What::Forgot, 1),
         ];
@@ -626,8 +681,8 @@ mod tests {
             line_of(&counts, 2.0),
             "mesh draws without mesh shaders, per frame: 10.0 direct (100 groups), 4.0 indirect (5.0 records, 450 \
              groups; 1.0 of them not known from before); 19.0 dispatches, 6.0 waits, 2.5 MB written, 3.0 host lists \
-             more; runs of 1 draw: 2.0, of 2: 1.0, of 3 to 9: 1.0, of 10 and more: 1.0. Since the last line: at most \
-             11 waits in one frame, counts forgotten in 1 frames, groups lost: 7 of 3 draws"
+             more; runs of 1 draw: 2.0, of 2: 1.0, of 3 to 9: 1.0, of 10 and more: 1.0, begun for want of room: 1.5. \
+             Since the last line: at most 11 waits in one frame, counts forgotten in 1 frames, groups lost: 7 of 3 draws"
         );
     }
 

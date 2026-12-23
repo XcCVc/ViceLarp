@@ -1121,6 +1121,60 @@ fn what_is_lost_is_counted_and_not_lost_again() {
     });
 }
 
+/// Indirect draws whose arguments the title has elsewhere each frame, so that none is known again,
+/// share runs by what their program asked for before; so they do right behind a jump, when nothing
+/// is known of any draw. Each picture is that of the draws one by one, nothing is lost, and no wait
+/// is missing.
+#[test]
+#[ignore = "requires D3D12"]
+fn draws_whose_arguments_move_share_a_run() {
+    let Some(host) = crate::host::host() else {
+        eprintln!("skipped: no D3D12 device");
+        return;
+    };
+    const DRAWS: u32 = 24;
+    // `between`: something of the title's behind every so many draws, which ends a run.
+    let frame = |title: &mut Title, frame: u32, between: u32| {
+        title.frame(host, STEP, |this, target, _| {
+            target.set(this);
+            set_pipeline(this, pipeline(PLAIN, Pixel::Colour));
+            for i in 0..DRAWS {
+                constants(this, [LANES, PRIMITIVES >> (i % 4), (i % 2) << 31, (i as f32).to_bits()]);
+                target.indirect(this, frame * DRAWS + i, &[1 + i % 4]);
+                if (i + 1) % between == 0 {
+                    buffer_barrier(this, MESH_READS, MESH_READS);
+                }
+            }
+        })
+    };
+    // Of a run: with a first draw that is recorded in its place, and with none.
+    let (first, all) = if legacy::on() { (3, 4) } else { (3, 2) };
+    for (between, most) in [(DRAWS, first + all), (12, 2 * (first + all)), (1, 3 * u64::from(DRAWS))] {
+        let single = with_runs(Runs::Single, || frame(&mut Title::new(), 0, between));
+        with_runs(Runs::Whole, || {
+            let mut title = Title::new();
+            for n in 0..8 {
+                // (Behind the jump the notes of the frames before say nothing.)
+                if n == 5 {
+                    mesh_counts::forget();
+                }
+                let d = frame(&mut title, n, between);
+                let [dispatches, waits, draws, _, lists] = d.counts;
+                eprintln!(
+                    "a break behind {between}, frame {n}: {dispatches} dispatches, {waits} waits ({} one by one), {draws} \
+                     draws, {lists} host lists more, {} lost",
+                    single.counts[1], d.lost
+                );
+                assert_eq!((d.lost, d.missing.len()), (0, 0), "frame {n}: {:?}", d.missing.first());
+                assert_eq!(differ(&d.picture, &single.picture), 0, "frame {n}");
+                assert!(waits <= single.counts[1], "frame {n}: {waits} waits");
+                // (In the first frame nothing is known of the program either.)
+                assert!(n == 0 || waits <= most, "frame {n}: {waits} waits, not {most} at most");
+            }
+        });
+    }
+}
+
 /// Two lists recorded side by side on two threads, whose runs both begin at the arena's start and
 /// have the card give places by the same word, submitted together.
 #[test]
