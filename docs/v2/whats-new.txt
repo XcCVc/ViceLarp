@@ -8,6 +8,22 @@
 ; Under it, sections "[New]", "[Better]", "[Fixed]", "[Faster]", each with
 ; "- " lines; a line indented by two spaces carries on the one above.
 
+== 2026-12-23.7 | See what your graphics card spends each frame on
+[New]
+- Runs has a Graphics card bar. After a normal session it shows what one
+  frame was made of on your card: the game's own work, ray tracing,
+  upscaling, frame generation and so on, each with its time.
+- It also shows the slowest stretch of the session, like a chase that drops
+  to 15 fps, so you can see what ate the frame there.
+- Nothing to turn on. The game times a few short moments by itself, and
+  Make a report takes the figures with it.
+[Better]
+- What to try next names what caused most of your stutters, and what to do
+  about it, in place of asking you for another run.
+[Fixed]
+- A loading screen could make a slow stretch look like no loss at all.
+- Your settings, your picture and your shaders stay as they are.
+
 == 2026-12-23.6 | Old graphics cards: the card stops far less often
 [Faster]
 - With Old graphics card on, a card like the RX 580 stopped to wait about
