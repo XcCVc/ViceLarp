@@ -6,7 +6,7 @@ triple=x86_64-pc-windows-msvc
 here=$(git rev-parse HEAD) live=8a480a41f7aa120ec11f97b2e6b72e2ac152e59e
 git fetch -q --depth 1 origin $live || exit 1
 source_of() {
-  rm -rf crates && git checkout -q "$1" -- crates && git apply --ignore-whitespace ../perf/scene.patch || exit 1
+  rm -rf crates && git checkout -q "$1" -- crates Cargo.toml Cargo.lock && git apply --ignore-whitespace ../perf/scene.patch || exit 1
 }
 mkdir -p exes
 build() {
