@@ -19,6 +19,7 @@
 //!   (preventing write-after-read into host-readable shadow memory while the
 //!   prefix is still executing on the GPU).
 
+use super::writers::Writers;
 use crate::object::This;
 
 /// Number of target groups for a large submission (2 groups -> single cut at 50%
@@ -85,8 +86,9 @@ fn summary(hosts: &[&super::HostList]) -> Summary {
     s
 }
 
-/// The page-aligned ranges `s`'s list, recorded into `hosts`, reads and writes, into `s`.
-fn ranges(s: &mut Summary, hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) {
+/// The page-aligned ranges `s`'s list, recorded into `hosts`, reads and writes, into `s`. `line`: what
+/// flights in the air may write, and the same per owner.
+fn ranges(s: &mut Summary, hosts: &[&super::HostList], line: Option<(&Writers, &[(usize, usize, usize)])>) {
     use super::Step;
     for h in hosts {
         let d = h.deferred();
@@ -101,7 +103,7 @@ fn ranges(s: &mut Summary, hosts: &[&super::HostList], line: Option<(&[(usize, u
                     s.reads.push((0, da, db, K_COPY));
                     s.title_writes.push((da, db));
                     if let Some((w, _)) = line
-                        && (super::touches(w, src, src_end) || super::touches(w, dst, dst_end))
+                        && (w.touches(src, src_end) || w.touches(dst, dst_end))
                     {
                         s.writes.push((0, da, db));
                     }
@@ -121,7 +123,7 @@ fn ranges(s: &mut Summary, hosts: &[&super::HostList], line: Option<(&[(usize, u
                     s.reads.push((mine, pa, pb, K_REFRESH));
                     if matches!(step, Step::Refresh(..))
                         && let Some((w, by)) = line
-                        && super::touches_other(w, by, mine, from, to)
+                        && w.touches_other(mine, from, to)
                     {
                         for &(o, a, b) in by.iter().filter(|&&(o, a, b)| o != mine && a < to && from < b) {
                             let (oa, ob) = page_align(a.max(from), b.min(to));
@@ -164,13 +166,10 @@ impl Prefix {
 }
 
 /// Whether `[from, to)` of `copy` overlaps a prefix write belonging to `copy`
-/// itself.
+/// itself (`by_copy`: in order, joined per owner).
 fn touches_same(by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to: usize) -> bool {
-    copy != 0
-        && from < to
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner == copy && a < to && b > from)
+    let at = by_copy.partition_point(|&(owner, _, b)| (owner, b) <= (copy, from));
+    copy != 0 && from < to && by_copy.get(at).is_some_and(|&(owner, a, _)| owner == copy && a < to)
 }
 
 /// Returns `true` if the ranges of `rest` are closed against `p`: with what [`cuts`] looked at
@@ -199,8 +198,9 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
             }
         }
     }
+    let writers = Writers::new(&p.written, &p.by_copy);
     for (&copy, &(ea, eb, count)) in &envelopes {
-        if super::touches_other(&p.written, &p.by_copy, copy, ea, eb) {
+        if writers.touches_other(copy, ea, eb) {
             return false;
         }
         if count > 1 && touches_same(&p.by_copy, copy, ea, eb) {
@@ -321,8 +321,9 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
             let line = super::line();
             (line.written.clone(), line.by_copy.clone())
         };
+        let writers = Writers::new(&written, &by_copy);
         for (s, h) in sums.iter_mut().zip(&hosts) {
-            ranges(s, h, Some((&written, &by_copy)));
+            ranges(s, h, Some((&writers, &by_copy)));
         }
     });
     let mut total_lists = 0;

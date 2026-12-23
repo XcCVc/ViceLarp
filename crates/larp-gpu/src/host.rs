@@ -1720,6 +1720,7 @@ impl Spans {
 
 mod copy_stream;
 mod scopes;
+mod writers;
 
 /// The copies `copies` in the order they were taken, as the copy
 /// queue's runs: indices into `copies`, in order. The same bytes are the
@@ -9393,10 +9394,11 @@ impl ReadSettle {
             let line = line();
             (line.written.clone(), line.by_copy.clone())
         };
+        let writers = writers::Writers::new(&written, &by_copy);
         let (mut before, mut total) = (None, 0u64);
         for list in runs {
             for step in &list.deferred().copies {
-                if before.is_none() && blocked_by_steps(&written, &by_copy, std::iter::once(step)).is_some() {
+                if before.is_none() && blocked_by_steps(&writers, std::iter::once(step)).is_some() {
                     before = Some(total);
                     read_first(step, &written, &by_copy);
                 }
@@ -9713,6 +9715,7 @@ fn plan_card_order(runs: &[&HostList]) {
         }
         (line.written.clone(), line.by_copy.clone(), owners)
     };
+    let writers = writers::Writers::new(&written, &by_copy);
     let any_written = |from: usize, to: usize| touches(&written, from, to);
     // The steps, one list after another: (list, step index, step address, kind,
     // the title bytes it touches, the copy pointer it names). Kinds: 0 copy
@@ -9917,7 +9920,7 @@ fn plan_card_order(runs: &[&HostList]) {
                 }
                 let (from, to) = (t.from, t.to);
                 let mine = t.shadow_ptr;
-                if !touches_other(&written, &by_copy, mine, from, to) {
+                if !writers.touches_other(mine, from, to) {
                     continue;
                 }
                 let Some(copy) = clone_step_shadow(runs, t.list, t.step_idx) else {
@@ -10093,21 +10096,6 @@ fn touches(ranges: &[(usize, usize)], from: usize, to: usize) -> bool {
     ranges.get(at).is_some_and(|r| r.0 < to)
 }
 
-/// Whether `[from, to)` of `copy` overlaps an in-flight write belonging to
-/// another host copy or to a read-back (`owner == 0`).
-fn touches_other(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
-    copy: usize,
-    from: usize,
-    to: usize,
-) -> bool {
-    touches(written, from, to)
-        && by_copy
-            .iter()
-            .any(|&(owner, a, b)| owner != copy && a < to && b > from)
-}
-
 /// `ranges` with `more`, in order, joined where they overlap or touch.
 fn join_ranges(ranges: &mut Vec<(usize, usize)>, more: impl IntoIterator<Item = (usize, usize)>) {
     ranges.extend(more.into_iter().filter(|r| r.0 < r.1));
@@ -10184,23 +10172,21 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
         }
         (line.written.clone(), line.by_copy.clone())
     };
-    blocked_by(&written, &by_copy, runs, true)
+    blocked_by(&writers::Writers::new(&written, &by_copy), runs, true)
 }
 
-/// [`blocked_by`] over one slice of steps against `written` (joined) and
-/// `by_copy` (per owner): `(reason,
+/// [`blocked_by`] over one slice of steps against `writers`: `(reason,
 /// read_stat)`, with `WHY_RUN` taking precedence over an earlier `WHY_READ`.
 /// Merges #191 (aliased refreshes, read-backs, late writes) and #207
 /// (`Step::HostRead`, run-first ordering).
 fn blocked_by_steps<'a>(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    writers: &writers::Writers,
     steps: impl IntoIterator<Item = &'a Step>,
 ) -> Option<(usize, Option<usize>)> {
-    if written.is_empty() {
+    if !writers.any() {
         return None;
     }
-    let any_written = |from: usize, to: usize| touches(written, from, to);
+    let any_written = |from: usize, to: usize| writers.touches(from, to);
     let mut read_stat: Option<Option<usize>> = None;
     for step in steps {
         match step {
@@ -10228,7 +10214,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() && !planned(step) {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if writers.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -10238,7 +10224,7 @@ fn blocked_by_steps<'a>(
                 if read_stat.is_none() {
                     let (from, to) = (*address, *address + *len);
                     let copy = std::sync::Arc::as_ptr(shadow) as usize;
-                    if touches_other(written, by_copy, copy, from, to) {
+                    if writers.touches_other(copy, from, to) {
                         read_stat = Some(Some(17));
                     }
                 }
@@ -10250,22 +10236,21 @@ fn blocked_by_steps<'a>(
     read_stat.map(|stat| (WHY_READ, stat))
 }
 
-/// [`late_blocked`] against `written` (joined) and `by_copy` (per owner);
+/// [`late_blocked`] against `writers`;
 /// `count` whether the kind of read is
 /// counted for the frame line.
 fn blocked_by(
-    written: &[(usize, usize)],
-    by_copy: &[(usize, usize, usize)],
+    writers: &writers::Writers,
     runs: &[&HostList],
     count: bool,
 ) -> Option<usize> {
-    if written.is_empty() {
+    if !writers.any() {
         return None;
     }
     let mut read_stat: Option<Option<usize>> = None;
     for list in runs {
         let deferred = list.deferred();
-        if let Some((why, stat)) = blocked_by_steps(written, by_copy, &deferred.copies) {
+        if let Some((why, stat)) = blocked_by_steps(writers, &deferred.copies) {
             if why == WHY_RUN {
                 return Some(WHY_RUN);
             }
@@ -14841,7 +14826,9 @@ impl Host {
                 let read_settle = ReadSettle::begin(runs);
                 // Only until the flights that may write what is read have
                 // landed: their copy-back's end, not the card's other work.
-                relay_wait(why, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                relay_wait(why, |line| {
+                    blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
+                });
                 #[cfg(feature = "diagnostics")]
                 read_settle.end();
             } else {
@@ -14969,7 +14956,9 @@ impl Host {
                     let settling = std::time::Instant::now();
                     {
                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::RelayWait);
-                        relay_wait(WHY_READ, |line| blocked_by(&line.written, &line.by_copy, runs, false).is_none());
+                        relay_wait(WHY_READ, |line| {
+                            blocked_by(&writers::Writers::new(&line.written, &line.by_copy), runs, false).is_none()
+                        });
                     }
                     let waited = settling.elapsed();
                     CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
