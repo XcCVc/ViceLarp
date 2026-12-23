@@ -40,15 +40,26 @@ cbuffer Constants : register(b0)
 #define F_DEPTH_INVERTED 1u
 #define F_HDR 2u       // the picture is linear scRGB (half float), not display-encoded
 #define F_ANEW 4u      // no history (first frame, reset): only what the next generation needs of B
+#define F_MVFLIP 256u  // the title's vectors point the other way
+#define F_PQ 512u      // the picture is HDR10 PQ (R10G10B10A2_UNORM)
+#define F_CUT 1024u    // A is right behind a cut: the camera's move to it is not known
+// Rules turned off to compare (LARP_MVFG_OFF). With none off, as for everybody else, nothing asks for them: what they
+// alone need is a twentieth of the last pass (crate::mvfg::pass_source).
+#ifdef ALL_RULES
+#define F_NOGAP 0u
+#define F_NOEDGE 0u
+#define F_NOSHADE 0u
+#define F_NOCORE 0u
+#define F_NOBOTH 0u
+#define F_NOFRINGE 0u
+#else
 #define F_NOGAP 8u
 #define F_NOEDGE 16u
 #define F_NOSHADE 32u
 #define F_NOCORE 64u
 #define F_NOBOTH 128u
-#define F_MVFLIP 256u  // the title's vectors point the other way
-#define F_PQ 512u      // the picture is HDR10 PQ (R10G10B10A2_UNORM)
-#define F_CUT 1024u    // A is right behind a cut: the camera's move to it is not known
 #define F_NOFRINGE 0x80000000u
+#endif
 
 float3 pq_encode(float3 lin)
 {
@@ -1004,7 +1015,9 @@ bool stands_round(float2 c, float2 m)
             visB = false;
     }
     // near the edge of the frame a sample fades out, so the line where one frame stops having the scene does not show
-    const float few = (flags & F_NOCORE) == 0u ? 200.0 : 48.0;
+    // (F_NOCORE's bit is asked for as it is, so that this is no constant: by one the compiler would multiply instead of
+    // divide, which rounds otherwise.)
+    const float few = (flags & 64u) == 0u ? 200.0 : 48.0;
     const float fA = saturate(min(min(qA.x, lim.x - qA.x), min(qA.y, lim.y - qA.y)) / few);
     const float fB = saturate(min(min(qB.x, lim.x - qB.x), min(qB.y, lim.y - qB.y)) / few);
     const float shA = visA ? (1.0 - t) * softA * max(fA, 0.02) : 0.0;

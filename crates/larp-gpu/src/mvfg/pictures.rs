@@ -646,6 +646,29 @@ fn a_map_stays_where_it_is_over_what_one_frame_alone_shows() {
     }
 }
 
+/// The passes made without the rules' switches generate the very pictures of the ones that have them, all rules on.
+#[test]
+fn the_switches_nobody_set_change_nothing() {
+    const ROWS: u32 = 144;
+    let Some(card) = Card::new() else { return };
+    let with = format!("#undef ALL_RULES\n{SOURCE}");
+    let (Some(without), Some(with)) = (card.passes(SOURCE), card.passes(&with)) else { return };
+    let (size, render) = sizes(ROWS);
+    for name in ["driving, turn", "fence and interface", "wheels"] {
+        let scene = super::scenes::all().into_iter().find(|s| s.name == name).expect("the scene");
+        let given = [0, 1].map(|i| Inputs::new(&card, &scene.given(size, render, i as f32, JITTER[i], 1), size, render));
+        let moved = [0, 1].map(|i| scene.between(size, i as f32));
+        let made = [without, with].map(|passes| {
+            let generator = Generator::new(&card, passes, size, render);
+            for i in [0, 1] {
+                generator.frame(&given[i], (JITTER[i], Some(moved[i])), 2, false, Interface::InPicture);
+            }
+            generator.pictures(2)
+        });
+        assert!(made[0] == made[1], "{name}");
+    }
+}
+
 /// After a cut there is no frame to generate from: nothing is, the pictures' textures keep what they had, and the
 /// generation says so. The frame after it is generated to as ever.
 #[test]

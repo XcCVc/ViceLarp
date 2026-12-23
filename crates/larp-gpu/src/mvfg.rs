@@ -199,14 +199,24 @@ mod hdr_tests {
     }
 
     #[test]
+    fn only_a_rule_that_is_off_is_asked_for() {
+        let asks = |off| !pass_source(RESOLVE, SOURCE, off).contains("#define ALL_RULES\n");
+        assert!(!asks(0), "nobody turned one off");
+        assert!(!asks(256), "vectors the other way are no rule");
+        for bit in [8, 16, 32, 64, 128, 0x8000_0000] {
+            assert!(asks(bit) && asks(bit | 256), "{bit:#x}");
+        }
+    }
+
+    #[test]
     fn pq_tracks_active_r10g10b10a2_and_passes_compile_with_fxc() {
         assert!(pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, true));
         assert!(!pq_with(DXGI_FORMAT_R10G10B10A2_UNORM, false));
         assert!(!pq_with(DXGI_FORMAT_R16G16B16A16_FLOAT, true));
         assert!(!pq_with(DXGI_FORMAT_R8G8B8A8_UNORM, true));
 
-        for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{SOURCE}");
+        for (pass, off) in (0..PASSES).flat_map(|pass| [(pass, 0), (pass, RULES)]) {
+            let source = pass_source(pass, SOURCE, off);
             match crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1")) {
                 Ok(_) => {}
                 // Wine's D3DCompile is vkd3d-shader's own HLSL compiler, which
@@ -220,6 +230,16 @@ mod hdr_tests {
             }
         }
     }
+}
+
+/// The flag bits that turn a rule off.
+const RULES: u32 = 8 | 16 | 32 | 64 | 128 | 0x8000_0000;
+
+/// The source of one pass, `off` what [`switches`] says. With every rule on, the shader is made without the questions
+/// whether one is off, and without what only the answer yes needs.
+fn pass_source(pass: usize, shader: &str, off: u32) -> String {
+    let all = if off & RULES == 0 { "#define ALL_RULES\n" } else { "" };
+    format!("#define PASS {pass}\n{all}{shader}")
 }
 
 /// The rules turned off for comparing, as the shader's flag bits: `LARP_MVFG_OFF`, names separated by commas
@@ -520,7 +540,7 @@ impl Shared {
         let started = std::time::Instant::now();
         let mut pipelines = Vec::with_capacity(PASSES);
         for pass in 0..PASSES {
-            let source = format!("#define PASS {pass}\n{shader}");
+            let source = pass_source(pass, shader, switches());
             let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
                 .map_err(|e| format!("its pass {pass} did not compile ({e})"))?;
             // SAFETY: the description points at the live code and root signature through the call.
