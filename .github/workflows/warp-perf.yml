@@ -1,0 +1,74 @@
+# Measurements on a Windows runner. Not for the main branch.
+name: Perf on Windows
+on:
+  push:
+    branches: [perf-dec23]
+permissions:
+  contents: read
+concurrency:
+  group: perf-dec23
+  cancel-in-progress: false
+jobs:
+  settings:
+    if: contains(github.event.head_commit.message, '[settings]')
+    runs-on: windows-latest
+    timeout-minutes: 340
+    env:
+      LARP_WARP: "1"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: The machine
+        shell: pwsh
+        run: |
+          Get-CimInstance Win32_Processor | Format-List Name,NumberOfCores,NumberOfLogicalProcessors,MaxClockSpeed
+          Get-PSDrive -PSProvider FileSystem | Format-Table
+      - name: Build
+        shell: bash
+        run: for v in base cgu1 fat v3; do bash .github/perf/build.sh $v larp-gpu larp-hle larp-shader; rm -rf target-$v; done
+      - name: Run
+        if: always()
+        shell: bash
+        run: bash .github/perf/run.sh .github/perf/names-1.txt 6 base cgu1 fat v3
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: settings
+          path: |
+            runs
+            builds.txt
+  whole-builds:
+    if: contains(github.event.head_commit.message, '[builds]')
+    runs-on: windows-latest
+    timeout-minutes: 340
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install --no-self-update
+      - name: larp.exe and the launcher under each setting
+        shell: bash
+        run: |
+          set -uo pipefail
+          cargo fetch --locked
+          one() {
+            name=$1; at=$(date +%s)
+            cargo build --locked --release -p larp -p larpcity-launcher 2>&1 | tail -2
+            echo "WHOLE $name $(($(date +%s) - at)) s, larp.exe $(stat -c %s target/release/larp.exe), launcher $(stat -c %s target/release/vicelarp.exe)" | tee -a whole.txt
+            mv target/shader-replace shader-replace; rm -rf target; mkdir target; mv shader-replace target/
+            find target/shader-replace -type f -exec touch {} +
+          }
+          one "with the shaders"
+          one base
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS=1 one cgu1
+          CARGO_PROFILE_RELEASE_LTO=fat one fat
+          RUSTFLAGS=-Ctarget-cpu=x86-64-v3 one v3
+          one "base again"
+          cat whole.txt
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: whole
+          path: whole.txt
