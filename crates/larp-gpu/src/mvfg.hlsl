@@ -88,9 +88,9 @@ float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
 float meters(float rz)
 {
     const float n = min(nearp, farp), f = max(nearp, farp);
-    const float far_inf = n / max(rz, 1e-9);
-    const float finite = n * f / (n + max(rz, 0.0) * (f - n));
-    return rz <= 0.0 ? 1e5 : ((f > 1e6 || f <= n) ? far_inf : finite);
+    // (Both kinds of depth as one division, by what is the same everywhere: each place is asked for its distance.)
+    const float4 k = f > 1e6 || f <= n ? float4(n, 0.0, 1.0, 1e-9) : float4(n * f, n, f - n, 0.0);
+    return rz <= 0.0 ? 1e5 : k.x / (k.y + max(rz, k.w) * k.z);
 }
 float rzB(int2 q) { return rz_of(depthB.Load(int3(clamp(q, int2(0, 0), int2(rsz) - 1), 0)).x); }
 float2 mB(int2 q)
@@ -263,7 +263,7 @@ int2 around(int i) { return i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i -
     {
         const int i = ROWS[n];
         ds[i] = rzB(o + around(i));
-        if (ds[i] > bd)
+        [flatten] if (ds[i] > bd)
         {
             bd = ds[i];
             nearest = i;
@@ -282,7 +282,7 @@ int2 around(int i) { return i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i -
         {
             if (i > 8)
                 ds[i] = rzB(o + around(i));
-            if (max(ds[i], 0.0) < fd)
+            [flatten] if (max(ds[i], 0.0) < fd)
             {
                 fd = max(ds[i], 0.0);
                 farthest = i;
