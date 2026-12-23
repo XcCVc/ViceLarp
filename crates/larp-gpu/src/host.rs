@@ -17895,6 +17895,14 @@ impl HostList {
                         if let Some(Planned::Refresh(pieces)) = p.borrow().get(&(step as *const Step as usize)) {
                             for (source, a, b) in pieces {
                                 if let (Some(from), Some(to)) = (source.offset_in(*a as u64), shadow.offset_in(*a as u64)) {
+                                    // The source's title bytes, as in
+                                    // [`HostList::copy_on_card`]: where the
+                                    // flight that writes there has landed
+                                    // since the plan was made, nothing says
+                                    // any more that the title wrote there
+                                    // too ([`recheck_plan`]). What is still
+                                    // in the air is left as it is.
+                                    batch.add(source, *a, b - a, *ask);
                                     {
                                         let _phase = crate::vmcalls::enter(crate::vmcalls::Phase::Declare);
                                         shadow.closing(*a, b - a);

@@ -772,3 +772,12 @@ fn a_flight_that_lands_under_a_dropped_plan_is_read_whole() {
     let name = "a_flight_that_lands_under_a_dropped_plan_is_read_whole";
     read_through_another_copy(name, 1, "taken off the card's plan 1 times");
 }
+
+/// The flight lands before the plan is looked through again: the card's copy stays on the plan, and
+/// the copy it reads has the title's word by then.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_flight_that_lands_under_the_plan_leaves_no_title_bytes_behind() {
+    let name = "a_flight_that_lands_under_the_plan_leaves_no_title_bytes_behind";
+    read_through_another_copy(name, 0, "taken off the card's plan 0 times");
+}
