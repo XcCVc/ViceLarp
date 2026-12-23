@@ -1,4 +1,4 @@
-$want = '6a25c97c8f2a0c479ea2409a38f6d1b8542d6842'; $from = '5bcbc7894b9951249ab42456518a772dcec5c2e7'
+$want = 'df9a79dadcb4c613e7285d3d195b2d70d8bb4405'; $from = '320c545ee14e09433b1f5bae67314a343b10a5a6'
 # The launcher of one build, left alone: it has to become the next one by itself.
 $ErrorActionPreference = 'Continue'
 $out = 'C:\out'; New-Item -ItemType Directory -Force $out | Out-Null
@@ -18,7 +18,7 @@ Set-Content C:\Larp\game\game_scarlett_master.exe 'not a game'; Set-Content C:\L
 Set-Content C:\Larp\data\1A2B3C4D\saves\slots\a.sav 'made up'
 Set-Content C:\Larp\data\1A2B3C4D\settings.ini "[picture]`nreflex = on"
 Set-Content C:\Larp\cache\made-up\pipelines.bin 'made up shaders'; Set-Content C:\Larp\mods\Mine\mine.txt 'my own mod'
-$ini = (Get-Content .github\winsmoke.ini) -replace '^whats_new_seen=.*', 'whats_new_seen=2026-12-23.7' -replace '^github_updates=.*', "github_updates=check`r`nupdate_channel=beta"
+$ini = (Get-Content .github\winsmoke.ini) -replace '^whats_new_seen=.*', 'whats_new_seen=2026-12-24.1' -replace '^github_updates=.*', "github_updates=check`r`nupdate_channel=beta"
 Set-Content C:\Larp\launcher.ini $ini
 Set-Content C:\Larp\game-dir.txt 'C:\Larp\game'
 $mine = 'C:\Larp\data\1A2B3C4D\saves\slots\a.sav', 'C:\Larp\data\1A2B3C4D\settings.ini', 'C:\Larp\cache\made-up\pipelines.bin', 'C:\Larp\mods\Mine\mine.txt', 'C:\Larp\game\game_scarlett_master.exe'
