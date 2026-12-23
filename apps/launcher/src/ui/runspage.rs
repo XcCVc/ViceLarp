@@ -307,7 +307,7 @@ impl App {
         let items = advice::advise_on(latest, other.map(|(_, r)| r), found.map(|f| &f.times), self.refresh_hz);
         let items = crate::buildwatch::told(items, kept, &self.settings.mod_runs);
         let read = crate::freezes::cached_all(&self.paths.logs());
-        let items = crate::freezes::told(items, stuttermap::slows_of(&read, kept, latest), latest.timing_run());
+        let items = stuttermap::told(items, &read, kept, latest);
         let settings = &self.settings;
         let mut picked = None;
         card_with(

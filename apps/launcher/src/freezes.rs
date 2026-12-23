@@ -128,8 +128,7 @@ pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool) -> Vec<Advice> 
         return items;
     };
     let cause = classify(&slow.mean).cause;
-    let to_time = matches!(cause, Cause::GpuWait | Cause::LayerCpu | Cause::LayerLock | Cause::UnknownCpu | Cause::Unknown);
-    let (next, apply) = match (to_time, timed) {
+    let (next, apply) = match (to_time(cause), timed) {
         (true, false) => (
             "Play that part again, timed, then Tools, Help, Make a report.",
             Some(Apply::CardTimes(true)),
@@ -142,6 +141,39 @@ pub fn told(mut items: Vec<Advice>, slows: &[Slow], timed: bool) -> Vec<Advice> 
     let title = format!("The frame rate sank to {:.0} fps and stayed there", slow.fps());
     let why = format!("{} {next}", slow_why(cause));
     items.insert(0, Advice { tone: Tone::Try, title, why, apply });
+    items
+}
+
+/// Whether knowing `cause` leaves the question open what the time went to,
+/// so that a timed run says more.
+fn to_time(cause: Cause) -> bool {
+    matches!(cause, Cause::GpuWait | Cause::LayerCpu | Cause::LayerLock | Cause::UnknownCpu | Cause::Unknown)
+}
+
+/// The fewest hitches in the world a main cause is said of.
+const NAMED_LEAST: usize = 10;
+
+/// What to try next (`items`) with the run's long frames named where the
+/// recorder already knows them: a cause with something to do ([`to_time`]
+/// is not) that took half or more of the time the hitches of the world
+/// (`marks`) took stands in for the line that would time a run to find it.
+pub fn named(mut items: Vec<Advice>, marks: &[Mark]) -> Vec<Advice> {
+    let Some(line) = items.iter_mut().find(|i| i.tone == Tone::Try && i.apply == Some(Apply::CardTimes(true))) else {
+        return items;
+    };
+    let world = || marks.iter().filter(|m| m.world);
+    let time = |cause: Option<Cause>| world().filter(|m| cause.is_none_or(|c| c == m.cause)).map(|m| u64::from(m.us)).sum::<u64>();
+    let (of, all) = (world().count(), time(None));
+    let main = Cause::ALL.into_iter().filter(|&c| !to_time(c)).find(|&c| time(Some(c)) * 2 >= all);
+    if let Some(cause) = main.filter(|_| of >= NAMED_LEAST) {
+        let n = world().filter(|m| m.cause == cause).count();
+        *line = Advice {
+            tone: Tone::Try,
+            title: format!("Most of the stutter was {}", advice(cause).0),
+            why: format!("{n} of {of} stutters, {} of {}. {}", long(time(Some(cause))), long(all), to_do(cause)),
+            apply: None,
+        };
+    }
     items
 }
 
@@ -541,6 +573,35 @@ mod tests {
         assert_eq!(out.len(), 3, "the other lines but the calm one stay");
         // No bad stretch: the lines as they were.
         assert_eq!(told(given(), &[slow(60, 5, 66_600, 12_500, &[])], false), given());
+    }
+
+    #[test]
+    fn stutters_with_a_known_cause_are_named_and_not_timed_again() {
+        let timing = || Advice { tone: Tone::Try, title: "Time it".into(), why: String::new(), apply: Some(Apply::CardTimes(true)) };
+        let calm = || Advice { tone: Tone::Note, title: "A line".into(), why: String::new(), apply: None };
+        let given = || vec![timing(), calm()];
+        let marks = |cause, n: u64, us, world| (0..n).map(move |i| Mark { at_ms: i * 1000, us, cause, world }).collect::<Vec<_>>();
+        // 30 stutters of new shaders, 5 the card's: the shaders are said, with what to do and no timing.
+        let run = [marks(Cause::ShaderCompile, 30, 80_000, true), marks(Cause::GpuWait, 5, 60_000, true)].concat();
+        let out = named(given(), &run);
+        assert_eq!(out.len(), 2);
+        assert_eq!(out[0].title, "Most of the stutter was shader compiling");
+        assert_eq!(out[0].why, format!("30 of 35 stutters, 2.4 s of 2.7 s. {}", to_do(Cause::ShaderCompile)));
+        assert_eq!((out[0].tone, out[0].apply, out[1].clone()), (Tone::Try, None, calm()));
+        // The card's or our own: timing a run is what tells more.
+        for cause in [Cause::GpuWait, Cause::LayerCpu, Cause::LayerLock, Cause::UnknownCpu, Cause::Unknown] {
+            assert_eq!(named(given(), &marks(cause, 30, 80_000, true)), given());
+        }
+        // By the time lost, not by how many: 10 long ones over 20 short.
+        let run = [marks(Cause::Streaming, 10, 300_000, true), marks(Cause::GpuWait, 20, 60_000, true)].concat();
+        assert_eq!(named(given(), &run)[0].title, "Most of the stutter was streaming textures");
+        // No cause has half; too few to say; at the loads only.
+        let run = [marks(Cause::Streaming, 10, 80_000, true), marks(Cause::GpuWait, 12, 80_000, true)].concat();
+        assert_eq!(named(given(), &run), given());
+        assert_eq!(named(given(), &marks(Cause::Streaming, 9, 80_000, true)), given());
+        assert_eq!(named(given(), &marks(Cause::DiskRead, 30, 80_000, false)), given());
+        // Where no run was to be timed, nothing is put in.
+        assert_eq!(named(vec![calm()], &marks(Cause::Streaming, 30, 80_000, true)), vec![calm()]);
     }
 
     /// What the runtime writes is what the launcher reads: through the

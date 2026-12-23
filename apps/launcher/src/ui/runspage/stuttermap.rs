@@ -32,12 +32,21 @@ pub(super) fn run_of(written: u64, kept: &[Run]) -> Option<&Run> {
     kept.iter().rev().find(|r| written > 0 && r.ended > 0 && r.ended.abs_diff(written) <= 600)
 }
 
+/// The map read, where it is of `run`.
+fn of_run<'a>(read: &'a freezes::Read, kept: &[Run], run: &Run) -> Option<&'a Map> {
+    read.map.as_ref().filter(|m| run_of(m.written, kept).is_some_and(|r| (r.number, r.ended) == (run.number, run.ended)))
+}
+
 /// The slow stretches of `run`, where the file read is of it.
 pub(super) fn slows_of<'a>(read: &'a freezes::Read, kept: &[Run], run: &Run) -> &'a [larp_core::hitches::Slow] {
-    read.map
-        .as_ref()
-        .filter(|m| run_of(m.written, kept).is_some_and(|r| (r.number, r.ended) == (run.number, run.ended)))
-        .map_or(&[], |m| &m.slows)
+    of_run(read, kept, run).map_or(&[], |m| &m.slows)
+}
+
+/// What to try next after `run` (`items`) with what the recorder saw of it:
+/// its stutters' main cause, then its worst slow stretch, first.
+pub(super) fn told(items: Vec<advice::Advice>, read: &freezes::Read, kept: &[Run], run: &Run) -> Vec<advice::Advice> {
+    let marks = of_run(read, kept, run).map_or(&[][..], |m| &m.marks);
+    freezes::told(freezes::named(items, marks), slows_of(read, kept, run), run.timing_run())
 }
 
 /// What the tooltip of `m` says.
@@ -312,6 +321,10 @@ mod tests {
         assert!(slows_of(&read, &runs, &runs[0]).is_empty(), "an earlier run");
         assert!(slows_of(&read, &runs[..1], &runs[0]).is_empty(), "a file of no run kept");
         assert!(slows_of(&freezes::Read::default(), &runs, &runs[1]).is_empty());
+        // Nor is anything else of another run's file.
+        let timing = || vec![advice::Advice { tone: advice::Tone::Try, title: "Time it".into(), why: String::new(), apply: Some(Apply::CardTimes(true)) }];
+        assert_eq!(told(timing(), &read, &runs, &runs[0]), timing());
+        assert_ne!(told(timing(), &read, &runs, &runs[1]), timing());
     }
 
     #[test]
