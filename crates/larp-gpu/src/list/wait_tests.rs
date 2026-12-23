@@ -577,3 +577,24 @@ fn now_reports_the_current_value() {
     };
     assert_eq!(wait.now(), Some(word));
 }
+
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn the_titles_submissions_are_timed_by_stage() {
+    use crate::submitzones::{Place, timed};
+    let name = "the_titles_submissions_are_timed_by_stage";
+    crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_CARD_TIMES", "1")], || {
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        println!("D3D12 adapter: {}", adapter_name(host));
+        assert!(late(), "test requires deferred submissions");
+        let queue = queue(DIRECT);
+        let before = timed(Place::Execute);
+        submit(&queue, &list(DIRECT, false));
+        let after = timed(Place::Execute);
+        assert_eq!(after.0 - before.0, 1, "one call of the title's, one submission in the line");
+        assert!(after.1 > before.1, "the host's execute took no time");
+    });
+}

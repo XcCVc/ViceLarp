@@ -22,6 +22,8 @@ pub(crate) enum Place {
     // `Host::submit`, stage by stage.
     /// Waiting for the submission lock.
     Lock,
+    /// Where to cut the title's submission into groups (`crate::host::sendprep`).
+    Split,
     /// `plan_card_order`.
     Plan,
     /// `late_blocked` and the settle or wait it asks for.
@@ -47,7 +49,8 @@ pub(crate) enum Place {
     /// The host's `ExecuteCommandLists` of the lists, its `Signal`, the
     /// card clock's signal.
     Execute,
-    /// After the send: the ranges the flight declares, until the return.
+    /// After the send: the ranges the flight declares and its joining the
+    /// line, until the next group or the return.
     After,
     /// A submission that is waited for: from its execute to the return.
     Sync,
@@ -88,12 +91,12 @@ pub(crate) enum Kind {
 thread_local! {
     /// The zone of the stage this thread is in.
     static STAGE: RefCell<Option<Zone>> = const { RefCell::new(None) };
-    /// With `LARP_CARD_TIMES`: the stage of `Host::submit` this thread is
+    /// With `LARP_CARD_TIMES`: the stage of a submission this thread is
     /// in and when it began ([`STAGE_US`]).
     static TIMED: Cell<Option<(Place, std::time::Instant)>> = const { Cell::new(None) };
 }
 
-/// The stages of `Host::submit` up to [`Place::Sync`].
+/// The stages of a submission up to [`Place::Sync`].
 const STAGES: usize = Place::Sync as usize + 1;
 
 /// With `LARP_CARD_TIMES`: microseconds the submissions spent in each
@@ -170,10 +173,18 @@ fn time_to(next: Option<Place>) {
     }
 }
 
+/// How many submissions were timed since the last line, and microseconds of
+/// them in `place`.
+#[cfg(test)]
+pub(crate) fn timed(place: Place) -> (u64, u64) {
+    (TIMED_SUBMISSIONS.load(Ordering::Relaxed), STAGE_US[place as usize].load(Ordering::Relaxed))
+}
+
 /// The words of a stage in [`report`].
 fn stage_words(i: usize) -> &'static str {
     [
         "the submission lock",
+        "splitting it",
         "plan_card_order",
         "late_blocked",
         "sweep",
@@ -241,6 +252,7 @@ fn of(place: Place) -> Zone {
     }
     Zone::at(match place {
         Place::Lock => at!("submit: the submission lock"),
+        Place::Split => at!("submit: where to split it"),
         Place::Plan => at!("submit: plan_card_order"),
         Place::Blocked => at!("submit: late_blocked"),
         Place::Sweep => at!("submit: sweep"),
@@ -288,7 +300,8 @@ pub(crate) fn enter(place: Place) -> Opened {
     Opened { zone: Some(zone), outer, timed: false }
 }
 
-/// `Host::submit` until the guard goes: its first stage is the lock.
+/// A submission, the title's (`Host::send_late`) or one of the layer's own
+/// (`Host::submit`), until the guard goes: its first stage is the lock.
 pub(crate) fn submission() -> Opened {
     if crate::cardzones::times() {
         TIMED_SUBMISSIONS.fetch_add(1, Ordering::Relaxed);
@@ -321,7 +334,8 @@ impl Drop for Opened {
 
 /// The next stage of a submission (or the next part of a place).
 pub(crate) fn to(place: Place) {
-    if (place as usize) < STAGES && TIMED.with(|t| t.get().is_some()) {
+    // (A place that is no stage ends the stage before it and is not counted.)
+    if TIMED.with(|t| t.get().is_some()) {
         time_to(Some(place));
     }
     if !larp_tracy::ON {

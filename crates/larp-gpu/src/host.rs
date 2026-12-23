@@ -14407,8 +14407,12 @@ impl Host {
     /// queue to frame generation's midframe pacer here; that pacer is not
     /// in this fork, so the count `send` returns is not used.)
     fn send_late(&self, _queue: usize, send: impl FnOnce(&mut [u64; 2]) -> usize) {
+        let _zones = crate::submitzones::submission();
+        crate::submitzones::to(crate::submitzones::Place::Sweep);
         self.sweep(true);
+        crate::submitzones::to(crate::submitzones::Place::Lock);
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        crate::submitzones::to(crate::submitzones::Place::Split);
         send(&mut submitted);
     }
 
