@@ -1655,7 +1655,8 @@ fn the_mesh_emulation_changes_both_keys_only_while_it_is_on() {
     use larp_shader::emit::mesh_programs::{emulating, unordered};
     let base = base_inputs();
     let digests = || (settings_digest_from(&base.settings), build_digest(&base));
-    let (native, emulated) = (emulating(false, digests), emulating(true, digests));
+    // (Of a host with ordered views, whatever a device made before in this process lacks.)
+    let (native, emulated) = (emulating(false, digests), emulating(true, || unordered(false, digests)));
     assert_ne!(native.0, emulated.0);
     assert_ne!(native.1, emulated.1);
     assert_eq!(emulating(false, digests), native, "the emulation left nothing behind");
