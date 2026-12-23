@@ -295,12 +295,6 @@ pub use watch::{
     title_memory_view_again, title_memory_view_call, title_memory_view_cut, title_memory_view_short,
 };
 
-/// Whether the PC has memory to spare, as sampled every few seconds off the title's threads: more
-/// than 16 GB installed, and much of it free (`ahead::ram_plenty`).
-pub fn ram_plenty() -> bool {
-    ahead::ram_plenty()
-}
-
 #[cfg(windows)]
 pub fn host_is_uma() -> bool {
     host::is_uma_if_ready()
