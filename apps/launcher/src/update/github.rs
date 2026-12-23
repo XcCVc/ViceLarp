@@ -28,11 +28,17 @@ pub const REPO: &str = "XcCVc/ViceLarp-releases";
 /// there too).
 pub const FOLDER: &str = "updates";
 
-/// How long a check is good for: the launcher looks again at a start after.
+/// How long a check is good for: the launcher looks again at a start after
+/// (updating by itself, it looks at every start, and this often while open).
 pub const CHECK_EVERY_SECS: u64 = 3600;
 
-/// When the launcher looks (`Settings::github_updates`).
+/// A newer build is downloaded and put in by itself (`ui/updates/auto.rs`).
+pub const AUTO: &str = "auto";
+
+/// When the launcher looks, and what it does with a newer build
+/// (`Settings::github_updates`).
 pub const MODES: &[crate::config::Choice] = &[
+    (AUTO, "Update by itself"),
     ("download", "Check and download new builds"),
     ("check", "Check, and ask before downloading"),
     ("off", "Off: only zips I download"),

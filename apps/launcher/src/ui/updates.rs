@@ -6,9 +6,9 @@
 //!
 //! At every start, what an update left is cleaned up on a thread (and one a
 //! power cut stopped is undone first), and the zips are looked for once.
-//! GitHub is checked at a start when the last check is an hour old
-//! (`update::github`); a newer build there is downloaded into `updates\` by
-//! itself (or on a click, as the player chose), checked, and then offered
+//! GitHub is checked at a start (`update::github`); a newer build there is
+//! downloaded into `updates\`, checked, and put in by itself (`auto`), or
+//! only downloaded or said where the player chose that: then it is offered
 //! like any zip found.
 //! Another card can start an install of its own with [`App::start_update`]
 //! (it is its own confirmation) and read [`App::newer_update`].
@@ -34,6 +34,7 @@ use crate::run::Wake;
 use crate::update::github::{self, Release};
 use crate::update::{self, Candidate, Relation, Stamp};
 
+mod auto;
 mod repair;
 
 const COMBO_W: f32 = 270.0;
@@ -138,6 +139,10 @@ pub struct UpdatesView {
     /// whether its zip is here already.
     github_new: bool,
     fetching: Option<Fetching>,
+    /// Updating by itself (`auto`): when GitHub was last asked this start
+    /// (0: not yet), and when the window was last touched or busy.
+    auto_looked: u64,
+    touched: f64,
     /// The last download's failure.
     fetch_failed: Option<String>,
     /// An update a power cut stopped could not be all put back: no other
@@ -186,7 +191,8 @@ fn zip_line(c: &Candidate, relation: Relation) -> String {
 /// What a newer build on GitHub, not here yet, leads to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum OnNewer {
-    /// Downloaded into `updates\` (never installed without a click).
+    /// Downloaded into `updates\` (and put in by itself with "Update by
+    /// itself", `auto`; on a click otherwise).
     Download,
     /// Said, with where to get it.
     Say,
@@ -196,10 +202,10 @@ pub(super) enum OnNewer {
 /// [`OnNewer`] for the "New builds on GitHub" choice `mode`; `(asked,
 /// gets)`: a click looked (its answer is said), and that click was Check
 /// GitHub (it gets the build, as it always did, for Install); `skipped`:
-/// the player skipped this build. The check at the start only says so,
-/// unless the player chose to download by themselves.
+/// the player skipped this build. A check not asked for downloads it, or
+/// only says so where the player chose "check".
 pub(super) fn on_newer(mode: &str, (asked, gets): (bool, bool), skipped: bool) -> OnNewer {
-    if (gets && mode != "off") || (mode == "download" && (!skipped || asked)) {
+    if (gets && mode != "off") || (matches!(mode, github::AUTO | "download") && (!skipped || asked)) {
         OnNewer::Download
     } else if !skipped || asked {
         OnNewer::Say
@@ -251,7 +257,11 @@ impl App {
             _ => self.updates.updated = updated,
         }
         self.look_for_updates();
-        if self.settings.github_updates != "off" && github::due(self.settings.github_checked, fmt::now()) {
+        // Updating by itself, GitHub is asked at every start (`auto`).
+        if self.settings.github_updates != "off"
+            && !self.auto_updates()
+            && github::due(self.settings.github_checked, fmt::now())
+        {
             self.check_github(false);
         }
     }
@@ -333,6 +343,10 @@ impl App {
         if !u.github_new || u.look.is_none() || u.looking.is_some() {
             return;
         }
+        // By itself, nothing comes down while the game runs: after it.
+        if !u.check_asked && self.auto_updates() && self.autopilot_busy() {
+            return;
+        }
         self.updates.github_new = false;
         let asked = std::mem::take(&mut self.updates.check_asked);
         let gets = std::mem::take(&mut self.updates.check_gets);
@@ -351,7 +365,12 @@ impl App {
         let short = update::short(&release.build.commit).to_owned();
         let skipped = release.build.commit.eq_ignore_ascii_case(self.settings.update_skipped.trim());
         match relation {
-            Relation::Newer if self.have_zip(&release.build.commit) => {
+            // By itself it goes in from GitHub's own download only, so a zip
+            // of it elsewhere on this PC is not enough.
+            Relation::Newer
+                if self.have_download(&release)
+                    || (self.have_zip(&release.build.commit) && !(self.auto_updates() && !skipped)) =>
+            {
                 if asked {
                     self.toast(ctx, Icon::Check, GOOD, format!("{short} is on GitHub, and its zip is here already"));
                 }
@@ -431,13 +450,20 @@ impl App {
             self.updates.github = Some(answer);
             self.updates.github_new = true;
         }
+        let answered = self.updates.github_new;
         self.act_on_github(ctx);
+        // A zip that waited for GitHub's answer and does not go in by itself.
+        if answered && !self.updates.github_new && self.auto_updates() {
+            self.offer_update(ctx);
+        }
+        self.poll_auto_update(ctx);
         if let Some(f) = &self.updates.fetching {
             match f.done.take() {
                 Some(Ok(_)) => {
                     let short = update::short(&f.release.build.commit).to_owned();
                     self.updates.fetching = None;
-                    self.toast(ctx, Icon::Check, GOOD, format!("ViceLarp {short} downloaded and checked: ready to install"));
+                    let then = if self.auto_updates() { "it goes in by itself in a moment" } else { "ready to install" };
+                    self.toast(ctx, Icon::Check, GOOD, format!("ViceLarp {short} downloaded and checked: {then}"));
                     // Offered in the What's new card once the look finds it,
                     // unless the game or a prep is running.
                     if !self.autopilot_busy() {
@@ -454,6 +480,9 @@ impl App {
                     self.problems_failed_update("Not downloaded", &e);
                     self.toast(ctx, Icon::Cross, BAD, format!("Not downloaded: {e}"));
                     self.updates.fetch_failed = Some(e);
+                    if self.auto_updates() {
+                        self.offer_update(ctx);
+                    }
                 }
                 None => ctx.request_repaint_after(Duration::from_millis(250)),
             }
@@ -529,6 +558,13 @@ impl App {
     fn hand_over(&mut self, ctx: &egui::Context, installed: &update::Installed) {
         let short = update::short(&installed.build.commit).to_owned();
         self.keep_window();
+        // Gone back to an older build: the one left is not offered, nor put
+        // in by itself, again; the next one is.
+        if let Some(now) = update::running()
+            && update::relation(Some(&now), &installed.build.commit, installed.build.time) == Relation::Older
+        {
+            self.settings.update_skipped = now.commit;
+        }
         // Written now, not on a thread: the new launcher reads it at once.
         self.save_now();
         self.updates.handed_over = true;
@@ -621,6 +657,17 @@ impl App {
         ctx: &egui::Context,
         candidate: Candidate,
     ) -> Result<(), String> {
+        self.start_update_of(ctx, candidate, None)
+    }
+
+    /// [`Self::start_update`]; `sha`: the SHA-256 the zip must have, checked
+    /// before it is opened (an update by itself).
+    fn start_update_of(
+        &mut self,
+        ctx: &egui::Context,
+        candidate: Candidate,
+        sha: Option<String>,
+    ) -> Result<(), String> {
         if let Some(why) = self.update_blocked() {
             return Err(why.to_owned());
         }
@@ -634,6 +681,9 @@ impl App {
             Arc::clone(&progress),
         );
         let done = Pending::spawn("update-install", self.wake.clone(), move || {
+            if let Some(sha) = sha {
+                update::is_release(&zip, &sha)?;
+            }
             update::install(&zip, &root, &p)
         })
         .ok_or_else(|| "The update could not be started.".to_owned())?;
@@ -769,7 +819,6 @@ impl App {
         // with "Show advanced options", or by themselves when set.
         let all = self.settings.prefs.all_options;
         let zips = super::less::shown(&ctx, &["Go back"], self.build_slower(), all);
-        let builds = super::less::shown(&ctx, &["New builds on GitHub"], self.settings.github_updates != "check", all);
         let repair = super::less::shown(&ctx, &["Repair install"], self.repair_started(), all);
         card_with(
             ui,
@@ -915,18 +964,16 @@ impl App {
                     }
                 });
                 self.build_channel_row(ui, COMBO_W);
-                if builds {
-                    setting(
-                        ui,
-                        "New builds on GitHub",
-                        "Checked at start. Nothing is installed without a click.",
-                        |ui| {
-                            combo(ui, "github_updates", &mut self.settings.github_updates, github::MODES, COMBO_W);
-                        },
-                    );
-                    if self.settings.github_updates == "download" {
-                        warn_line(ui, DOWNLOADS_ALONE);
-                    }
+                setting(
+                    ui,
+                    "New builds on GitHub",
+                    "Never while you play. Saves and settings stay.",
+                    |ui| {
+                        combo(ui, "github_updates", &mut self.settings.github_updates, github::MODES, COMBO_W);
+                    },
+                );
+                if self.settings.github_updates == "download" {
+                    warn_line(ui, DOWNLOADS_ALONE);
                 }
                 if repair {
                     divider(ui);
@@ -1134,7 +1181,6 @@ impl App {
         // "Show advanced options", or by itself when set.
         let all = self.settings.prefs.all_options;
         let zips = super::less::shown(&ctx, &["Go back"], self.build_slower(), all);
-        let builds = super::less::shown(&ctx, &["New builds on GitHub"], self.settings.github_updates != "check", all);
         let repair = super::less::shown(&ctx, &["Repair install"], self.repair_started(), all);
         let mut act: Option<UpdateAct> = None;
         super::glass::play::land(ui, "Updates");
@@ -1318,19 +1364,17 @@ impl App {
                 }
                 divider(ui);
                 self.build_channel_row(ui, GLASS_COMBO_W);
-                if builds {
-                    divider(ui);
-                    setting(
-                        ui,
-                        "New builds on GitHub",
-                        "Checked at start. Nothing is installed without a click.",
-                        |ui| {
-                            combo(ui, "github_updates", &mut self.settings.github_updates, github::MODES, GLASS_COMBO_W);
-                        },
-                    );
-                    if self.settings.github_updates == "download" {
-                        warn_line(ui, DOWNLOADS_ALONE);
-                    }
+                divider(ui);
+                setting(
+                    ui,
+                    "New builds on GitHub",
+                    "Never while you play. Saves and settings stay.",
+                    |ui| {
+                        combo(ui, "github_updates", &mut self.settings.github_updates, github::MODES, GLASS_COMBO_W);
+                    },
+                );
+                if self.settings.github_updates == "download" {
+                    warn_line(ui, DOWNLOADS_ALONE);
                 }
                 if repair {
                     divider(ui);
@@ -1466,7 +1510,12 @@ mod why_tests {
     fn a_newer_build_is_downloaded_only_on_a_click_or_where_the_player_chose_it() {
         use super::{OnNewer, on_newer};
         let (start, check, channel) = ((false, false), (true, true), (true, false));
-        // The check at the start only says so (the default: check and tell).
+        // Updating by itself (the default): it comes down, but for one the
+        // player skipped or went back from.
+        assert_eq!(on_newer("auto", start, false), OnNewer::Download);
+        assert_eq!(on_newer("auto", start, true), OnNewer::Quiet);
+        assert_eq!(on_newer("auto", check, true), OnNewer::Download, "skipped, but asked");
+        // Check and ask: the check at the start only says so.
         assert_eq!(on_newer("check", start, false), OnNewer::Say);
         assert_eq!(on_newer("check", start, true), OnNewer::Quiet, "a skipped build");
         // A Check GitHub click gets it, as before, for Install.

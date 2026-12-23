@@ -102,6 +102,11 @@ impl WhatsNewView {
         self.problem = Some(why);
     }
 
+    /// A card is up.
+    pub(super) fn open_now(&self) -> bool {
+        self.content.is_some()
+    }
+
     /// A newer zip came since the first look (GitHub's): the next look's
     /// newest is offered again.
     pub fn offer_again(&mut self) {
@@ -138,8 +143,13 @@ impl App {
         if self.whatsnew.offered {
             return;
         }
+        let found = self.newer_update();
+        // One that goes in by itself is not asked about.
+        if found.as_ref().is_some_and(|c| self.auto_takes(c)) {
+            return;
+        }
         self.whatsnew.offered = true;
-        let Some(candidate) = self.newer_update() else {
+        let Some(candidate) = found else {
             return;
         };
         let ours = whatsnew::parse(whatsnew::BUILT_IN);

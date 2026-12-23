@@ -102,6 +102,8 @@ pub enum Error {
     Incomplete(String),
     /// The Larp folder could not be written before the swap.
     Disk(String),
+    /// Not the zip GitHub names for this build (an update by itself).
+    NotTheRelease,
     /// A file could not be replaced: which, why, and whether every file was
     /// put back.
     Swap {
@@ -129,6 +131,10 @@ impl std::fmt::Display for Error {
                 write!(f, "{why}. Nothing was changed; download the zip again.")
             }
             Error::Incomplete(why) | Error::Disk(why) => write!(f, "{why}. Nothing was changed."),
+            Error::NotTheRelease => f.write_str(
+                "The downloaded zip is not the one GitHub names for this build. Nothing was changed; \
+                 Check GitHub downloads it again.",
+            ),
             Error::Swap {
                 file,
                 why,
@@ -976,6 +982,26 @@ pub fn install(zip_path: &Path, root: &Path, progress: &Progress) -> Result<Inst
     let staged = package.stage(root, progress)?;
     drop(package);
     swap(staged, progress)
+}
+
+/// Whether the file at `zip_path` has the SHA-256 `sha` (64 hex digits):
+/// before an update by itself, which no one looks at first.
+pub fn is_release(zip_path: &Path, sha: &str) -> Result<(), Error> {
+    use std::io::Read as _;
+    let want = sha256::parse_hex(sha.trim()).ok_or(Error::NotTheRelease)?;
+    let unread = |e: std::io::Error| Error::Unreadable(e.to_string());
+    let mut file = fs::File::open(zip_path).map_err(unread)?;
+    let mut hash = Sha256::default();
+    let mut piece = vec![0u8; 1 << 16];
+    loop {
+        match file.read(&mut piece) {
+            Ok(0) => break,
+            Ok(n) => hash.update(&piece[..n]),
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(e) => return Err(unread(e)),
+        }
+    }
+    if hash.finish() == want { Ok(()) } else { Err(Error::NotTheRelease) }
 }
 
 /// Starts the launcher at `root` again, told it was just updated.

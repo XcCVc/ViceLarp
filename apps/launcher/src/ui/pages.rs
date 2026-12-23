@@ -2643,15 +2643,16 @@ mod op_tests {
 
     /// Updates: this build, the zip found with Install and Look again, On
     /// GitHub with Check GitHub, and the build channel are always there
-    /// (Check GitHub, then Install, is how you update). Choose a zip…, Go
-    /// back, New builds on GitHub and Repair install come with "Show
+    /// (Check GitHub, then Install, is how you update), and so is New builds
+    /// on GitHub: it acts by itself, so its switch is in sight. Choose a
+    /// zip…, Go back and Repair install come with "Show
     /// advanced options", or by themselves when set or under way.
     #[test]
     fn updates_keep_check_and_install_in_sight() {
         let src = include_str!("updates.rs");
         for look in ["fn updates_card(", "fn glass_updates_card("] {
             let card = body(src, look);
-            for always in ["\"Check GitHub\"", "\"Install update…\"", "\"Look again\"", "self.build_channel_row(ui"] {
+            for always in ["\"Check GitHub\"", "\"Install update…\"", "\"Look again\"", "self.build_channel_row(ui", "\"New builds on GitHub\","] {
                 assert!(card.contains(always), "{look} {always}");
             }
             // "Go back" is there by itself when your own runs say this
@@ -2659,9 +2660,6 @@ mod op_tests {
             assert_eq!(gate(card, "Go back"), ", self.build_slower(), all);", "{look}");
             let flat = card.split_whitespace().collect::<Vec<_>>().join(" ");
             assert!(flat.contains("if zips && button(ui, None, \"Choose a zip…\""), "{look}");
-            assert_eq!(gate(card, "New builds on GitHub"), ", self.settings.github_updates != \"check\", all);", "{look}");
-            let (if_builds, row) = (card.find("if builds {"), card.find("\"New builds on GitHub\","));
-            assert!(if_builds.is_some() && if_builds < row, "{look}");
             assert_eq!(gate(card, "Repair install"), ", self.repair_started(), all);", "{look}");
             let (if_repair, rows) = (card.find("if repair {"), card.find("self.repair_rows("));
             assert!(if_repair.is_some() && if_repair < rows, "{look}");

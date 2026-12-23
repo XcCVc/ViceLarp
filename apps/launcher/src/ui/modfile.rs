@@ -75,6 +75,11 @@ fn why_not(playing: bool, installing: bool, strong: bool, sure: bool) -> Option<
 }
 
 impl FileView {
+    /// A file is looked at, asked about or put in.
+    pub(super) fn open_now(&self) -> bool {
+        !matches!(self.flow, Flow::Idle)
+    }
+
     /// A file is going in.
     pub(super) fn installing(&self) -> bool {
         matches!(self.flow, Flow::Installing { .. })

@@ -322,12 +322,16 @@ pub struct Settings {
     /// The commit of a newer ViceLarp zip the player chose to skip: not
     /// offered again (`App::newer_update`). Empty: none skipped.
     pub update_skipped: String,
-    /// New builds on GitHub (`crate::update::github::MODES`): `check` (the
-    /// default: checked at a start once an hour at most and said; Check
-    /// GitHub or Download gets it), `download` (a newer one also
-    /// downloaded by itself into `updates\`) or `off`. Nothing is
-    /// installed without a click.
+    /// New builds on GitHub (`crate::update::github::MODES`): `auto` (the
+    /// default: a newer one is downloaded and put in by itself, never while
+    /// the game runs, `ui/updates/auto.rs`), `download` (put in on a
+    /// click), `check` (only said) or `off`. Kept as `update_mode`; a file
+    /// from before that is `auto`, or `off` where it was off
+    /// ([`update_mode`]).
     pub github_updates: String,
+    /// The commit an update by itself was last tried with, written before
+    /// the try: each build is tried once.
+    pub update_auto_tried: String,
     /// Which builds come from GitHub (`crate::update::github::CHANNELS`):
     /// `stable` (the default) or `beta` (the `beta/` folder's too, when it
     /// is newer). Written only when not `stable`.
@@ -417,21 +421,18 @@ pub struct Settings {
     pub safe_mode_refused: bool,
 }
 
-/// The round of defaults where nothing acts by itself: every launcher.ini
-/// this build writes says it (`asks_first=1`).
+/// The round of defaults where nothing acts by itself but updates: every
+/// launcher.ini this build writes says it (`asks_first=1`).
 pub const ASKS_FIRST: u32 = 1;
 
 /// A switch an older `launcher.ini` had on that acts without a click,
-/// turned off once as the file is read. Those files wrote these three on
+/// turned off once as the file is read. Those files wrote these on
 /// every save, so the player's choice cannot be told from the old default;
 /// the notice offers each back with one click.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SwitchedOff {
     /// Preparing the shaders while the PC is idle (`prep_when_away`).
     PrepWhenAway,
-    /// New builds downloaded by themselves (`github_updates=download`,
-    /// now `check`: said, and downloaded on a click).
-    UpdateDownloads,
     /// The Discord status with no application ID: it never sent anything.
     DiscordStatus,
     /// Autopilot, whose notices after each run had no switch: it starts off
@@ -444,7 +445,6 @@ impl SwitchedOff {
     pub fn title(self) -> &'static str {
         match self {
             Self::PrepWhenAway => "Prepare shaders while I'm away",
-            Self::UpdateDownloads => "Download new builds by themselves",
             Self::DiscordStatus => "Discord status",
             Self::Autopilot => "Autopilot",
         }
@@ -454,7 +454,6 @@ impl SwitchedOff {
     pub fn about(self) -> &'static str {
         match self {
             Self::PrepWhenAway => "A full shader build when the PC is idle after an update.",
-            Self::UpdateDownloads => "Updates are now checked and said; you click to get one.",
             Self::DiscordStatus => "It needs your own app ID, which was not set.",
             Self::Autopilot => "Offers one fix after a crash or a slow run.",
         }
@@ -463,7 +462,6 @@ impl SwitchedOff {
     pub fn is_on(self, s: &Settings) -> bool {
         match self {
             Self::PrepWhenAway => s.prep_when_away,
-            Self::UpdateDownloads => s.github_updates == "download",
             Self::DiscordStatus => s.discord_status,
             Self::Autopilot => s.autopilot,
         }
@@ -482,9 +480,6 @@ impl SwitchedOff {
     fn set(self, s: &mut Settings, on: bool) {
         match self {
             Self::PrepWhenAway => s.prep_when_away = on,
-            Self::UpdateDownloads => {
-                s.github_updates = if on { "download" } else { "check" }.into();
-            }
             Self::DiscordStatus => s.discord_status = on,
             Self::Autopilot => {
                 s.autopilot = on;
@@ -560,7 +555,8 @@ impl Default for Settings {
             cap_fill: String::new(),
             live_as_env: false,
             update_skipped: String::new(),
-            github_updates: "check".into(),
+            github_updates: crate::update::github::AUTO.into(),
+            update_auto_tried: String::new(),
             update_channel: "stable".into(),
             github_checked: 0,
             mods_checked: 0,
@@ -670,6 +666,18 @@ fn pick(choices: &[Choice], v: &str) -> Option<String> {
     choices.iter().any(|c| c.0 == v).then(|| v.to_owned())
 }
 
+/// What new builds on GitHub lead to (`update::github::MODES`), from the
+/// file's `update_mode` and the `github_updates` older launchers wrote on
+/// every save, where a choice cannot be told from their default: such a file
+/// updates by itself from now on. Off stays off, whichever of the two says it.
+fn update_mode(mode: &str, older: &str) -> &'static str {
+    use crate::update::github::{AUTO, MODES};
+    if older == "off" {
+        return "off";
+    }
+    MODES.iter().find(|m| m.0 == mode).map_or(AUTO, |m| m.0)
+}
+
 /// Every key [`Settings::parse`] reads: any other `key=value` line is kept
 /// as it was ([`Settings::unknown`]). The text style's keys
 /// (`larp_core::uifont::KEYS`) and the FSR pre-check's
@@ -749,7 +757,9 @@ const KNOWN_KEYS: &[&str] = &[
     "sessions",
     "skip_intro",
     "tally_since",
+    "update_auto_tried",
     "update_channel",
+    "update_mode",
     "update_skipped",
     "upscaler",
     "upscaler_scale",
@@ -795,6 +805,7 @@ impl Settings {
         self.prep_failed = now.prep_failed.clone();
         self.prep_failed_why = now.prep_failed_why.clone();
         self.update_skipped = now.update_skipped.clone();
+        self.update_auto_tried = now.update_auto_tried.clone();
         self.github_checked = now.github_checked;
         self.mods_checked = now.mods_checked;
         self.saves_searched = now.saves_searched;
@@ -833,6 +844,7 @@ impl Settings {
         // The time of the last history line read, for a line after it that
         // has none of its own.
         let mut history_at = 0;
+        let (mut mode, mut older_mode) = (String::new(), String::new());
         // A file without the key is from before [`ASKS_FIRST`].
         s.asks_first = 0;
         for line in text.lines() {
@@ -936,7 +948,9 @@ impl Settings {
                 "screen_fit" => s.screen_fit = value.to_owned(),
                 "cap_fill" => s.cap_fill = value.to_owned(),
                 "update_skipped" => s.update_skipped = value.to_owned(),
-                "github_updates" => choice(&mut s.github_updates, crate::update::github::MODES),
+                "github_updates" => older_mode = value.to_owned(),
+                "update_mode" => mode = value.to_owned(),
+                "update_auto_tried" => s.update_auto_tried = value.to_owned(),
                 "update_channel" => choice(&mut s.update_channel, crate::update::github::CHANNELS),
                 "github_checked" => s.github_checked = value.parse().unwrap_or(0),
                 "mods_checked" => s.mods_checked = value.parse().unwrap_or(0),
@@ -1004,6 +1018,7 @@ impl Settings {
                 _ => {}
             }
         }
+        s.github_updates = update_mode(&mode, &older_mode).to_owned();
         s.extra_env = extra.join("\n");
         s.text = larp_core::uifont::Choice::from_values(|key| {
             text_kept.iter().rev().find(|(k, _)| k == key).map(|(_, v)| v.clone())
@@ -1044,7 +1059,7 @@ impl Settings {
     }
 
     /// An older file read ([`ASKS_FIRST`]): what acted by itself is turned
-    /// off, once, and said. The three switches it wrote on every save could
+    /// off, once, and said. The switches it wrote on every save could
     /// be the old default as well as a choice; the choices it wrote only
     /// when made (`autopilot_apply`, the power plan, the profile, preparing
     /// before Play) are the player's and stay. Autopilot, which had no
@@ -1054,10 +1069,6 @@ impl Settings {
         if self.prep_when_away {
             self.prep_when_away = false;
             off.push(SwitchedOff::PrepWhenAway);
-        }
-        if self.github_updates == "download" {
-            self.github_updates = "check".into();
-            off.push(SwitchedOff::UpdateDownloads);
         }
         if self.discord_status && self.discord_app_id.trim().is_empty() {
             self.discord_status = false;
@@ -1175,7 +1186,12 @@ impl Settings {
         if !self.update_skipped.is_empty() {
             put("update_skipped", &one_line(&self.update_skipped));
         }
-        put("github_updates", &self.github_updates);
+        put("update_mode", &self.github_updates);
+        // For a launcher from before `update_mode`, after going back to it.
+        put("github_updates", if self.github_updates == crate::update::github::AUTO { "check" } else { &self.github_updates });
+        if !self.update_auto_tried.is_empty() {
+            put("update_auto_tried", &one_line(&self.update_auto_tried));
+        }
         put("autopilot", flag(self.autopilot));
         if self.update_channel != "stable" {
             put("update_channel", &self.update_channel);
@@ -2922,16 +2938,16 @@ mod tests {
     }
 
     /// An older `launcher.ini`, as every launcher before the change wrote
-    /// it: the three switches that acted by themselves on, always written.
+    /// it: the switches that acted by themselves on, always written.
     const OLDER: &str = "[launcher]\ngame_dir=D:\\Game\nhdr=1\ndiscord_status=1\ndiscord_app_id=\n\
                          prep_before_play=1\nprep_when_away=1\npower_plan=high\nperf_profile=high-fps\n\
                          github_updates=download\n[stats]\nsessions=12\n";
 
     #[test]
-    fn nothing_acts_by_itself_by_default() {
+    fn nothing_but_updates_acts_by_itself_by_default() {
         let d = Settings::default();
         assert!(!d.prep_when_away, "prepare while away");
-        assert_eq!(d.github_updates, "check", "updates: check and tell");
+        assert_eq!(d.github_updates, "auto", "updates are the one thing that does");
         assert!(!d.discord_status, "Discord status");
         assert!(!d.autopilot && !d.autopilot_apply, "Autopilot");
         assert_eq!(d.asks_first, ASKS_FIRST);
@@ -2949,12 +2965,12 @@ mod tests {
     fn an_older_file_has_what_acted_by_itself_turned_off_once() {
         let s = Settings::parse(OLDER);
         assert!(!s.prep_when_away);
-        assert_eq!(s.github_updates, "check");
+        assert_eq!(s.github_updates, "auto", "updates act by themselves");
         assert!(!s.discord_status);
         assert!(!s.autopilot, "Autopilot's notices had no switch: it starts off");
         assert_eq!(
             s.migrated,
-            [SwitchedOff::PrepWhenAway, SwitchedOff::UpdateDownloads, SwitchedOff::DiscordStatus, SwitchedOff::Autopilot]
+            [SwitchedOff::PrepWhenAway, SwitchedOff::DiscordStatus, SwitchedOff::Autopilot]
         );
         // Autopilot's notices stopping is said by itself too, and once.
         let quiet = Settings::parse("[launcher]\ngithub_updates=check\n[stats]\nsessions=3\n");
@@ -2987,7 +3003,7 @@ mod tests {
         // first save writes the change (and an older launcher sees it).
         let mut s = Settings::parse(OLDER);
         let (held, said) = s.as_read();
-        assert_eq!(said.len(), 4, "{said:?}");
+        assert_eq!(said.len(), 3, "{said:?}");
         assert!(s.migrated.is_empty(), "said once, not kept");
         assert_eq!(held.asks_first, 0);
         assert_ne!(held, s, "a change to write");
@@ -3003,7 +3019,6 @@ mod tests {
         let marked = format!("asks_first=1\nautopilot=1\n{OLDER}");
         let s = Settings::parse(&marked);
         assert!(s.prep_when_away && s.discord_status && s.autopilot);
-        assert_eq!(s.github_updates, "download");
         assert!(s.migrated.is_empty());
         // A newer launcher's later round is kept as it is.
         let newer = Settings::parse(&format!("asks_first=7\n{OLDER}"));
@@ -3030,10 +3045,38 @@ mod tests {
         let s = Settings::parse(&OLDER.replace("discord_app_id=", "discord_app_id=123456789012345678"));
         assert!(s.discord_status);
         assert!(!s.migrated.contains(&SwitchedOff::DiscordStatus));
-        // Updates already set to check or off by the player: nothing said.
-        let s = Settings::parse(&OLDER.replace("github_updates=download", "github_updates=off"));
-        assert_eq!(s.github_updates, "off");
-        assert!(!s.migrated.contains(&SwitchedOff::UpdateDownloads));
+    }
+
+    #[test]
+    fn everyone_updates_by_itself_from_now_on_but_who_turned_it_off() {
+        let mode = |text: &str| Settings::parse(text).github_updates;
+        // An older file, whose choice cannot be told from the old default.
+        for older in ["check", "download", "anything", ""] {
+            assert_eq!(mode(&format!("asks_first=1\ngithub_updates={older}\n")), "auto", "{older}");
+        }
+        assert_eq!(mode("asks_first=1\n"), "auto");
+        assert_eq!(mode("asks_first=1\ngithub_updates=off\n"), "off");
+        // Chosen in this launcher: kept as chosen.
+        for chosen in ["auto", "download", "check", "off"] {
+            let s = Settings { github_updates: chosen.into(), ..Settings::default() };
+            assert_eq!(mode(&s.to_ini()), chosen);
+        }
+        // What a launcher from before it reads: its own words only.
+        let text = Settings::default().to_ini();
+        assert!(text.contains("\nupdate_mode=auto\n") && text.contains("\ngithub_updates=check\n"), "{text}");
+        // Gone back to one, turned off there, and forward again: off.
+        assert_eq!(mode("update_mode=auto\ngithub_updates=off\n"), "off");
+        assert_eq!(mode("update_mode=auto\ngithub_updates=download\n"), "auto");
+    }
+
+    #[test]
+    fn the_build_tried_by_itself_is_kept_and_a_settings_backup_does_not_forget_it() {
+        assert!(Settings::default().update_auto_tried.is_empty());
+        let s = Settings { update_auto_tried: "5e6f7a8b00000000000000000000000000000000".into(), ..Settings::default() };
+        assert_eq!(Settings::parse(&s.to_ini()), s);
+        let mut back = Settings::default();
+        back.keep_records_of(&s);
+        assert_eq!(back.update_auto_tried, s.update_auto_tried);
     }
 
     #[test]
@@ -3046,13 +3089,11 @@ mod tests {
             assert!(off.is_on(&s), "{off:?}");
         }
         assert!(s.prep_when_away && s.discord_status);
-        assert_eq!(s.github_updates, "download");
         // And off again: the same values as after the change.
         for off in s.migrated.clone() {
             off.turn_off(&mut s);
             assert!(!off.is_on(&s), "{off:?}");
         }
-        assert_eq!(s.github_updates, "check");
     }
 
     #[test]

@@ -1228,3 +1228,21 @@ fn an_update_without_room_on_the_drive_is_refused_before_a_file_is_written() {
     // As the install reports it.
     assert!(super::Error::Disk(refused).to_string().ends_with("make room, then try again. Nothing was changed."));
 }
+
+/// An update by itself installs only the very file GitHub names.
+#[test]
+fn only_the_file_github_names_is_the_release() {
+    let dir = std::env::temp_dir().join(format!("vicelarp-release-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let zip = dir.join("ViceLarp-bbbbbbbb.zip");
+    std::fs::write(&zip, b"abc").unwrap();
+    let abc = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+    assert_eq!(is_release(&zip, abc), Ok(()));
+    assert_eq!(is_release(&zip, &abc.to_uppercase()), Ok(()));
+    assert_eq!(is_release(&zip, &abc.replace("ba", "bb")), Err(Error::NotTheRelease));
+    assert_eq!(is_release(&zip, ""), Err(Error::NotTheRelease), "no sum, no install");
+    std::fs::write(&zip, b"abd").unwrap();
+    assert_eq!(is_release(&zip, abc), Err(Error::NotTheRelease));
+    assert!(matches!(is_release(&dir.join("gone.zip"), abc), Err(Error::Unreadable(_))));
+    let _ = std::fs::remove_dir_all(&dir);
+}

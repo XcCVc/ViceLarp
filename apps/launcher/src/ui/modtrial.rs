@@ -412,6 +412,11 @@ impl App {
         matches!(self.trial.flow, Flow::Installing { .. }) || self.modfile.installing()
     }
 
+    /// A mod is being downloaded, looked at or asked about, or put in.
+    pub(super) fn trial_open(&self) -> bool {
+        !matches!(self.trial.flow, Flow::Idle) || self.modfile.open_now()
+    }
+
     /// A mod is being installed: Play waits, so the game never starts on
     /// half of its files, nor a run's end writes over its record.
     pub(super) fn install_holds_play(&mut self, ctx: &egui::Context) -> bool {

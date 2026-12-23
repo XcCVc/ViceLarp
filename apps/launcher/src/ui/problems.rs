@@ -89,6 +89,11 @@ pub(super) struct ProblemsView {
 }
 
 impl ProblemsView {
+    /// Something is being sent, packed or checked.
+    pub(super) fn working(&self) -> bool {
+        self.job.is_some() || self.zipping.is_some() || self.check.is_some()
+    }
+
     /// A token is kept for sending problems to GitHub.
     pub(super) fn token_saved(&self) -> bool {
         self.tail.is_some()

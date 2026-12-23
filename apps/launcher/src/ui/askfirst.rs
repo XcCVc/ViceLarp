@@ -486,7 +486,7 @@ mod tests {
     #[test]
     fn the_notice_lists_what_was_turned_off_but_not_an_unused_discord_status() {
         use SwitchedOff::*;
-        assert_eq!(rows(&[PrepWhenAway, UpdateDownloads, DiscordStatus, Autopilot]), [PrepWhenAway, UpdateDownloads, Autopilot]);
+        assert_eq!(rows(&[PrepWhenAway, DiscordStatus, Autopilot]), [PrepWhenAway, Autopilot]);
         // Autopilot alone stopping is said; a Discord status that never
         // showed is not.
         assert_eq!(rows(&[Autopilot]), [Autopilot]);
@@ -496,10 +496,10 @@ mod tests {
     #[test]
     fn each_row_turns_back_on_and_off_again() {
         let mut s = Settings::parse(
-            "[launcher]\nprep_when_away=1\ngithub_updates=download\ndiscord_status=1\n[stats]\nsessions=2\n",
+            "[launcher]\nprep_when_away=1\ndiscord_status=1\n[stats]\nsessions=2\n",
         );
         let listed = rows(&s.migrated);
-        assert_eq!(listed.len(), 3);
+        assert_eq!(listed.len(), 2);
         for row in &listed {
             assert!(!row.is_on(&s), "{row:?}");
             assert!(
@@ -509,12 +509,11 @@ mod tests {
             row.turn_back_on(&mut s);
             assert!(row.is_on(&s), "{row:?}");
         }
-        assert!(s.prep_when_away && s.autopilot && s.github_updates == "download");
+        assert!(s.prep_when_away && s.autopilot);
         for row in &listed {
             row.turn_off(&mut s);
             assert!(!row.is_on(&s), "{row:?}");
         }
-        assert_eq!(s.github_updates, "check");
         // Autopilot off takes its "without asking" with it.
         s.autopilot = true;
         s.autopilot_apply = true;
