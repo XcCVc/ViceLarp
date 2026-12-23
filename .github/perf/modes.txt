@@ -1,2 +1,2 @@
-alone alone all
-alone keep lookup,views HEAVY_SCENES=streaming,objects MIMALLOC_PURGE_DELAY=-1
+free free all HEAVY_SCENES=streaming,bursts,objects
+paced paced all HEAVY_SCENES=streaming,bursts,objects HEAVY_PACE=12500

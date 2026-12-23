@@ -1,3 +1,3 @@
 lookup 5714975f
-views 5714975f patch=views-alone.patch
-viewscut 5714975f patch=views-cut.patch
+cut 5714975f patch=cut-alone.patch
+cutviews 5714975f patch=cut-views.patch
