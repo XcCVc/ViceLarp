@@ -101,6 +101,10 @@ jobs:
   stages:
     if: contains(github.event.head_commit.message, '[stages]')
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4]
     timeout-minutes: 60
     env:
       LARP_WARP: "1"
@@ -116,7 +120,7 @@ jobs:
           save-if: false
       - name: The test, with the change and without it
         shell: bash
-        run: bash .github/perf/stages.sh
+        run: bash .github/perf/stages.sh ${{ matrix.part }}
   quick:
     if: contains(github.event.head_commit.message, '[quick]')
     runs-on: windows-latest
