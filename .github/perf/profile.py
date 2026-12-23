@@ -20,7 +20,7 @@ for l in lines:
             chain += names.get(f[4:], [("?", "?")])
         else:
             chain.append((f.split("+")[0], ""))
-    if any("Barrier" in n or "heavy_frame_tests::heavy" == n for n, _ in chain[:12]) and not any("record" in n or "stream" in n or "execute" in n or "detach" in n or "recycle" in n for n, _ in chain):
+    if any("Condvar" in n for n, _ in chain) and any("heavy_frame_tests::heavy" in n for n, _ in chain) and not any(n.endswith("::time::") or "::record" in n or "::submit" in n for n, _ in chain):
         continue
     t[0] += 1
     if not chain:
@@ -30,13 +30,12 @@ for l in lines:
     for n, at in chain:
         if n not in seen:
             seen.add(n); t[2][n] += 1
-    own = next((c for c in chain if "larp_" in c[0] or "crates" in c[1]), None)
-    own = next((c for c in chain if c[1].split(":")[0].endswith(".rs") and "larp_gpu" in c[0]), own)
+    own = next(((n, a[a.index("crates"):]) for n, a in chain if "crates\\larp" in a and "heavy_frame" not in a), None)
     if own:
         t[3][f"{own[0]} {own[1]}  <- {chain[0][0]}"] += 1
 for who, (n, self_, whole, own) in per.items():
     print(f"\n===== {who}: {n} samples at work")
-    for title, c, k in (("in itself", self_, 45), ("with what it calls", whole, 110), ("innermost function of the layer, and where in it the thread was", own, 70)):
+    for title, c, k in (("in itself", self_, 40), ("with what it calls", whole, 130), ("innermost function of the layer, and where in it the thread was", own, 80)):
         print(f"--- {title}")
         for name, m in c.most_common(k):
             print(f"{100 * m / max(n, 1):6.2f}%  {name[:200]}")
