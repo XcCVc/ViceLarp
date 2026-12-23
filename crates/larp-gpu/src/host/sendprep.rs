@@ -56,25 +56,43 @@ struct Summary {
     writes: Vec<(usize, usize, usize)>,
     /// Title memory ranges its buffer copies write: `(from, to)` (page-aligned).
     title_writes: Vec<(usize, usize)>,
-    /// Non-carded `Shadow` pointers refreshed in this list (cannot be refreshed
-    /// again in a later group while the earlier group is still reading them).
+    /// Non-carded `Shadow` pointers refreshed in this list, one or more times
+    /// each (cannot be refreshed again in a later group while the earlier group
+    /// is still reading them).
     non_carded_refreshes: Vec<usize>,
 }
 
-fn summary(
-    hosts: &[&super::HostList],
-    line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>,
-) -> Summary {
+/// What refuses most cuts and costs least to know of a title list: its weight, whether a step may
+/// write title memory anywhere, and the non-carded copies it refreshes. Its ranges come after
+/// ([`ranges`]), only if a cut is left to look at.
+fn summary(hosts: &[&super::HostList]) -> Summary {
     use super::Step;
     let mut s = Summary::default();
     for h in hosts {
         let d = h.deferred();
-        s.weight += 1;
+        s.weight += 1 + d.copies.len() as u64;
         for step in &d.copies {
-            s.weight += 1;
+            match step {
+                &Step::Copy(_, _, len, _) | &Step::Fill(_, _, len, _) => s.weight += (len >> 16) as u64,
+                Step::Refresh(copy, ..) | Step::Exact(copy, ..) if !copy.carded() => {
+                    s.non_carded_refreshes.push(std::sync::Arc::as_ptr(copy) as usize);
+                }
+                Step::Run(_) => s.run = true,
+                _ => {}
+            }
+        }
+    }
+    s
+}
+
+/// The page-aligned ranges `s`'s list, recorded into `hosts`, reads and writes, into `s`.
+fn ranges(s: &mut Summary, hosts: &[&super::HostList], line: Option<(&[(usize, usize)], &[(usize, usize, usize)])>) {
+    use super::Step;
+    for h in hosts {
+        let d = h.deferred();
+        for step in &d.copies {
             match step {
                 &Step::Copy(dst, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
                     let src_end = src.saturating_add(len);
                     let dst_end = dst.saturating_add(len);
                     let (sa, sb) = page_align(src, src_end);
@@ -89,7 +107,6 @@ fn summary(
                     }
                 }
                 &Step::Fill(_, src, len, _) => {
-                    s.weight += (len >> 16) as u64;
                     let (sa, sb) = page_align(src, src.saturating_add(len));
                     s.reads.push((0, sa, sb, K_FILL));
                 }
@@ -102,9 +119,6 @@ fn summary(
                     let (pa, pb) = page_align(from, to);
                     let mine = std::sync::Arc::as_ptr(copy) as usize;
                     s.reads.push((mine, pa, pb, K_REFRESH));
-                    if !copy.carded() && !s.non_carded_refreshes.contains(&mine) {
-                        s.non_carded_refreshes.push(mine);
-                    }
                     if matches!(step, Step::Refresh(..))
                         && let Some((w, by)) = line
                         && super::touches_other(w, by, mine, from, to)
@@ -119,8 +133,7 @@ fn summary(
                     let (wa, wb) = page_align(*address, address.saturating_add(*len));
                     s.writes.push((std::sync::Arc::as_ptr(copy) as usize, wa, wb));
                 }
-                Step::Run(_) => s.run = true,
-                Step::Host(_) => {}
+                Step::Run(_) | Step::Host(_) => {}
             }
         }
         for &(_, at, [row, rows, pitch]) in d.backs.iter() {
@@ -131,27 +144,22 @@ fn summary(
             }
         }
     }
-    s
 }
 
+/// What the lists before a cut write and read.
 #[derive(Default)]
 struct Prefix {
     written: Vec<(usize, usize)>,
     by_copy: Vec<(usize, usize, usize)>,
     read: Vec<(usize, usize)>,
-    non_carded_refreshes: Vec<usize>,
 }
 
 impl Prefix {
-    fn take(&mut self, s: &Summary) {
-        super::join_ranges(&mut self.written, s.writes.iter().map(|&(_, a, b)| (a, b)));
-        super::join_copy_ranges(&mut self.by_copy, s.writes.iter().copied());
-        super::join_ranges(&mut self.read, s.reads.iter().map(|&(_, a, b, _)| (a, b)));
-        for &copy in &s.non_carded_refreshes {
-            if !self.non_carded_refreshes.contains(&copy) {
-                self.non_carded_refreshes.push(copy);
-            }
-        }
+    fn take(&mut self, lists: &[Summary]) {
+        let writes = || lists.iter().flat_map(|s| s.writes.iter());
+        super::join_ranges(&mut self.written, writes().map(|&(_, a, b)| (a, b)));
+        super::join_copy_ranges(&mut self.by_copy, writes().copied());
+        super::join_ranges(&mut self.read, lists.iter().flat_map(|s| s.reads.iter()).map(|&(_, a, b, _)| (a, b)));
     }
 }
 
@@ -165,19 +173,9 @@ fn touches_same(by_copy: &[(usize, usize, usize)], copy: usize, from: usize, to:
             .any(|&(owner, a, b)| owner == copy && a < to && b > from)
 }
 
-/// Returns `true` if `rest` is closed against `p` (safe to cut before `rest`).
+/// Returns `true` if the ranges of `rest` are closed against `p`: with what [`cuts`] looked at
+/// before, it is safe to cut before `rest`.
 fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
-    if rest.iter().any(|s| s.run) {
-        return false;
-    }
-    if !p.non_carded_refreshes.is_empty()
-        && rest
-            .iter()
-            .flat_map(|s| s.non_carded_refreshes.iter())
-            .any(|copy| p.non_carded_refreshes.contains(copy))
-    {
-        return false;
-    }
     if rest.iter().flat_map(|s| s.title_writes.iter()).any(|&(a, b)| super::touches(&p.read, a, b)) {
         return false;
     }
@@ -192,21 +190,16 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     //   *widened* envelope (`count > 1`) spanning across a prefix `GpuWrite` of
     //   that same shadow would cause `Batch::update` to re-upload the intermediate
     //   stale host page over the bytes the prefix GPU write just produced.
-    let mut envelopes: Vec<(usize, usize, usize, usize)> = Vec::new();
+    let mut envelopes: super::FastMap<usize, (usize, usize, usize)> = super::FastMap::default();
     for s in rest {
         for &(copy, a, b, kind) in &s.reads {
             if kind == K_REFRESH {
-                if let Some(entry) = envelopes.iter_mut().find(|e| e.0 == copy) {
-                    entry.1 = entry.1.min(a);
-                    entry.2 = entry.2.max(b);
-                    entry.3 += 1;
-                } else {
-                    envelopes.push((copy, a, b, 1));
-                }
+                let entry = envelopes.entry(copy).or_insert((a, b, 0));
+                *entry = (entry.0.min(a), entry.1.max(b), entry.2 + 1);
             }
         }
     }
-    for &(copy, ea, eb, count) in &envelopes {
+    for (&copy, &(ea, eb, count)) in &envelopes {
         if super::touches_other(&p.written, &p.by_copy, copy, ea, eb) {
             return false;
         }
@@ -224,42 +217,56 @@ fn is_cut_safe(p: &Prefix, rest: &[Summary]) -> bool {
     true
 }
 
-/// Computes group boundaries `[0, ..., sums.len()]` for `sums`.
-fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
-    let n = sums.len();
-    if n < 2 {
-        return vec![0, n];
-    }
+/// The cuts of `sums` worth a look, by the index of the list behind each: the first with half the
+/// weight before it and those after it, [`MAX_TRIES`] in all, less those with a `Step::Run` behind
+/// them or a non-carded copy refreshed on both sides.
+fn cuts(sums: &[Summary]) -> Vec<usize> {
     let total: u64 = sums.iter().map(|s| s.weight).sum();
     if total < MIN_WEIGHT {
-        return vec![0, n];
+        return Vec::new();
     }
-    let targets: [u64; PARTS - 1] = [total >> 1];
-    let mut bounds = vec![0];
-    let mut t = 0;
     let mut weight = 0u64;
-    let mut prefix = Prefix::default();
-    let mut tries = 0;
-    for j in 1..n {
+    let Some(first) = (1..sums.len()).find(|&j| {
         weight += sums[j - 1].weight;
-        prefix.take(&sums[j - 1]);
-        if t >= targets.len() || weight < targets[t] {
-            continue;
-        }
-        if is_cut_safe(&prefix, &sums[j..]) {
-            bounds.push(j);
-            while t < targets.len() && weight >= targets[t] {
-                t += 1;
-            }
-        } else {
-            tries += 1;
-            if tries >= MAX_TRIES {
-                break;
-            }
+        weight >= total / PARTS as u64
+    }) else {
+        return Vec::new();
+    };
+    let last = sums.len().min(first + MAX_TRIES);
+    // Behind the last list with such a step only.
+    let first_free = sums.iter().rposition(|s| s.run).map_or(0, |at| at + 1);
+    let refreshed = |lists: std::ops::Range<usize>| sums[lists].iter().flat_map(|s| s.non_carded_refreshes.iter().copied());
+    let mut before = super::FastSet::default();
+    let mut taken = 0;
+    let mut cuts = Vec::new();
+    for j in first.max(first_free)..last {
+        before.extend(refreshed(taken..j));
+        taken = j;
+        if !refreshed(j..sums.len()).any(|copy| before.contains(&copy)) {
+            cuts.push(j);
         }
     }
-    bounds.push(n);
-    bounds
+    cuts
+}
+
+/// Computes group boundaries `[0, ..., sums.len()]` for `sums`, whose ranges `ranges` fills in if a
+/// cut hangs on them.
+fn plan_bounds(sums: &mut [Summary], ranges: impl FnOnce(&mut [Summary])) -> Vec<usize> {
+    let cuts = cuts(sums);
+    if cuts.is_empty() {
+        return vec![0, sums.len()];
+    }
+    ranges(sums);
+    let mut prefix = Prefix::default();
+    let mut taken = 0;
+    for j in cuts {
+        prefix.take(&sums[taken..j]);
+        taken = j;
+        if is_cut_safe(&prefix, &sums[j..]) {
+            return vec![0, j, sums.len()];
+        }
+    }
+    vec![0, sums.len()]
 }
 
 /// Cheap zero-allocation weight pre-check: returns `true` only if `hosts`
@@ -308,12 +315,16 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
         let (taken, order) = crate::list::detach(lists);
         return host.execute_late_locked(submitted, taken, order, queue, [0; 2]);
     }
-    let (written, by_copy) = {
-        let line = super::line();
-        (line.written.clone(), line.by_copy.clone())
-    };
-    let sums: Vec<Summary> = hosts.iter().map(|h| summary(h, Some((&written, &by_copy)))).collect();
-    let bounds = plan_bounds(&sums);
+    let mut sums: Vec<Summary> = hosts.iter().map(|h| summary(h)).collect();
+    let bounds = plan_bounds(&mut sums, |sums| {
+        let (written, by_copy) = {
+            let line = super::line();
+            (line.written.clone(), line.by_copy.clone())
+        };
+        for (s, h) in sums.iter_mut().zip(&hosts) {
+            ranges(s, h, Some((&written, &by_copy)));
+        }
+    });
     let mut total_lists = 0;
     for pair in bounds.windows(2) {
         let (taken, order) = crate::list::detach(&lists[pair[0]..pair[1]]);
@@ -324,7 +335,115 @@ fn execute_locked(host: &super::Host, submitted: &mut [u64; 2], lists: &[This], 
 
 #[cfg(test)]
 mod tests {
-    use super::{K_COPY, K_REFRESH, Summary, page_align, plan_bounds};
+    use super::{K_COPY, K_FILL, K_REFRESH, Summary, page_align};
+
+    /// The bounds of `sums`, whose ranges are there from the start.
+    fn plan_bounds(sums: &[Summary]) -> Vec<usize> {
+        let mut sums: Vec<Summary> = sums.iter().map(copy).collect();
+        super::plan_bounds(&mut sums, |_| ())
+    }
+
+    fn copy(s: &Summary) -> Summary {
+        Summary {
+            weight: s.weight,
+            run: s.run,
+            reads: s.reads.clone(),
+            writes: s.writes.clone(),
+            title_writes: s.title_writes.clone(),
+            non_carded_refreshes: s.non_carded_refreshes.clone(),
+        }
+    }
+
+    /// Whether the lists may be cut before `rest`, by the rule at the top of this file, each pair
+    /// of steps looked at.
+    fn may_cut(before: &[Summary], rest: &[Summary]) -> bool {
+        let meet = |a: (usize, usize), b: (usize, usize)| a.0 < b.1 && b.0 < a.1;
+        let writes = || before.iter().flat_map(|s| s.writes.iter());
+        let reads = || rest.iter().flat_map(|s| s.reads.iter());
+        let copies = |lists: &[Summary]| -> Vec<usize> {
+            lists.iter().flat_map(|s| s.non_carded_refreshes.iter().copied()).collect()
+        };
+        let small = copies(before);
+        !rest.iter().any(|s| s.run)
+            && !copies(rest).iter().any(|c| small.contains(c))
+            && !rest.iter().flat_map(|s| s.title_writes.iter()).any(|&w| {
+                before.iter().flat_map(|s| s.reads.iter()).any(|&(_, a, b, _)| meet(w, (a, b)))
+            })
+            && !reads().any(|&(_, a, b, kind)| kind != K_REFRESH && writes().any(|&(_, c, d)| meet((a, b), (c, d))))
+            && !reads().filter(|r| r.3 == K_REFRESH).any(|&(copy, ..)| {
+                // A copy's refreshes go up as one range from the first to the last.
+                let mine: Vec<_> = reads().filter(|r| r.3 == K_REFRESH && r.0 == copy).collect();
+                let whole = (mine.iter().map(|r| r.1).min().unwrap(), mine.iter().map(|r| r.2).max().unwrap());
+                writes().any(|&(owner, c, d)| (owner != copy || mine.len() > 1) && meet(whole, (c, d)))
+            })
+    }
+
+    #[test]
+    fn cuts_where_each_pair_of_steps_allows_it() {
+        // A small generator of numbers: the same cases each run.
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut below = move |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state >> 20) as usize % n
+        };
+        let mut cut = [0; 2];
+        for case in 0..20_000 {
+            // From few steps over much memory to many over little.
+            let (pages, copies) = (8 << below(6), 2 << below(6));
+            let sums: Vec<Summary> = (0..1 + below(9))
+                .map(|_| {
+                    let mut s = Summary { weight: below(90) as u64, run: below(40) == 0, ..Default::default() };
+                    for _ in 0..below(6) {
+                        let from = below(pages) * crate::watch::PAGE;
+                        let to = from + (1 + below(3)) * crate::watch::PAGE;
+                        let copy = 1 + below(copies);
+                        match below(12) {
+                            0 => s.title_writes.push((from, to)),
+                            1 => s.writes.push((copy, from, to)),
+                            2 => s.writes.push((0, from, to)),
+                            3 => s.reads.push((0, from, to, K_COPY)),
+                            4 => s.reads.push((0, from, to, K_FILL)),
+                            // (The odd copies lie in the card's memory.)
+                            _ => {
+                                s.reads.push((copy, from, to, K_REFRESH));
+                                if copy % 2 == 0 {
+                                    s.non_carded_refreshes.push(copy);
+                                }
+                            }
+                        }
+                    }
+                    s
+                })
+                .collect();
+            let total: u64 = sums.iter().map(|s| s.weight).sum();
+            let mut wanted = vec![0, sums.len()];
+            if total >= super::MIN_WEIGHT {
+                let half = |&j: &usize| sums[..j].iter().map(|s| s.weight).sum::<u64>() >= total / 2;
+                let found = (1..sums.len()).filter(half).take(super::MAX_TRIES).find(|&j| may_cut(&sums[..j], &sums[j..]));
+                wanted.splice(1..1, found);
+            }
+            assert_eq!(plan_bounds(&sums), wanted, "case {case}");
+            cut[wanted.len() - 2] += 1;
+        }
+        assert!(cut.iter().all(|&n| n > 2_000), "both outcomes are looked at: {cut:?}");
+    }
+
+    #[test]
+    fn a_list_s_ranges_are_asked_for_only_if_a_cut_hangs_on_them() {
+        let lists = |copies: [usize; 4]| -> Vec<Summary> {
+            copies.map(|c| Summary { weight: 32, non_carded_refreshes: vec![c], ..Default::default() }).into()
+        };
+        let asked = |copies| {
+            let mut asked = false;
+            let bounds = super::plan_bounds(&mut lists(copies), |_| asked = true);
+            (asked, bounds)
+        };
+        assert_eq!(asked([1, 1, 1, 2]), (true, vec![0, 3, 4]));
+        assert_eq!(asked([1, 2, 1, 2]), (false, vec![0, 4]));
+        assert_eq!(asked([1, 2, 3, 4]), (true, vec![0, 2, 4]));
+    }
 
     #[test]
     fn splits_independent_heavy_lists_into_groups() {
@@ -395,10 +514,10 @@ mod tests {
         sums[2].reads.push((0xAAA, 0x60000, 0x61000, K_REFRESH));
 
         let mut p1 = super::Prefix::default();
-        p1.take(&sums[0]);
+        p1.take(&sums[..1]);
         assert!(!super::is_cut_safe(&p1, &sums[1..]));
 
-        p1.take(&sums[1]);
+        p1.take(&sums[1..2]);
         assert!(!super::is_cut_safe(&p1, &sums[2..]));
         assert_eq!(plan_bounds(&sums), vec![0, 3]);
 
