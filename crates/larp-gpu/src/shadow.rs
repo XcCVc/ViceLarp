@@ -5976,7 +5976,7 @@ mod tests {
         let (address, end) = (AT + 0x1_2340, AT + 0x1_3340);
         let get = |answers: &Answers<()>| answers.get(address, end, stamp(address)).is_some();
         assert!(!get(&answers), "none yet");
-        let mut keep = |answers: &mut Answers<()>| answers.keep(address, end, stamp(address), &copy);
+        let keep = |answers: &mut Answers<()>| answers.keep(address, end, stamp(address), &copy);
         keep(&mut answers);
         assert!(get(&answers));
         assert_eq!(Arc::strong_count(&copy), 1, "not held");
