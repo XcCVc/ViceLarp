@@ -12,9 +12,10 @@ use std::path::{Path, PathBuf};
 
 /// What the line starts with, after the log's own prefix.
 pub(crate) const START: &str = "the card's time by what ran (LARP_CARD_TIMES)";
-/// What the line of a slow stretch starts with, which a run times by itself
-/// (`larp_gpu::cardzones::slow`), before the second of the run it began at.
-const SLOW_START: &str = "the card's time by what ran in a slow stretch (from ";
+/// What a line of a few frames a run times by itself starts with
+/// (`larp_gpu::cardzones::samples`), and whose frames they are behind it.
+const SAMPLE_START: &str = "the card's time by what ran in ";
+const SAMPLES_OF: [(&str, Of); 2] = [("a slow stretch (from ", Of::Slow), ("usual play (from ", Of::Usual)];
 const HEAVIEST: &str =
     "the heaviest as ms a frame (stretches a frame, the longest stretch in ms): ";
 const DRAWS: &str = "; the draws of all pipelines";
@@ -112,19 +113,49 @@ pub fn parse(line: &str) -> Option<CardTimes> {
     figures(&line[line.find(START)?..])
 }
 
-/// The card's time in a slow stretch of a run that was not timed.
+/// Whose frames a run timed by itself.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Of {
+    /// A stretch the card held at a low rate.
+    Slow,
+    /// The world as the run usually went.
+    Usual,
+}
+
+/// The card's time in a few frames of a run that was not timed.
 #[derive(Debug, Clone, PartialEq)]
-pub struct SlowTimes {
-    /// The second of the run the stretch began at.
+pub struct Sample {
+    pub of: Of,
+    /// The second of the run the stretch began at (of usual play: the one
+    /// before the sample), and the frame rate then.
     pub from_s: u64,
+    pub fps: f64,
     pub times: CardTimes,
 }
 
-/// [`parse`] for the line of a slow stretch.
-fn parse_slow(line: &str) -> Option<SlowTimes> {
-    let line = &line[line.find(SLOW_START)? + SLOW_START.len()..];
-    let from_s = line[..line.find(" s, ")?].parse().ok()?;
-    Some(SlowTimes { from_s, times: figures(line)? })
+/// [`parse`] for a sample's line.
+fn parse_sample(line: &str) -> Option<Sample> {
+    let line = &line[line.find(SAMPLE_START)? + SAMPLE_START.len()..];
+    let (of, line) = SAMPLES_OF.iter().find_map(|(start, of)| Some((*of, line.strip_prefix(start)?)))?;
+    let (from_s, line) = line.split_once(" s, ")?;
+    let fps = leading_number(line).filter(|&fps| fps > 0.0)?;
+    Some(Sample { of, from_s: from_s.parse().ok()?, fps, times: figures(line)? })
+}
+
+/// The samples of the latest run, and when its log was last written (in
+/// seconds since 1970; 0: not known).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Samples {
+    pub all: Vec<Sample>,
+    pub written: u64,
+}
+
+impl Samples {
+    /// Those of the run that ended at `ended`: none if the log is another's
+    /// (one that crashed or never began is not kept).
+    pub fn of_run(&self, ended: u64) -> &[Sample] {
+        if self.written > 0 && ended > 0 && self.written.abs_diff(ended) <= 600 { &self.all } else { &[] }
+    }
 }
 
 /// The figures of `line`, which is one of the card's.
@@ -145,27 +176,37 @@ fn figures(line: &str) -> Option<CardTimes> {
     (times.graphics.is_some() || !times.heaviest.is_empty()).then_some(times)
 }
 
-/// The kinds of work that took most of `times`, the heaviest first, with
-/// their ms a frame: `most` of them at most, and none under a tenth of the
-/// whole. (The card's waits are not work, and "other" names nothing.)
-pub fn heaviest_kinds(times: &CardTimes, most: usize) -> Vec<(&'static str, f64)> {
-    let whole: f64 = [times.graphics, times.compute].iter().flatten().map(|(ms, _)| ms).sum();
-    let mut kinds: Vec<(&str, f64)> = Vec::new();
+/// The card's work in `times` by its kind, ms a frame, the heaviest first.
+/// What the line's list leaves out of its queues' time is "other"; the
+/// card's waits are not work.
+pub fn parts(times: &CardTimes) -> Vec<(Kind, f64)> {
+    let mut kinds: Vec<(Kind, f64)> = Vec::new();
+    let mut add = |kind: Kind, ms: f64| match kinds.iter_mut().find(|(k, _)| *k == kind) {
+        Some((_, sum)) => *sum += ms,
+        None => kinds.push((kind, ms)),
+    };
+    let mut left: f64 = [times.graphics, times.compute].iter().flatten().map(|(ms, _)| ms).sum();
     for e in &times.heaviest {
         let kind = kind(&e.name);
-        if matches!(kind, Kind::Idle | Kind::Other) {
-            continue;
-        }
-        let words = kind.words();
-        match kinds.iter_mut().find(|(k, _)| *k == words) {
-            Some((_, ms)) => *ms += e.ms,
-            None => kinds.push((words, e.ms)),
+        if kind != Kind::Idle {
+            add(kind, e.ms);
+            left -= e.ms;
         }
     }
-    kinds.retain(|(_, ms)| *ms * 10.0 >= whole);
+    if left > 0.0 {
+        add(Kind::Other, left);
+    }
     kinds.sort_by(|a, b| b.1.total_cmp(&a.1));
-    kinds.truncate(most);
     kinds
+}
+
+/// The kinds of work that took most of `times` ([`parts`]): `most` of them
+/// at most, none under a tenth of the whole, and not "other".
+pub fn heaviest_kinds(times: &CardTimes, most: usize) -> Vec<(&'static str, f64)> {
+    let parts = parts(times);
+    let whole: f64 = parts.iter().map(|(_, ms)| ms).sum();
+    let named = parts.into_iter().filter(|(kind, ms)| *kind != Kind::Other && *ms * 10.0 >= whole);
+    named.take(most).map(|(kind, ms)| (kind.words(), ms)).collect()
 }
 
 /// What a kind of work is, as far as its name says.
@@ -443,18 +484,19 @@ pub struct Found {
     pub written: u64,
 }
 
+/// When `file` was last written, in seconds since 1970 (0: not known).
+fn written(file: &std::fs::File) -> u64 {
+    let at = file.metadata().and_then(|m| m.modified()).ok();
+    at.and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |d| d.as_secs())
+}
+
 /// The latest card's line of `play.log` in `logs`, else of `play.prev.log`
 /// (a timing run followed by a normal one).
 pub fn find(logs: &Path) -> Option<Found> {
     ["play.log", "play.prev.log"].iter().find_map(|name| {
         let path = logs.join(name);
         let file = std::fs::File::open(&path).ok()?;
-        let written = file
-            .metadata()
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map_or(0, |d| d.as_secs());
+        let written = written(&file);
         let line = last_line_with(std::io::BufReader::new(file), START).ok()??;
         let times = parse(&crate::run::strip_ansi(&line))?;
         Some(Found {
@@ -465,15 +507,15 @@ pub fn find(logs: &Path) -> Option<Found> {
     })
 }
 
-/// The slow stretches the latest run timed by itself (`play.log` only).
-pub fn slow_stretches(logs: &Path) -> Vec<SlowTimes> {
+/// What the latest run timed by itself (`play.log` only).
+pub fn samples(logs: &Path) -> Samples {
     let Ok(file) = std::fs::File::open(logs.join("play.log")) else {
-        return Vec::new();
+        return Samples::default();
     };
-    let mut found = Vec::new();
+    let mut found = Samples { all: Vec::new(), written: written(&file) };
     let _ = each_line(std::io::BufReader::new(file), |line| {
-        if line.contains(SLOW_START) {
-            found.extend(parse_slow(&crate::run::strip_ansi(line)));
+        if line.contains(SAMPLE_START) {
+            found.all.extend(parse_sample(&crate::run::strip_ansi(line)));
         }
     });
     found
@@ -592,30 +634,36 @@ mod tests {
         assert_eq!(t.heaviest[0].plain_name(), ("between lists", false));
     }
 
-    /// As `larp_gpu::cardzones::slow` writes it (change both together).
-    fn slow_line(from_s: u64) -> String {
+    /// As `larp_gpu::cardzones::samples` writes it (change both together).
+    fn sample_line(of: &str, from_s: u64) -> String {
         let by_switch = "what ran (LARP_CARD_TIMES), per frame over 1834 frames: ";
         assert!(LINE.contains(by_switch));
-        LINE.replace(by_switch, &format!("what ran in a slow stretch (from {from_s} s, 15.0 fps), per frame over 60 frames: "))
+        LINE.replace(by_switch, &format!("what ran in {of} (from {from_s} s, 15.0 fps), per frame over 60 frames: "))
     }
 
     #[test]
-    fn a_slow_stretchs_line_is_read_and_is_not_a_timed_runs() {
-        let line = slow_line(751);
+    fn a_samples_line_is_read_and_is_not_a_timed_runs() {
+        let line = sample_line("a slow stretch", 751);
         assert_eq!(parse(&line), None, "a run that was not timed");
-        let slow = parse_slow(&line).unwrap();
-        assert_eq!((slow.from_s, slow.times.frames), (751, Some(60.0)));
+        let slow = parse_sample(&line).unwrap();
+        assert_eq!((slow.of, slow.from_s, slow.fps, slow.times.frames), (Of::Slow, 751, 15.0, Some(60.0)));
         assert_eq!(slow.times.heaviest, parse(LINE).unwrap().heaviest);
-        assert_eq!(parse_slow(LINE), None);
-        assert_eq!(parse_slow(&line[..line.find("51 s, ").unwrap()]), None, "cut");
+        assert_eq!(parse_sample(&sample_line("usual play", 130)).unwrap().of, Of::Usual);
+        for other in [LINE, &sample_line("something newer", 5), &line[..line.find("51 s, ").unwrap()]] {
+            assert_eq!(parse_sample(other), None, "{other}");
+        }
         // All of them in the latest run's log, and of no other's.
-        let dir = std::env::temp_dir().join(format!("larp-slow-times-{}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!("larp-samples-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
-        std::fs::write(dir.join("play.prev.log"), slow_line(5)).unwrap();
-        assert!(slow_stretches(&dir).is_empty());
-        std::fs::write(dir.join("play.log"), format!("{}\na line\n{line}\n{LINE}\n", slow_line(90))).unwrap();
-        assert_eq!(slow_stretches(&dir).iter().map(|s| s.from_s).collect::<Vec<_>>(), [90, 751]);
+        std::fs::write(dir.join("play.prev.log"), &line).unwrap();
+        assert_eq!(samples(&dir), Samples::default());
+        std::fs::write(dir.join("play.log"), format!("{}\na line\n{line}\n{LINE}\n", sample_line("usual play", 130))).unwrap();
+        let found = samples(&dir);
+        assert_eq!(found.all.iter().map(|s| s.from_s).collect::<Vec<_>>(), [130, 751]);
+        assert_eq!(found.of_run(found.written + 5).len(), 2);
+        assert!(found.of_run(found.written - 7_200).is_empty(), "an earlier run's end");
+        assert!(found.of_run(0).is_empty() && Samples { written: 0, ..found }.of_run(5).is_empty());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -629,6 +677,10 @@ mod tests {
         assert!((kinds[0].1 - 2.154).abs() < 1e-9);
         assert_eq!(heaviest_kinds(&times, 1).len(), 1);
         assert!(heaviest_kinds(&CardTimes::default(), 3).is_empty());
+        // All of the queues' time is in the parts, but for the waits.
+        let parts = parts(&times);
+        assert!((parts.iter().map(|(_, ms)| ms).sum::<f64>() - 15.51).abs() < 1e-9, "{parts:?}");
+        assert!(parts.iter().all(|(kind, _)| *kind != Kind::Idle));
     }
 
     #[test]

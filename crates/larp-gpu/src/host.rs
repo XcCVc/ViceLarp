@@ -19649,7 +19649,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
-        crate::cardzones::slow_look();
+        crate::cardzones::sample_look();
         let drawn = crate::draw::drawn();
         let frames = f64::from(self.frames);
         let fps = frames / elapsed.as_secs_f64();

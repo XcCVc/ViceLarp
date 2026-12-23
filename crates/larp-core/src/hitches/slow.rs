@@ -99,6 +99,18 @@ pub(super) fn parse_slow(line: &str) -> Option<Slow> {
     (from_ms < mean.at_ms).then(|| Slow { from_ms, frames: of("frames").unwrap_or(0), mean })
 }
 
+/// The run as it usually goes: its last second, one of the world at no low
+/// rate.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Usual {
+    /// When that second ended (ms since the title's first present), and its
+    /// mean frame.
+    pub at_ms: u64,
+    pub us: u32,
+    /// How long the run has been like that in all (ms).
+    pub played_ms: u64,
+}
+
 /// A second of the run, as [`Slows::measure`] found it.
 pub(super) struct Look {
     since_us: u64,
@@ -155,6 +167,8 @@ pub(super) struct Slows {
     /// The world's quick seconds ([`Look::quick`]): their time (µs) and
     /// frames.
     usual: (u64, u64),
+    /// The last second, if it was one of them.
+    now: Option<Usual>,
     open: Option<Open>,
     kept: Vec<Slow>,
     /// Of every stretch ended: how many, and their time together (ms).
@@ -163,7 +177,7 @@ pub(super) struct Slows {
 
 impl Slows {
     pub(super) const fn new() -> Slows {
-        Slows { start: None, usual: (0, 0), open: None, kept: Vec::new(), ended: (0, 0) }
+        Slows { start: None, usual: (0, 0), now: None, open: None, kept: Vec::new(), ended: (0, 0) }
     }
 
     /// The time since the last look, and the next one begun: `counted`
@@ -187,10 +201,13 @@ impl Slows {
     /// it is slow). Returns the stretch it ended, if one was under way, and
     /// whether the file lacks something now.
     pub(super) fn take(&mut self, look: &Look, gauges: Option<Gauges>) -> (Option<Slow>, bool) {
+        self.now = None;
         if !look.slow {
             if look.world && look.quick {
                 self.usual.0 += look.long_us;
                 self.usual.1 += look.frames;
+                let us = u32::try_from(look.long_us / look.frames).unwrap_or(u32::MAX);
+                self.now = Some(Usual { at_ms: look.since_us / 1000, us, played_ms: self.usual.0 / 1000 });
             }
             let ended = self.open.take().and_then(|o| o.slow());
             if let Some(s) = &ended {
@@ -233,6 +250,10 @@ impl Slows {
         {
             self.kept.remove(least);
         }
+    }
+
+    pub(super) fn usual_now(&self) -> Option<Usual> {
+        self.now
     }
 
     /// The stretch under way, once it is one.

@@ -31,6 +31,7 @@ use crate::motion;
 use crate::run::{self, FrameReport};
 use crate::runs::{self, Run, Verdict};
 
+mod cardbar;
 mod dash;
 mod glassview;
 mod stuttermap;
@@ -295,7 +296,7 @@ impl App {
         let items = advice::advise_on(latest, other.map(|(_, r)| r), found.map(|f| &f.times), self.refresh_hz);
         let items = crate::buildwatch::told(items, kept, &self.settings.mod_runs);
         let read = crate::freezes::cached_all(&self.paths.logs());
-        let items = stuttermap::told(items, &read, kept, latest, &self.found_slow_times());
+        let items = stuttermap::told(items, &read, kept, latest, &self.card_samples_of(latest));
         let settings = &self.settings;
         let mut picked = None;
         card_with(

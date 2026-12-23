@@ -9,7 +9,7 @@
 //! `logs\freezes.txt` (`crate::freezes`); nothing new runs for it.
 
 use super::*;
-use crate::cardtimes::SlowTimes;
+use crate::cardtimes::Sample;
 use crate::freezes::{self, Coverage, Fix, Map};
 use crate::ui::glass::rows::{self, Tone};
 use crate::ui::glass::tokens as g;
@@ -45,8 +45,8 @@ pub(super) fn slows_of<'a>(read: &'a freezes::Read, kept: &[Run], run: &Run) -> 
 
 /// What to try next after `run` (`items`) with what the recorder saw of it:
 /// its stutters' main cause, then its worst slow stretch, first, with what
-/// the card did in it (`times`: the slow stretches the latest run timed).
-pub(super) fn told(items: Vec<advice::Advice>, read: &freezes::Read, kept: &[Run], run: &Run, times: &[SlowTimes]) -> Vec<advice::Advice> {
+/// the card did in it (`times`: what the run timed by itself).
+pub(super) fn told(items: Vec<advice::Advice>, read: &freezes::Read, kept: &[Run], run: &Run, times: &[Sample]) -> Vec<advice::Advice> {
     let marks = of_run(read, kept, run).map_or(&[][..], |m| &m.marks);
     freezes::told(freezes::named(items, marks), slows_of(read, kept, run), run.timing_run(), times)
 }
