@@ -583,10 +583,11 @@ fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
         ("fence", Interface::InPicture, 29.8, 1..=1),
         // (29.4 at the first while houses behind it were taken for what stands still on the screen.)
         ("fence", Interface::InPicture, 29.7, 3..=3),
-        // (27.4, 28.1 and 31.6 while a wheel went along the chords of its turn, and shrank half way.)
-        ("wheels", Interface::InPicture, 32.5, 1..=1),
-        ("wheels, crossing", Interface::InPicture, 34.5, 1..=1),
-        ("wheels, aslant", Interface::InPicture, 32.2, 1..=1),
+        // (27.4, 28.1 and 31.6 while a wheel went along the chords of its turn, and shrank half way; 33.2, 35.6 and 32.4
+        // while its outline turned with it.)
+        ("wheels", Interface::InPicture, 34.3, 1..=1),
+        ("wheels, crossing", Interface::InPicture, 36.2, 1..=1),
+        ("wheels, aslant", Interface::InPicture, 33.0, 1..=1),
         // (32.5 behind a cut while the camera was taken to have turned before it as it did since.)
         ("turn begins", Interface::InPicture, 35.0, 1..=1),
     ] {
@@ -597,6 +598,10 @@ fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
             let m = measure(&generator, &drawn, &inputs, each, cut);
             let what = format!("{name} at {}x{}", each + 1, if cut { ", behind a cut" } else { "" });
             println!("{what}: {:.2?} dB, late {:.2?}, moved {:.2}, middle {:.2?}", m.whole, m.late, m.moved, m.middle);
+            // The road beside a wheel, that one frame shows. (31.1 and 29.3 while the wheel's edge was taken from what is
+            // beside another part of it: a red wall's.)
+            let beside = [("wheels", 31.3), ("wheels, crossing", 30.4)].into_iter().find(|b| b.0 == name).map_or(0.0, |b| b.1);
+            assert!(beside == 0.0 || least(&m.hole) > beside, "{what}: what one frame shows: {:?} dB", m.hole);
             // (Shared by four groups of the pass that finds what stands still, the dot was off by 4.9.)
             assert!(name != "small dot" || most(&m.middle) < 3.0, "{what}: the dot at the middle: {:?}", m.middle);
             for (k, &made) in m.whole.iter().enumerate() {

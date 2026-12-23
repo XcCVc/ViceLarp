@@ -80,8 +80,8 @@ RWTexture2D<uint> still : register(u11);
 SamplerState linearClamp : register(s0);
 
 static const float FILLED = 0.75;
-// Past the most of 1 + `ratio`: what is there turns on the screen, a wheel (`turn_at`). `dil` has how it moves as a
-// whole then, and `lvl` how far it has come from B.
+// Past the most of 1 + `ratio`: what is there turns on the screen, a wheel (`turn_at`). `dil` and `lvl` have how it
+// moves as a whole then, and above TURNS the way to its middle (`way_of`).
 static const float TURNS = 16.0;
 
 float rz_of(float d) { return (flags & F_DEPTH_INVERTED) != 0u ? d : 1.0 - d; }
@@ -113,7 +113,7 @@ float share(float k) { return (1.0 - t) * k / ((1.0 - t) * k + t); }
 bool inside(float2 q) { return all(q >= float2(0.0, 0.0)) && all(q < float2(osz)); }
 int2 texelB(float2 c) { return clamp(int2(floor(c * float2(rsz) / float2(osz) + jitter)), int2(0, 0), int2(rsz) - 1); }
 int2 texelA(float2 c) { return clamp(int2(floor(c * float2(rszA) / float2(osz) + jitterA)), int2(0, 0), int2(rszA) - 1); }
-#if PASS == 1 || PASS == 2 || PASS == 3 || PASS == 6 // ---------------- what turns ----------------
+#if PASS == 1 || PASS == 6 // ---------------- what turns ----------------
 #if PASS == 1
 float2 motionB(int2 q) { return mB(q); }
 #else
@@ -148,6 +148,23 @@ float2x2 part_of(float2x2 to_A, float angle, float u)
     const float a = sin(u * angle) / sin(angle) / size, b = sin((1.0 - u) * angle) / sin(angle);
     return pow(size, u) *
            float2x2(a * to_A[0][0] + b, a * to_A[0][1], a * to_A[1][0], a * to_A[1][1] + b);
+}
+// `d` before the turn `by`.
+float2 back(float2x2 by, float2 d)
+{
+    return float2(by[1][1] * d.x - by[0][1] * d.y, by[0][0] * d.y - by[1][0] * d.x) / determinant(by);
+}
+// The way from a texel to the middle of what turns there, in steps of 4 texels and up to 88 each way, as a number that
+// a half float keeps above TURNS.
+float way_kept(float2 way)
+{
+    const float2 n = clamp(round(way / 4.0), -22.0, 22.0) + 22.0;
+    return n.x + 45.0 * n.y;
+}
+int2 way_of(float w)
+{
+    const uint n = uint(w - TURNS);
+    return (int2(n % 45u, n / 45u) - 22) * 4;
 }
 // From the middle of what turns to the place that moves by `m`, where it all moves by `whole`.
 float2 from_middle(float2x2 to_A, float2 m, float2 whole)
@@ -239,6 +256,55 @@ static const int2 DIRS[8] = { int2(1, 0), int2(1, 1), int2(0, 1), int2(-1, 1),
                               int2(-1, 0), int2(-1, -1), int2(0, -1), int2(1, -1) };
 static const int ROWS[9] = { 6, 7, 8, 5, 0, 1, 4, 3, 2 };
 int2 around(int i) { return i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i - 1) >> 3)); }
+// Is what is at B's texel `o` there two texels to one side of it too, and up or down of it? A wire is not, and a post's
+// edge, whose motion is as unlike that of what is beside them as if it bent away.
+bool goes_on(int2 o)
+{
+    const float aside = max(rzB(o + int2(2, 0)), rzB(o - int2(2, 0)));
+    const float up_down = max(rzB(o + int2(0, 2)), rzB(o - int2(0, 2)));
+    return min(aside, up_down) > 0.9 * rzB(o);
+}
+// Whether B's texel `o`, which moves by `m`, is of something that turns: how that moves as a whole then, and where its
+// middle is. Seen aslant it bends away beside its outline, and how the motion changes there is no turn (it is squeezed
+// or drawn out): then it is one if a place near it turns, and `o` moves as it does there.
+bool turns_with(int2 o, float2 m, out float2 whole, out float2 middle)
+{
+    whole = middle = float2(0.0, 0.0);
+    float2x2 to_A;
+    float angle = turn_at(o, m, to_A);
+    const float d = determinant(to_A);
+    const bool bent = angle == 0.0 && (d <= 0.4 || d >= 2.0);
+    int2 q = o;
+    float2 mq = m;
+    [branch] if (bent)
+    {
+        [branch] if (!goes_on(o))
+            return false;
+        [loop] for (int i = 0; i < 24 && angle == 0.0; ++i)
+        {
+            q = o + DIRS[i & 7] * (i < 8 ? 5 : i < 16 ? 13 : 30);
+            mq = mB(q);
+            angle = turn_at(q, mq, to_A);
+        }
+    }
+    // (On its own, before what looks for the whole: both sides of an `||` are worked out, at every texel.)
+    [branch] if (angle == 0.0)
+        return false;
+    [branch] if (!moves_as(q, length(float2(to_A[0][0] - 1.0, to_A[1][0])), whole))
+        return false;
+    middle = float2(q) - from_middle(to_A, mq, whole);
+    // (Once more from near there, where nothing is bent.)
+    q = int2(round(lerp(float2(q), middle, 0.7)));
+    mq = mB(q);
+    float2x2 inner;
+    if (turn_at(q, mq, inner) > 0.0)
+    {
+        to_A = inner;
+        middle = float2(q) - from_middle(to_A, mq, whole);
+    }
+    const float2 r = from_middle(to_A, m, whole);
+    return !bent || length(float2(o) - middle - r) < 0.5 * length(r) + 2.0;
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)
 {
     const int2 o = int2(id.xy);
@@ -270,7 +336,8 @@ int2 around(int i) { return i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i -
         }
     }
     const float2 mo = mB(o);
-    float2 bm = nearest == 0 ? mo : mB(o + around(nearest));
+    int2 of = o + around(nearest); // whose motion it is
+    float2 bm = nearest == 0 ? mo : mB(of);
     // An object's edge texels carry a mix of its motion and the background's; they scattered half-way into the gap
     // beside it as a streak in the object's color. Where something clearly farther is within 2 texels, take, of the
     // texels about as near as the nearest, the one whose motion differs most from that farther thing's.
@@ -296,27 +363,29 @@ int2 around(int i) { return i == 0 ? int2(0, 0) : DIRS[(i - 1) & 7] * (1 + ((i -
             for (int j = 0; j < 17; ++j)
                 [branch] if (ds[j] > bd * 0.9)
                 {
-                    const float2 m = mB(o + around(j));
+                    const int2 q = o + around(j);
+                    const float2 m = mB(q);
                     const float e = length(m - fm);
                     if (e > best)
                     {
                         best = e;
                         bm = m;
+                        of = q;
                     }
                 }
         }
     }
     bd = max(bd, 0.0);
     dil[o] = float4(bm, bd, 1.0 + ratio((float2(o) + 0.5 - jitter) / float2(rsz), bd));
-    [branch] if (bd > 0.0 && dot(mo, mo) > 4.0)
+    [branch] if (bd > 0.0 && dot(bm, bm) > 0.01) // (a tenth of a pixel: a wheel's hub hardly moves)
     {
-        float2x2 to_A;
-        const float angle = turn_at(o, mo, to_A);
-        [branch] if (angle > 0.0)
+        // (One look is enough for most, before all the rest: on what turns no two places move alike.)
+        const float2 right = mB(of + int2(2, 0)) - bm;
+        [branch] if (dot(right, right) >= 0.04)
         {
-            float2 whole;
-            if (moves_as(o, length(float2(to_A[0][0] - 1.0, to_A[1][0])), whole))
-                dil[o] = float4(whole, max(ds[0], 0.0), TURNS);
+            float2 whole, middle;
+            if (turns_with(of, bm, whole, middle))
+                dil[o] = float4(whole, bd, TURNS + way_kept(middle - float2(o)));
         }
     }
     ownB[o] = float4(mo, ds[0], max(max(ds[1], ds[5]), max(ds[3], ds[7])));
@@ -358,21 +427,12 @@ void splat(float2 pos, uint key, float4 v)
     const int2 o = int2(id.xy);
     if (o.x >= int(rsz.x) || o.y >= int(rsz.y))
         return;
-    float4 v = dil[o];
+    const float4 v = dil[o];
     if (v.w < 0.5)
         return;
-    float k = v.w - 1.0;
-    float2 gone = share(k) * v.xy;
-    [branch] if (v.w >= TURNS)
-    {
-        k = 1.0;
-        float2x2 to_A;
-        const float2 m = ownB[o].xy;
-        const float angle = turn_at(o, m, to_A);
-        const float2 r = from_middle(to_A, m, v.xy);
-        gone = (1.0 - t) * v.xy + mul(part_of(to_A, angle, 1.0 - t), r) - r;
-        v.xy = gone;
-    }
+    // (What turns goes as the whole of it does: its outline does not turn.)
+    const float k = v.w >= TURNS ? 1.0 : v.w - 1.0;
+    const float2 gone = share(k) * v.xy;
     // The nearest texel at the time t wins a place (the road just behind a car has come nearer by B). Depths of one
     // band tie (2 %; at 20 % a wall's near part lost to its far one in a turn), and of those the slower texel wins -
     // what stands still on screen is what was in front. The low bits are the texel's own place, so that one alone
@@ -766,33 +826,47 @@ float differs(Texture2D<float4> tex, float2 q, float3 want, float e, float enoug
         u = share(ratio(c / lim, v.z));
     float2 m = v.xy * sc;
     float2 qA = c + (1.0 - u) * m, qB = c - u * m;
+    bool onlyB = false;
+    // The outline of what turns stays as it is, and is followed like any other thing's. What is inside it has turned:
+    // from the same place on it in B, `at`, back to where that was in B itself, and on to A.
     [branch] if (turns)
     {
-        // The texel of B that landed here lies up to a texel off (`aside`): from its own place that much, turned back
-        // to B and on to A.
-        qB = c - m;
-        const int2 from = texelB(qB);
-        const float2 mt = ownB[from].xy, whole = dil[from].xy;
-        qA = qB + mt * sc;
-        float2x2 to_A;
-        const float angle = dil[from].w >= TURNS ? turn_at(from, mt, to_A) : 0.0;
-        if (angle > 0.0)
+        const int2 at = texelB(qB);
+        bool within = true;
+        [unroll] for (int n = 0; n < 4; ++n)
         {
-            const float2 at = float2(from) + 0.5 - jitter, r = from_middle(to_A, mt, whole);
-            const float2x2 part = part_of(to_A, angle, u);
-            const float2 d = c / sc - at - u * whole + r - mul(part, r);
-            const float2 aside = float2(part[1][1] * d.x - part[0][1] * d.y, part[0][0] * d.y - part[1][0] * d.x) /
-                                 determinant(part);
-            qB = (at + aside) * sc;
-            qA = (at + mt + mul(to_A, aside)) * sc;
+            const int2 d = n < 2 ? int2(4 * n - 2, 0) : int2(0, 4 * n - 10);
+            within = within && dil[clamp(at + d, int2(0, 0), int2(rsz) - 1)].w >= TURNS;
         }
-        m = qA - qB;
-        v.xy = m / sc;
+        const int2 middle = at + way_of(dil[at].w);
+        float2x2 to_A;
+        const float angle = within ? turn_at(middle, motionB(middle), to_A) : 0.0;
+        [branch] if (angle > 0.0)
+        {
+            const float2 whole = v.xy;
+            const float2x2 part = part_of(to_A, angle, u);
+            const float2 r = from_middle(to_A, ownB[at].xy, whole) + qB / sc - (float2(at) + 0.5 - jitter);
+            const float2 rB = back(part, r), goes = mul(to_A, rB) - rB;
+            // (About there. The texel of B it leads to says where it went itself, and is up to a texel off, `aside`. If
+            // it is not of the thing, which ends there, the place is taken for one of the outline.)
+            const int2 from = texelB(qB + (rB - r) * sc);
+            const float2 p1 = float2(from) + 0.5 - jitter, m1 = ownB[from].xy;
+            [branch] if (length(m1 - whole - goes) < 2.0 + 0.25 * length(goes))
+            {
+                const float2 r1 = from_middle(to_A, m1, whole);
+                const float2 aside = back(part, c / sc - p1 - u * whole + r1 - mul(part, r1));
+                qB = (p1 + aside) * sc;
+                qA = (p1 + m1 + mul(to_A, aside)) * sc;
+                m = qA - qB;
+                v.xy = m / sc;
+                onlyB = dil[texelB(qA - whole * sc)].w < TURNS; // (A shows what is beside it there)
+            }
+        }
     }
     float zP = meters(v.z);
     const float thing_z = zP;
     float4 al = ownA[texelA(qA)], bl = ownB[texelB(qB)];
-    bool seenB = !hole, onlyB = false;
+    bool seenB = !hole;
     // The rim: B's motion was dilated, so what is right beside something nearer came here with that thing's motion, a
     // line of standing background round everything that moves otherwise. Where neither frame has the thing itself, this
     // is the background: its own motion.
