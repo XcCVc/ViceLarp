@@ -75,6 +75,10 @@ jobs:
   compare:
     if: contains(github.event.head_commit.message, '[compare]')
     runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [free, paced]
     timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
@@ -88,9 +92,9 @@ jobs:
           cache-on-failure: true
       - name: Build and run
         shell: bash
-        run: bash .github/perf/heavy.sh 6
+        run: bash .github/perf/heavy.sh 10 ${{ matrix.part }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: compare
+          name: compare-${{ matrix.part }}
           path: runs

@@ -27,32 +27,32 @@ for w in "${wanted[@]}"; do
   done
 done
 git reset -q --hard "$here"
+# modes.txt: "<job> <directory> <arms, by comma, or all> [setting=value ...]" a line; $2: the job's lines.
 mkdir -p runs
+mapfile -t modes < <(tr -d '\r' < ../perf/modes.txt | grep "^${2:-all} ")
 for ((r = 0; r < rounds; r++)); do
-  while read -r p test; do
-    [ -n "$p" ] || continue
-    for ((i = 0; i < ${#wanted[@]}; i++)); do
-      read -r name _ <<< "${wanted[$(((i + r) % ${#wanted[@]}))]}"
-      [ "$r" -gt 0 ] && [[ $test == *binds_what* ]] && continue
-      exe=$(ls exes/$name/$p/*.exe)
-      out="runs/$p.${test##*::}.$name.$r.txt"
-      timeout 400 "$exe" --ignored --nocapture --test-threads=1 "$test" < /dev/null > "$out" 2>&1 || echo "EXIT $? $out"
-    done
-  done < <(tr -d '\r' < ../perf/names-now.txt)
-done
-if [ -f ../perf/profile ]; then
-  export PATH="$PATH:/c/Program Files/LLVM/bin"
-  for w in "${wanted[@]}"; do
-    read -r name _ <<< "$w"
-    exe=$(ls exes/$name/larp-gpu/*.exe)
-    PERF_SAMPLE=1 timeout 400 "$exe" --ignored --nocapture --test-threads=1 "$(tr -d '\r' < ../perf/profile)" < /dev/null > "runs/profiled.$name.txt" 2>&1
-    rm -f spans-*
-    for s in stacks-*.txt; do python ../perf/profile.py "$exe" "$s" > "runs/profile.$name.${s#stacks-}"; done
-    for s in spans-*.txt; do mv $s "runs/spans.$name.${s#spans-}"; done; rm -f stacks-*
+  for m in "${modes[@]}"; do
+    read -r _ dir arms given <<< "$m"
+    mkdir -p "runs/$dir"
+    while read -r p test; do
+      [ -n "$p" ] || continue
+      for ((i = 0; i < ${#wanted[@]}; i++)); do
+        read -r name _ <<< "${wanted[$(((i + r) % ${#wanted[@]}))]}"
+        [ "$arms" = all ] || [[ ,$arms, == *,$name,* ]] || continue
+        [[ $test == *binds_what* ]] && { [ "$r" -gt 0 ] || [ "$m" != "${modes[0]}" ]; } && continue
+        exe=$(ls exes/$name/$p/*.exe)
+        out="runs/$dir/$p.${test##*::}.$name.$r.txt"
+        env $given timeout 400 "$exe" --ignored --nocapture --test-threads=1 "$test" < /dev/null > "$out" 2>&1 || echo "EXIT $? $out"
+      done
+    done < <(tr -d '\r' < ../perf/names-now.txt)
   done
-fi
-python ../perf/table.py runs | tee runs/table.txt
-grep -h "COMMANDS\|panicked\|test result: F\|WARN" runs/larp-gpu.* | sort | uniq -c | head -100
+done
+for m in "${modes[@]}"; do
+  read -r _ dir _ <<< "$m"
+  echo "##### $m"
+  python ../perf/table.py "runs/$dir" | tee "runs/$dir/table.txt"
+done
+grep -h "COMMANDS\|panicked\|test result: F\|WARN" runs/*/larp-gpu.* | sort | uniq -c | head -100
 # Red if a run did not end, or a test failed; not for anything else.
-for f in runs/larp-gpu.*; do grep -q "test result: ok" "$f" || { echo "NOT DONE $f"; tail -20 "$f"; bad=1; }; done
+for f in runs/*/larp-gpu.*; do grep -q "test result: ok" "$f" || { echo "NOT DONE $f"; tail -20 "$f"; bad=1; }; done
 exit ${bad:-0}

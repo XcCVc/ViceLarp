@@ -400,7 +400,12 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     let over = AtomicBool::new(false);
     let frame = AtomicU64::new(0);
     let recorders: Vec<Recorder> = (0..RECORDERS).map(Recorder::new).collect();
-    let [lists, frames, sent, registered, made]: [Times; 5] = Default::default();
+    let [lists, frames, sent, whole, drawn, registered, made]: [Times; 7] = Default::default();
+    // When each recorder was done, in nanoseconds from `start`.
+    let start = Instant::now();
+    let done: [AtomicU64; RECORDERS] = Default::default();
+    // `HEAVY_PACE`: microseconds from one frame's start to the next's, as a display's or a limiter's.
+    let pace = std::env::var("HEAVY_PACE").ok().and_then(|p| p.parse().ok()).map(std::time::Duration::from_micros);
     let streaming = [registered, made];
     let kind = match streams {
         Streams::Nothing => "standing ",
@@ -414,6 +419,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
         sampler::this_thread("submitter");
         for r in &recorders {
             let (begin, end, over, frame, lists, frames) = (&begin, &end, &over, &frame, &lists, &frames);
+            let done = &done[r.number];
             s.spawn(move || {
                 sampler::this_thread("recorder");
                 loop {
@@ -432,6 +438,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
                         }
                     };
                     if n < WARM { record() } else { frames.time(record) }
+                    done.store(start.elapsed().as_nanos() as u64, Relaxed);
                     end.wait();
                 }
             });
@@ -451,15 +458,31 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
                 end2.wait();
             }
         });
+        let mut next = Instant::now();
         for n in 0..FRAMES + WARM {
             frame.store(n as u64, Relaxed);
             sampler::ON.store(n >= WARM, Relaxed);
+            if let Some(pace) = pace {
+                std::thread::sleep(next.saturating_duration_since(Instant::now()));
+                next = Instant::now().max(next) + pace;
+            }
             begin.wait();
+            let from = start.elapsed().as_nanos() as u64;
             end.wait();
             let all: Vec<This> = recorders.iter().flat_map(|r| r.lists.iter().map(|l| l[1].0)).collect();
             // As the title's queue sends them (`crate::queue`).
             let submit = || crate::host::sendprep::execute(host, &all, crate::queues::GRAPHICS);
+            let sending = start.elapsed().as_nanos() as u64;
             if n < WARM { submit() } else { sampler::span("submission", 6000, || sent.time(submit)) }
+            if n >= WARM {
+                // From the frame's start until all its lists are sent, with the streaming thread's part
+                // and without.
+                let to = start.elapsed().as_nanos() as u64;
+                let recorded = done.iter().map(|d| d.load(Relaxed)).max().unwrap_or(from);
+                for (times, nanos) in [(&whole, to - from), (&drawn, recorded - from + (to - sending))] {
+                    times.0.lock().unwrap().push((nanos as f64 / 1000.0, nanos as f64 / 1000.0));
+                }
+            }
             crate::frame::next();
         }
         over.store(true, Relaxed);
@@ -472,6 +495,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
     // SAFETY: a plain query.
     unsafe { host.device.GetDeviceRemovedReason() }.expect("the device");
     eprintln!("HEAVY {kind} | microseconds:            median       p99      most");
+    eprintln!("HEAVY {kind} | the whole frame      {}", whole.say());
+    eprintln!("HEAVY {kind} | recorded and sent    {}", drawn.say());
     eprintln!("HEAVY {kind} | a recorder's frame   {}", frames.say());
     eprintln!("HEAVY {kind} | a list of {DRAWS} draws  {}", lists.say());
     eprintln!("HEAVY {kind} | the submission       {}", sent.say());
@@ -563,8 +588,17 @@ fn time_heavy_frame() {
     let mut textures = Textures((0..TEXTURES).map(|_| None).collect(), Default::default(), vec![0; TEXTURES]);
     eprintln!("HEAVY {} draws a frame on {RECORDERS} threads", RECORDERS * LISTS * DRAWS);
     quiet(host.device.as_raw(), VIEWING);
-    for streams in [Streams::Nothing, Streams::Placed, Streams::Bursts, Streams::Objects] {
-        heavy(host, &scene, &mut textures, streams);
+    // `HEAVY_SCENES`: those named, else all.
+    let wanted = std::env::var("HEAVY_SCENES").unwrap_or_else(|_| "standing,streaming,bursts,objects".into());
+    for (name, streams) in [
+        ("standing", Streams::Nothing),
+        ("streaming", Streams::Placed),
+        ("bursts", Streams::Bursts),
+        ("objects", Streams::Objects),
+    ] {
+        if wanted.split(',').any(|w| w == name) {
+            heavy(host, &scene, &mut textures, streams);
+        }
     }
     assert!(crate::heapfeed::made(), "the graphics heap is fed");
 }

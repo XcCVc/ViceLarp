@@ -14,7 +14,7 @@ for f in sorted(glob.glob(sys.argv[1] + "/larp-gpu.time_heavy_frame.*.txt")):
         what = re.match(r"(.*?)\s+([\d.]+)\s+([\d.]+)\s+([\d.]+)$", p[1])
         own = [float(x) for x in p[2].split()[1:]]
         rows[(p[0].split()[1], what[1])][name][int(turn)] = ([float(what[i]) for i in (2, 3, 4)] + own, p[3])
-first = names[0] if "base" not in names else "base"
+first = next((n for n in ("base", "lookup") if n in names), names[0])
 for key, by in rows.items():
     print("\n#", *key, "(us: median, p99, longest; the thread's own: median, p99, longest)")
     for name in sorted(by, key=lambda n: (n != first, n)):
