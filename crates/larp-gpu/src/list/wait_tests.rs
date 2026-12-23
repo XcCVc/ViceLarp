@@ -781,3 +781,99 @@ fn a_flight_that_lands_under_the_plan_leaves_no_title_bytes_behind() {
     let name = "a_flight_that_lands_under_the_plan_leaves_no_title_bytes_behind";
     read_through_another_copy(name, 0, "taken off the card's plan 0 times");
 }
+
+/// A flight lands while the next submission puts the title's bytes in beside what it writes, and
+/// takes the copy's snapshot with it. The submission goes on: it does not wait for the flight
+/// behind it, which has nothing to do with the range, and both the card's bytes and the title's
+/// are in the copy and in title memory.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_flight_that_lands_under_the_merge_makes_no_submission_wait() {
+    let name = "a_flight_that_lands_under_the_merge_makes_no_submission_wait";
+    crate::host::alone_in_process::alone(module_path!(), name, &[], || {
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        println!("D3D12 adapter: {}", adapter_name(host));
+        assert!(late(), "test requires deferred submissions");
+        let queue = queue(DIRECT);
+        let [at, elsewhere] = [(); 2].map(|()| watched_memory(4 * PAGE));
+        let [copy, other] = [at, elsewhere].map(|at| crate::shadow::find(at, 4096).expect("a copy of the buffer"));
+        assert!(!copy.carded(), "a copy with a snapshot");
+        let first = card_writes(host, &queue, &copy, (at, 4096), &[at + 1024]);
+        let behind = card_writes(host, &queue, &other, (elsewhere, 4096), &[elsewhere + 1024]);
+        assert_eq!(copy.pending_ranges(), 1);
+        title_writes(at);
+        let gone = std::rc::Rc::new(std::cell::Cell::new(false));
+        crate::shadow::BETWEEN_LOOKS.set(Some(Box::new({
+            let (gone, copy) = (gone.clone(), copy.clone());
+            move || {
+                drop(first);
+                gone.set(comes(|| copy.pending_ranges() == 0));
+            }
+        })));
+        card_reads(&queue, &[(&copy, at, 4096)]);
+        assert!(gone.get(), "the flight did not land between the merge's looks");
+        assert!(behind.is_closed(), "the submission waited for a flight that writes elsewhere");
+        let settles = crate::shadow::MERGE_SETTLES.each_ref().map(|n| n.load(Ordering::Relaxed));
+        assert_eq!(settles, [0; 4]);
+        assert_eq!(held(&copy, [at, at + 1024]), [TITLE, CARD]);
+        // SAFETY: the test's own memory.
+        assert_eq!([at, at + 1024].map(|at| unsafe { (at as *const u32).read_volatile() }), [TITLE, CARD]);
+        drop(behind);
+    });
+}
+
+/// Two flights write one copy: the first two pages, and a third. The title writes a word in the
+/// first page and one in the third. The next submission reads the first two through another copy,
+/// from the card by its plan, and the third through the written copy. The first flight lands after
+/// the title's word took that step off the plan, the second while the title's bytes go in beside
+/// it. The reading copy holds the page only the card wrote all the same, with nothing waited for.
+#[test]
+#[ignore = "requires a D3D12 adapter with enhanced barriers"]
+fn a_landing_under_the_merge_is_read_through_another_copy() {
+    let name = "a_landing_under_the_merge_is_read_through_another_copy";
+    crate::host::alone_in_process::alone(module_path!(), name, &[("LARP_CARD_TIMES", "1")], || {
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        println!("D3D12 adapter: {}", adapter_name(host));
+        assert!(late(), "test requires deferred submissions");
+        assert!(host.card_ready(), "test requires the card's own copies between buffers");
+        let queue = queue(DIRECT);
+        let (at, [written, read]) = two_copies(&queue);
+        let third = at + 2 * PAGE;
+        let words = [at, at + 1024, at + PAGE + 1024];
+        let first = card_writes(host, &queue, &written, (at, 2 * PAGE), &words[1..]);
+        let second = card_writes(host, &queue, &written, (third, PAGE), &[third + 1024]);
+        title_writes(at);
+        title_writes(third);
+        let landed = std::rc::Rc::new(std::cell::Cell::new([false; 2]));
+        let seen = landed.clone();
+        crate::host::AROUND_RECHECK.with(|h| {
+            h[1].set(Some(Box::new(move || {
+                drop(first);
+                let there = comes(|| !crate::host::in_the_air(at as usize, 2 * PAGE as usize));
+                seen.set([there, seen.get()[1]]);
+            })));
+        });
+        crate::shadow::BETWEEN_LOOKS.set(Some(Box::new({
+            let (seen, copy) = (landed.clone(), written.clone());
+            move || {
+                drop(second);
+                seen.set([seen.get()[0], comes(|| copy.pending_ranges() == 0)]);
+            }
+        })));
+        card_reads(&queue, &[(&read, at, 2 * PAGE), (&written, third, PAGE)]);
+        assert_eq!(landed.get(), [true; 2], "the flights did not land where this test needs them");
+        assert!(comes(|| written.pending_ranges() + read.pending_ranges() == 0));
+        let line = crate::submitzones::by_stage(1.0);
+        println!("{line}");
+        assert_eq!(held(&read, words), [TITLE, CARD, CARD]);
+        assert_eq!(held(&written, [third, third + 1024]), [TITLE, CARD]);
+        assert!(line.contains("no snapshot 0 times"), "{line}");
+        assert!(line.contains("going in 1 times"), "{line}");
+    });
+}

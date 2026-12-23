@@ -3269,14 +3269,17 @@ impl Shadow {
     /// snapshot, so the compare after the card ran takes them for the
     /// title's and not the shaders').
     ///
-    /// Why the caller must still settle the flights, if it must: a place
-    /// of [`MERGE_SETTLES`]. Pages done before that stay done.
-    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> Option<usize> {
+    /// The error: why the caller must still settle the flights, a place of
+    /// [`MERGE_SETTLES`]. Pages done before that stay done. Otherwise
+    /// whether flights landed meanwhile that wrote the copy: nothing is to
+    /// be waited for, but they wrote title memory since the submission asked
+    /// the write watch, which it must ask again.
+    pub(crate) fn merge_under_writes(&self, address: usize, len: usize, runs_left: &mut usize) -> Result<bool, usize> {
         let (start, end) = (self.start as usize, (self.start + self.len) as usize);
         let (from, to) = (address.max(start), (address + len).min(end));
         // Memory the GPU owns: the title's bytes are never put in.
         if from >= to || self.owned {
-            return None;
+            return Ok(false);
         }
         // Not the closed ranges ([`Shadow::closing`]): a card copy of a
         // flight writes them over whatever is put in now, and the step
@@ -3290,17 +3293,18 @@ impl Shadow {
                 .collect()
         };
         if busy.is_empty() {
-            return None;
+            return Ok(false);
         }
         #[cfg(test)]
         if let Some(then) = BETWEEN_LOOKS.take() {
             then();
         }
         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
-            return Some(0);
+            return Err(0);
         }
         let base = start / PAGE;
         let mut title = vec![0u8; PAGE];
+        let mut landed = false;
         for (a, e) in busy {
             // As the refresh itself asks (`update_free`): the journal if
             // the submission's asking covered the range, else the kernel,
@@ -3319,7 +3323,7 @@ impl Shadow {
                     .collect();
                 Some((now, stale))
             }) else {
-                return Some(1);
+                return Err(1);
             };
             for page in stale {
                 let (lo, hi) = ((page * PAGE).max(a), ((page + 1) * PAGE).min(e));
@@ -3350,7 +3354,7 @@ impl Shadow {
                     let held = unsafe { std::slice::from_raw_parts_mut(self.data.add(at), n) };
                     let runs = changed_runs(title, held);
                     if runs.len() > *runs_left {
-                        return Some(3);
+                        return Err(3);
                     }
                     *runs_left -= runs.len();
                     for (r, m) in runs {
@@ -3361,7 +3365,26 @@ impl Shadow {
                     }
                 } else {
                     let Some(snapshot) = before.as_mut() else {
-                        return Some(2);
+                        // The flights that wrote the copy landed since
+                        // `busy` was taken. A landing puts what the card
+                        // changed into title memory first (`relay_merge`),
+                        // then takes the ranges out of `pending`, and with
+                        // the last one drops the snapshot under the same
+                        // hold of that lock (`copy_back_done`). So title
+                        // memory has the card's bytes and the title's, the
+                        // copy has the card's, and the range is open: the
+                        // refresh that follows takes the page whole, by the
+                        // journal's note that brought us here. Only the
+                        // submitting thread, here now, declares a range
+                        // again. Settling for it would wait for every
+                        // flight in the air.
+                        drop(before);
+                        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
+                        if pending.iter().any(|r| r.0 < e && r.1 > a && !pending.closed(r)) {
+                            return Err(2);
+                        }
+                        landed = true;
+                        break;
                     };
                     // SAFETY: the snapshot's allocation holds the copy's
                     // bytes at the copy's offsets (`writing`), and these
@@ -3389,7 +3412,7 @@ impl Shadow {
                 }
             }
         }
-        None
+        Ok(landed)
     }
 
     /// At submission: copies what changed of `[address, address + len)`

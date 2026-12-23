@@ -187,15 +187,17 @@ pub(crate) fn merge_settled(why: usize, waited: std::time::Duration) {
 }
 
 /// With `LARP_CARD_TIMES`: since the last line, the submissions that asked the
-/// write watch again because the flights had landed that wrote the source of
-/// a step taken off the card's plan (`crate::host`'s `recheck_plan`).
-static ASKED_AGAIN: AtomicU64 = AtomicU64::new(0);
+/// write watch again, with nothing to wait for, because flights had landed:
+/// those that wrote the source of a step taken off the card's plan
+/// (`crate::host`'s `recheck_plan`); those that wrote a copy while the title's
+/// bytes were put in beside them (`Shadow::merge_under_writes`).
+static ASKED_AGAIN: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 
-/// In a submission that is timed (`LARP_CARD_TIMES`): counts it in
-/// [`ASKED_AGAIN`].
-pub(crate) fn asked_again() {
+/// In a submission that is timed (`LARP_CARD_TIMES`): counts it in a place
+/// of [`ASKED_AGAIN`].
+pub(crate) fn asked_again(why: usize) {
     if TIMED.with(|t| t.get()).is_some() {
-        ASKED_AGAIN.fetch_add(1, Ordering::Relaxed);
+        ASKED_AGAIN[why].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -364,14 +366,16 @@ pub(crate) fn by_stage(frames: f64) -> String {
     format!(
         "{:.2} in all, {:.1} submissions a frame; {}; prepared in {:.1} groups of lists a frame, each against \
          on average (at most): {}; flights settled for the title's bytes under shader writes: {}; the write watch \
-         asked again for flights landed under a step taken off the card's plan {} times",
+         asked again for flights landed under a step taken off the card's plan {} times, under the title's bytes \
+         going in {} times",
         total as f64 / 1e6 / frames,
         count as f64 / frames,
         parts.join(", "),
         groups as f64 / frames,
         looked.join(", "),
         settled.join(", "),
-        ASKED_AGAIN.swap(0, Ordering::Relaxed)
+        ASKED_AGAIN[0].swap(0, Ordering::Relaxed),
+        ASKED_AGAIN[1].swap(0, Ordering::Relaxed)
     )
 }
 

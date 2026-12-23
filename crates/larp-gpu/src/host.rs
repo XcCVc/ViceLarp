@@ -10302,9 +10302,11 @@ fn blocked_by(
 /// may write and that the title wrote since it was last copied. The
 /// refresh leaves ranges shaders are writing alone (`Shadow::update`), so
 /// the title's bytes there would reach the card a submission late. The bytes
-/// are put in beside the flights' writes; where that could not be done, why
-/// ([`crate::shadow::MERGE_SETTLES`]).
-fn stale_under_flights(runs: &[&HostList]) -> Option<usize> {
+/// are put in beside the flights' writes; the error: why that could not be
+/// done ([`crate::shadow::MERGE_SETTLES`]) and the flights are to be settled.
+/// Otherwise whether some of them landed meanwhile, and the asking is to be
+/// made again.
+fn stale_under_flights(runs: &[&HostList]) -> Result<bool, usize> {
     use std::sync::Arc;
     // Per copy, the span of what is refreshed (a flush brings that much
     // up to date at most).
@@ -10334,9 +10336,13 @@ fn stale_under_flights(runs: &[&HostList]) -> Option<usize> {
     // runs go up to copies in the card's memory, each a copy of its own
     // there.
     let mut runs_left = 512;
-    let why = spans.iter().find_map(|(shadow, from, to)| shadow.merge_under_writes(*from, *to - *from, &mut runs_left))?;
-    crate::shadow::MERGE_SETTLES[why].fetch_add(1, Ordering::Relaxed);
-    Some(why)
+    let mut landed = false;
+    for (shadow, from, to) in &spans {
+        landed |= shadow.merge_under_writes(*from, *to - *from, &mut runs_left).inspect_err(|&why| {
+            crate::shadow::MERGE_SETTLES[why].fetch_add(1, Ordering::Relaxed);
+        })?;
+    }
+    Ok(landed)
 }
 
 /// A fence signal on a queue ([`late`]): goes behind the flights in the
@@ -14999,21 +15005,31 @@ impl Host {
                         CARD_ORDER[7].fetch_add(waited.as_micros() as u64, Ordering::Relaxed);
                         settled += waited;
                     } else {
-                        crate::submitzones::asked_again();
+                        crate::submitzones::asked_again(0);
                     }
                     crate::watch::ask_once(ranges);
                 }
                 // Behind flights: the title wrote memory that a flight's shaders
                 // may write too, and this submission refreshes it. The flights
                 // are settled, and the asking made again: the copy-back wrote
-                // title memory, which other copies of it must see.
-                if behind && let Some(why) = stale_under_flights(runs) {
-                    let settling = std::time::Instant::now();
-                    self.settle(&mut submitted, WHY_STALE);
-                    let waited = settling.elapsed();
-                    settled += waited;
-                    crate::submitzones::merge_settled(why, waited);
-                    crate::watch::ask_once(ranges);
+                // title memory, which other copies of it must see. Where a
+                // flight landed by itself meanwhile, only the asking is.
+                if behind {
+                    match stale_under_flights(runs) {
+                        Err(why) => {
+                            let settling = std::time::Instant::now();
+                            self.settle(&mut submitted, WHY_STALE);
+                            let waited = settling.elapsed();
+                            settled += waited;
+                            crate::submitzones::merge_settled(why, waited);
+                            crate::watch::ask_once(ranges);
+                        }
+                        Ok(true) => {
+                            crate::submitzones::asked_again(1);
+                            crate::watch::ask_once(ranges);
+                        }
+                        Ok(false) => {}
+                    }
                 }
             });
         }
