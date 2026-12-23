@@ -667,6 +667,23 @@ float differs(Texture2D<float4> tex, float2 q, float3 want, float e, float enoug
         e = min(e, off(want, bilinear(tex, q + float2((k & 1) != 0 ? 1.0 : -1.0, k > 1 ? 1.0 : -1.0)).rgb));
     return e;
 }
+// Whether more round `c` stands still, of what moves by `m` behind it, as over a map: at two of 16 places a 60th and a
+// 30th of the picture's height away. (A post that has come to where another was looks so too, only as wide as it is.)
+bool stands_round(float2 c, float2 m)
+{
+    static const float2 WAYS[4] = {float2(1.0, 0.0), float2(0.7, 0.7), float2(0.0, 1.0), float2(-0.7, 0.7)};
+    uint n = 0u;
+    [loop] for (int k = 0; k < 16 && n < 2u; ++k)
+    {
+        const float2 q = c + WAYS[k & 3] * ((k & 4) != 0 ? -1.0 : 1.0) * (k < 8 ? 1.0 : 2.0) * float(osz.y) / 60.0;
+        [branch] if (inside(q) && inside(q + m))
+        {
+            const float3 b = fetch(frameB, int2(q)).rgb;
+            n += off(b, bilinear(frameA, q + m).rgb) > max(12.0, 5.0 * off(fetch(frameA, int2(q)).rgb, b)) ? 1u : 0u;
+        }
+    }
+    return n > 1u;
+}
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
 {
     if (gi == 0u)
@@ -680,6 +697,7 @@ float differs(Texture2D<float4> tex, float2 q, float3 want, float e, float enoug
     const int2 p = int2(id.xy) + int2((osz / 2u + 4u) % 8u) - 8;
     const bool there = p.x >= 0 && p.y >= 0 && p.x < int(osz.x) && p.y < int(osz.y);
     uint is_ = 0u; // 1: stands still, 2: may
+    bool would = false; // stand still, if A's thing is what B has where A's move before leads to, which nothing says
     if (there)
     {
         const float2 c = float2(p) + 0.5, sc = float2(osz) / float2(rsz);
@@ -722,6 +740,9 @@ float differs(Texture2D<float4> tex, float2 q, float3 want, float e, float enoug
                         bool of_it = length(at_b.xy - mf) < max(float(rsz.y) / 120.0, 1.0);
                         [branch] if (!of_it)
                         {
+                            const float4 first_b = at_b;
+                            const float2 first = from;
+                            const float first_e = e;
                             mf = at_b.xy;
                             from = c - mf * sc;
                             at_b = ownB[texelB(from)];
@@ -730,6 +751,12 @@ float differs(Texture2D<float4> tex, float2 q, float3 want, float e, float enoug
                                 e = off(a, bilinear(frameB, from).rgb);
                                 [branch] if (e >= counts)
                                     of_it = all_as_far(c, meters(ah.z));
+                            }
+                            [branch] if (!of_it && inside(first) && same_thing(first_b, first_b.xy, ah.z, ah.xy))
+                            {
+                                const float d = differs(frameB, first, a, first_e, enough);
+                                [branch] if (d > 12.0 && same < 0.2 * d)
+                                    would = stands_round(c, mb);
                             }
                         }
                         [branch] if (of_it && inside(from) && same_thing(at_b, at_b.xy, ah.z, ah.xy))
@@ -751,7 +778,10 @@ float differs(Texture2D<float4> tex, float2 q, float3 want, float e, float enoug
     }
     GroupMemoryBarrierWithGroupSync();
     if (there)
-        still[p] = (is_ == 1u && stand > 3u) || (is_ == 2u && stand > 4u && stand > 4u * go) ? 1u : 0u;
+    {
+        const bool of_map = would && stand > 40u && go == 0u; // (over what one frame alone shows)
+        still[p] = (is_ == 1u && stand > 3u) || (is_ == 2u && stand > 4u && stand > 4u * go) || of_map ? 1u : 0u;
+    }
 }
 #else
 [numthreads(8, 8, 1)] void main(uint3 id : SV_DispatchThreadID)

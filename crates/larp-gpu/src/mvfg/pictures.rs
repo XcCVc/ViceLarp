@@ -619,6 +619,33 @@ fn every_generated_picture_is_one_of_its_own_time_and_near_the_true_one() {
     }
 }
 
+/// The interface in the picture stays where it is over what only one of the two frames shows as well: a map while a fence
+/// goes by behind it. (Its own pixels were at 21.2 dB while nothing was taken for standing still there.)
+#[test]
+fn a_map_stays_where_it_is_over_what_one_frame_alone_shows() {
+    const ROWS: u32 = 144;
+    let Some(card) = Card::new() else { return };
+    let Some(shared) = card.passes(SOURCE) else { return };
+    let (size, render) = sizes(ROWS);
+    let generator = Generator::new(&card, shared, size, render);
+    let scene = super::scenes::all().into_iter().find(|s| s.name == "fence and interface").expect("the scene");
+    let drawn = Drawn::new(&scene, Interface::InPicture, ROWS, &[2], 2);
+    let inputs = [0, 1].map(|i| Inputs::new(&card, &drawn.given[i], size, render));
+    let m = measure(&generator, &drawn, &inputs, 2, false);
+    // Its own: hardly anything of what is behind them comes through.
+    let over = [0.0, 255.0].map(|v| {
+        let mut p: Picture = vec![[v; 3]; (size[0] * size[1]) as usize];
+        scene.interface(&mut p, size);
+        p
+    });
+    let own: Vec<bool> = over[0].iter().zip(&over[1]).map(|(black, white)| white[0] - black[0] < 40.0).collect();
+    for (k, picture) in m.made.iter().enumerate() {
+        let near = psnr(picture, &drawn.truth[&sixtieth(k + 1, 3)].picture, Some(&own));
+        println!("picture {}: the interface's own pixels {near:.2} dB", k + 1);
+        assert!(near > 21.35, "picture {}: the interface's own pixels {near} dB", k + 1);
+    }
+}
+
 /// After a cut there is no frame to generate from: nothing is, the pictures' textures keep what they had, and the
 /// generation says so. The frame after it is generated to as ever.
 #[test]
