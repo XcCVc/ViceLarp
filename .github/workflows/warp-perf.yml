@@ -122,7 +122,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        part: [title300, title1000]
+        part: [title]
     timeout-minutes: 60
     steps:
       - uses: actions/checkout@v4

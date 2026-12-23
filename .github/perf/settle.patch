@@ -1,0 +1,162 @@
+diff --git a/crates/larp-gpu/src/list/wait_tests.rs b/crates/larp-gpu/src/list/wait_tests.rs
+index 64ba7b1a..c91b76ef 100644
+--- a/crates/larp-gpu/src/list/wait_tests.rs
++++ b/crates/larp-gpu/src/list/wait_tests.rs
+@@ -625,3 +625,88 @@ fn the_titles_submissions_are_timed_by_stage() {
+         assert_eq!((l.in_the_air, l.pending, l.most_pending), (2, 6, 2));
+     });
+ }
++
++/// Title memory of the test's own, for the rest of its process, whose writes the kernel notes.
++fn watched_memory(bytes: usize) -> u64 {
++    use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
++    const MEM_WRITE_WATCH: u32 = 0x0020_0000;
++    // SAFETY: no memory of anyone else's.
++    let at = unsafe { VirtualAlloc(null(), bytes, MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
++    assert!(!at.is_null());
++    crate::shadow::register(at as usize, at as u64, bytes as u64);
++    at as u64
++}
++
++/// A flight lands while the next submission puts the title's bytes in beside what it writes, and
++/// takes the copy's snapshot with it. The submission goes on: it does not wait for the flight
++/// behind it, which has nothing to do with the range, and both the card's bytes and the title's
++/// are in the copy and in title memory.
++#[test]
++#[ignore = "requires a D3D12 adapter with enhanced barriers"]
++fn a_flight_that_lands_under_the_merge_makes_no_submission_wait() {
++    use windows::Win32::Graphics::Direct3D12::{ID3D12GraphicsCommandList2, D3D12_WRITEBUFFERIMMEDIATE_PARAMETER};
++    use windows::core::Interface;
++
++    let name = "a_flight_that_lands_under_the_merge_makes_no_submission_wait";
++    crate::host::alone_in_process::alone(module_path!(), name, &[], || {
++        const BYTES: usize = 1 << 18;
++        const RANGE: u64 = 4096;
++        const CARD: u32 = 0x1234_5678;
++        const TITLE: u32 = 0x5566_7788;
++        let Some(host) = host() else {
++            eprintln!("skipped: no host GPU here");
++            return;
++        };
++        println!("D3D12 adapter: {}", adapter_name(host));
++        assert!(late(), "test requires deferred submissions");
++        let queue = queue(DIRECT);
++        let ask = crate::askwhy::Ask::sized(crate::askwhy::Who::TableUav, RANGE);
++        let [at, elsewhere] = [(); 2].map(|()| watched_memory(BYTES));
++        let [copy, other] = [at, elsewhere].map(|at| crate::shadow::find(at, RANGE).expect("a copy of the buffer"));
++        assert!(!copy.carded(), "a copy with a snapshot");
++        // The flight that writes the range, and one behind it that writes another buffer.
++        let writes = |copy: &std::sync::Arc<crate::shadow::Shadow>, at: u64| {
++            let gate = QueueGate::new(host, GRAPHICS, TIMEOUT);
++            let next = list(DIRECT, false);
++            let to = crate::list::host_list(next.0).expect("a host list");
++            copy.refresh(to, at, RANGE, ask);
++            copy.gpu_writes(to, at, RANGE);
++            let to: ID3D12GraphicsCommandList2 = to.list.cast().expect("a list that writes numbers");
++            let number = D3D12_WRITEBUFFERIMMEDIATE_PARAMETER { Dest: copy.gpu(at + 1024), Value: CARD };
++            // SAFETY: a recording list; the number lies in the copy's buffer.
++            unsafe { to.WriteBufferImmediate(1, &number, None) };
++            submit(&queue, &next);
++            gate
++        };
++        let first = writes(&copy, at);
++        let behind = writes(&other, elsewhere);
++        assert_eq!(copy.pending_ranges(), 1);
++        // SAFETY: the test's own memory.
++        unsafe { (at as *mut u32).write_volatile(TITLE) };
++        let landed = std::rc::Rc::new(std::cell::Cell::new(false));
++        crate::shadow::BETWEEN_LOOKS.set(Some(Box::new({
++            let (landed, copy) = (landed.clone(), copy.clone());
++            move || {
++                drop(first);
++                let until = Instant::now() + TIMEOUT;
++                while copy.pending_ranges() > 0 && Instant::now() < until {
++                    sleep(Duration::from_millis(1));
++                }
++                landed.set(copy.pending_ranges() == 0);
++            }
++        })));
++        let next = list(DIRECT, false);
++        copy.refresh(crate::list::host_list(next.0).expect("a host list"), at, RANGE, ask);
++        submit(&queue, &next);
++        assert!(landed.get(), "the flight did not land between the merge's looks");
++        assert!(behind.is_closed(), "the submission waited for a flight that writes elsewhere");
++        let settles = crate::shadow::MERGE_SETTLES.each_ref().map(|n| n.load(Ordering::Relaxed));
++        assert_eq!(settles, [0; 4]);
++        let words = |bytes: &[u8]| [0, 1024].map(|i| u32::from_ne_bytes(bytes[i..i + 4].try_into().unwrap()));
++        // SAFETY: the test's own memory.
++        let title = unsafe { std::slice::from_raw_parts(at as *const u8, RANGE as usize) };
++        assert_eq!(words(title), [TITLE, CARD], "title memory");
++        assert_eq!(words(&copy.held_for_test(at, RANGE as usize)), [TITLE, CARD], "the copy");
++        drop(behind);
++    });
++}
+diff --git a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+index 32cb71f0..3bca0f32 100644
+--- a/crates/larp-gpu/src/shadow.rs
++++ b/crates/larp-gpu/src/shadow.rs
+@@ -264,6 +264,13 @@ pub(crate) static SMALL: [AtomicU64; 3] = [const { AtomicU64::new(0) }; 3];
+ /// takes for copies in the card's memory.
+ pub(crate) static MERGE_SETTLES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+ 
++#[cfg(test)]
++thread_local! {
++    /// For tests: done once by this thread's next `Shadow::merge_under_writes`,
++    /// between its look at the ranges shaders may be writing and the rest.
++    pub(crate) static BETWEEN_LOOKS: std::cell::Cell<Option<Box<dyn FnOnce()>>> = const { std::cell::Cell::new(None) };
++}
++
+ /// The host copies of big title buffers are in the card's own memory
+ /// (since one run showed it holds: the BVH skinning list went from 50.5 to
+ /// 4.5 ms on the card).
+@@ -3241,6 +3248,14 @@ impl Shadow {
+         })
+     }
+ 
++    /// The copy's `len` bytes at `address`, of one the processor maps.
++    #[cfg(test)]
++    pub(crate) fn held_for_test(&self, address: u64, len: usize) -> Vec<u8> {
++        assert!(!self.data.is_null() && address >= self.start && address + len as u64 <= self.start + self.len);
++        // SAFETY: inside the copy's mapping; nothing writes it now.
++        unsafe { std::slice::from_raw_parts(self.data.add((address - self.start) as usize), len) }.to_vec()
++    }
++
+     /// Where [`Shadow::stale_why`] says yes: puts the bytes the
+     /// title changed into the copy, in the ranges shaders may be writing,
+     /// and only those bytes, so that what the shaders write beside them
+@@ -3278,6 +3293,10 @@ impl Shadow {
+         if busy.is_empty() {
+             return false;
+         }
++        #[cfg(test)]
++        if let Some(then) = BETWEEN_LOOKS.take() {
++            then();
++        }
+         if self.watched.load(Ordering::Relaxed) == NOT_WATCHED {
+             MERGE_SETTLES[0].fetch_add(1, Ordering::Relaxed);
+             return true;
+@@ -3346,6 +3365,24 @@ impl Shadow {
+                     }
+                 } else {
+                     let Some(snapshot) = before.as_mut() else {
++                        // The flights that wrote the copy landed since
++                        // `busy` was taken. A landing puts what the card
++                        // changed into title memory first (`relay_merge`),
++                        // then takes the ranges out of `pending`, and with
++                        // the last one drops the snapshot under the same
++                        // hold of that lock (`copy_back_done`). So title
++                        // memory has the card's bytes and the title's, the
++                        // copy has the card's, and the range is open: the
++                        // refresh that follows takes the page whole, by the
++                        // journal's note that brought us here. Only the
++                        // submitting thread, here now, declares a range
++                        // again. Settling for it would wait for every
++                        // flight in the air.
++                        drop(before);
++                        let pending = self.pending.lock().unwrap_or_else(|e| e.into_inner());
++                        if !pending.iter().any(|r| r.0 < e && r.1 > a && !pending.closed(r)) {
++                            break;
++                        }
+                         MERGE_SETTLES[2].fetch_add(1, Ordering::Relaxed);
+                         return true;
+                     };
