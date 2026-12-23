@@ -288,8 +288,44 @@ pub(crate) fn ram_ok() -> bool {
 
 /// Samples the RAM state; returns whether it went from not ok to ok.
 fn sample_ram() -> bool {
+    let plenty =
+        ram_plenty_for(ram_plenty(), crate::host::physical_memory(), crate::host::available_commit_headroom());
+    if RAM_PLENTY.swap(plenty, Relaxed) != plenty {
+        tracing::info!(
+            plenty,
+            "upload memory: {}",
+            if plenty { "the PC has memory to spare, emptied heaps are kept" } else { "emptied heaps go back past the usual few" }
+        );
+    }
     let ok = crate::host::host_ram_ok();
     !RAM_OK.swap(ok, Relaxed) && ok
+}
+
+/// Whether the PC had memory to spare at the last sample ([`ram_plenty_for`]).
+static RAM_PLENTY: AtomicBool = AtomicBool::new(false);
+
+/// [`RAM_PLENTY`], for decisions made under a lock.
+pub(crate) fn ram_plenty() -> bool {
+    RAM_PLENTY.load(Relaxed)
+}
+
+/// The least installed for "to spare": more than a 16 GB PC has (one sold with 32 GB reports 31).
+const PLENTY_INSTALLED: u64 = 24 << 30;
+/// Free RAM and commit it begins at, and those it ends under.
+const PLENTY_FREE: u64 = 8 << 30;
+const PLENTY_LEFT: u64 = 5 << 30;
+
+/// Whether a PC of `phys` memory and `commit` bytes of commit headroom has memory to spare for
+/// upload heaps kept past the usual few, given whether it `had`. A probe without an answer: no.
+fn ram_plenty_for(had: bool, phys: Option<crate::host::PhysicalMemory>, commit: Option<u64>) -> bool {
+    let (Some(phys), Some(commit)) = (phys, commit) else { return false };
+    let least = if had { PLENTY_LEFT } else { PLENTY_FREE };
+    phys.total_bytes >= PLENTY_INSTALLED && phys.available_bytes.min(commit) >= least
+}
+
+#[cfg(test)]
+pub(crate) fn set_ram_plenty(plenty: bool) {
+    RAM_PLENTY.store(plenty, Relaxed);
 }
 
 // ---- Counters, said in one line.
@@ -375,8 +411,8 @@ fn sample() -> Step {
     if sample_ram() && crate::texevents::arena_waiting() {
         want(Job::UploadHeap);
     }
-    // Below the floor: kept empty upload heaps go, one a pass.
-    let trimmed = crate::perf_flags::upload_ahead() && !ram_ok() && crate::heaps::trim_one();
+    // Below the floor, or no memory to spare any more: kept empty upload heaps go, one a pass.
+    let trimmed = crate::perf_flags::upload_ahead() && crate::heaps::trim_one(ram_ok(), ram_plenty());
     SAMPLED[PENDING_RELEASE_MB].store(crate::heaps::handed_bytes() >> 20, Relaxed);
     if let Some(pools) = crate::texheap::pool_blocks() {
         for (p, [count, bytes]) in pools.iter().enumerate() {
@@ -503,5 +539,33 @@ mod tests {
             next_job(&[900; N], 1, &later, &failed, now, 1000),
             Pick::SleepUntil(now + Duration::from_millis(500))
         );
+    }
+
+    const GIB: u64 = 1 << 30;
+
+    fn memory(installed: u64, free: u64) -> Option<crate::host::PhysicalMemory> {
+        Some(crate::host::PhysicalMemory { total_bytes: installed, available_bytes: free })
+    }
+
+    /// A PC sold with 16 GB never has plenty, however much of it is free; one sold with 32 (Windows
+    /// reports a little under) has while it is free, by RAM and by commit.
+    #[test]
+    fn plenty_takes_more_than_sixteen_gigabytes_installed_and_much_of_it_free() {
+        assert!(!ram_plenty_for(false, memory(16 * GIB, 15 * GIB), Some(40 * GIB)));
+        assert!(!ram_plenty_for(true, memory(16 * GIB, 15 * GIB), Some(40 * GIB)));
+        assert!(ram_plenty_for(false, memory(31 * GIB, 12 * GIB), Some(20 * GIB)));
+        assert!(!ram_plenty_for(false, memory(31 * GIB, 7 * GIB), Some(20 * GIB)));
+        assert!(!ram_plenty_for(false, memory(31 * GIB, 12 * GIB), Some(7 * GIB)));
+    }
+
+    /// It ends when memory gets short, not at the first byte under the amount it began at; and a
+    /// probe that fails is no plenty.
+    #[test]
+    fn plenty_ends_when_memory_gets_short() {
+        assert!(ram_plenty_for(true, memory(31 * GIB, 6 * GIB), Some(6 * GIB)));
+        assert!(!ram_plenty_for(true, memory(31 * GIB, 4 * GIB), Some(20 * GIB)));
+        assert!(!ram_plenty_for(true, memory(31 * GIB, 12 * GIB), Some(4 * GIB)));
+        assert!(!ram_plenty_for(true, None, Some(20 * GIB)));
+        assert!(!ram_plenty_for(true, memory(31 * GIB, 12 * GIB), None));
     }
 }
