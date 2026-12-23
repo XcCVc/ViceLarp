@@ -457,10 +457,8 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
             begin.wait();
             end.wait();
             let all: Vec<This> = recorders.iter().flat_map(|r| r.lists.iter().map(|l| l[1].0)).collect();
-            let submit = || {
-                let (taken, order) = detach(&all);
-                host.execute_late(taken, order, crate::queues::GRAPHICS, [0; 2]);
-            };
+            // As the title's queue sends them (`crate::queue`).
+            let submit = || crate::host::sendprep::execute(host, &all, crate::queues::GRAPHICS);
             if n < WARM { submit() } else { sampler::span("submission", 6000, || sent.time(submit)) }
             crate::frame::next();
         }
@@ -709,8 +707,7 @@ fn a_heavy_frame_binds_what_the_title_wrote() {
             threads.into_iter().map(|t| t.join().unwrap()).collect()
         });
         let all: Vec<This> = recorders.iter().flat_map(|r| r.lists.iter().map(|l| l[1].0)).collect();
-        let (taken, order) = detach(&all);
-        host.execute_late(taken, order, crate::queues::GRAPHICS, [0; 2]);
+        crate::host::sendprep::execute(host, &all, crate::queues::GRAPHICS);
         // What the title named, in the order it named it.
         for (number, bound) in bound.iter().enumerate() {
             assert_eq!(bound.len(), LISTS * DRAWS * PARTS.len());
