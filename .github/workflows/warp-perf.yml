@@ -168,3 +168,26 @@ jobs:
         with:
           name: items-${{ matrix.part }}
           path: runs
+
+  layout:
+    if: contains(github.event.head_commit.message, '[layout]')
+    runs-on: windows-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - run: rustup toolchain install --no-self-update
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: perf-dec23
+          save-if: false
+      - name: Build and run
+        shell: bash
+        run: bash .github/perf/layout.sh 4
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: layout
+          path: runs
