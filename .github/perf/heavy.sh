@@ -42,9 +42,23 @@ for ((r = 0; r < rounds; r++)); do
         [[ $test == *binds_what* ]] && { [ "$r" -gt 0 ] || [ "$m" != "${modes[0]}" ]; } && continue
         exe=$(ls exes/$name/$p/*.exe)
         out="runs/$dir/$p.${test##*::}.$name.$r.txt"
-        env $given timeout 400 "$exe" --ignored --nocapture --test-threads=1 "$test" < /dev/null > "$out" 2>&1 || echo "EXIT $? $out"
+        env $given timeout 600 "$exe" --ignored --nocapture --test-threads=1 "$test" < /dev/null > "$out" 2>&1 || echo "EXIT $? $out"
       done
     done < <(tr -d '\r' < ../perf/names-now.txt)
+  done
+done
+# One more round, sampled.
+export PATH="$PATH:/c/Program Files/LLVM/bin"
+for m in "${modes[@]}"; do
+  [ -f ../perf/profile ] || break
+  read -r _ dir arms given <<< "$m"
+  for w in "${wanted[@]}"; do
+    read -r name _ <<< "$w"
+    exe=$(ls exes/$name/larp-gpu/*.exe)
+    env $given PERF_SAMPLE=1 timeout 600 "$exe" --ignored --nocapture --test-threads=1 "$(tr -d '\r' < ../perf/profile)" < /dev/null > "runs/$dir/profiled.$name.txt" 2>&1
+    rm -f spans-*
+    for s in stacks-*.txt; do python ../perf/profile.py "$exe" "$s" > "runs/$dir/profile.$name.${s#stacks-}"; done
+    for s in spans-*.txt; do mv $s "runs/$dir/spans.$name.${s#spans-}"; done; rm -f stacks-*
   done
 done
 for m in "${modes[@]}"; do

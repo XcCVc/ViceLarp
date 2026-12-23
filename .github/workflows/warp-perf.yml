@@ -92,7 +92,7 @@ jobs:
           cache-on-failure: true
       - name: Build and run
         shell: bash
-        run: bash .github/perf/heavy.sh 10 ${{ matrix.part }}
+        run: bash .github/perf/heavy.sh 5 ${{ matrix.part }}
       - uses: actions/upload-artifact@v4
         if: always()
         with:

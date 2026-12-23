@@ -1,3 +1,1 @@
-lookup 5714975f
-cut 5714975f patch=cut-alone.patch
-cutviews 5714975f patch=cut-views.patch
+release 5714975f patch=cut-alone.patch
