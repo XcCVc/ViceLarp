@@ -2738,7 +2738,10 @@ fn listed() {
             if let Some(g) = p.graphics.as_deref()
                 && (with_variant.contains(p.key()) || (quad_prewarm() && g.takes_quad_mask()))
             {
-                queue(&shared(Pending::quad_of(&p)), false);
+                let v = shared(Pending::quad_of(&p));
+                // A draw asked for the variant by its own key.
+                listed_drawn += u64::from(count_drawn && drawn_before(v.key()));
+                queue(&v, false);
                 variants += 1;
             }
             p
