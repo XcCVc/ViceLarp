@@ -1124,6 +1124,12 @@ fn next_job(batches: &mut Vec<WideBatch>) -> Option<Job> {
     job
 }
 
+/// How many threads are kept for [`wide`].
+fn kept_threads() -> usize {
+    static N: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *N.get_or_init(|| std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6))
+}
+
 fn workers() -> &'static Workers {
     static WORKERS: std::sync::OnceLock<Workers> = std::sync::OnceLock::new();
     static STARTED: std::sync::Once = std::sync::Once::new();
@@ -1132,8 +1138,7 @@ fn workers() -> &'static Workers {
         more: std::sync::Condvar::new(),
     });
     STARTED.call_once(|| {
-        let n = std::thread::available_parallelism().map_or(4, |n| n.get() / 4).clamp(2, 6);
-        for i in 0..n {
+        for i in 0..kept_threads() {
             let _ = std::thread::Builder::new().name(format!("larp-wide-{i}")).spawn(move || {
                 crate::host::frame_thread();
                 let workers = WORKERS.get().expect("made above");
@@ -1224,9 +1229,32 @@ fn wide(jobs: Vec<Job>) {
     WIDE_POOL[at + 2].fetch_add(started.elapsed().saturating_sub(ran).as_micros() as u64, Ordering::Relaxed);
 }
 
-/// [`wide`], for the host's own work on host copies (a submission's
-/// refreshes, the merge of what shaders wrote to card copies).
-pub(crate) fn wide_run(jobs: Vec<Box<dyn FnOnce() + Send>>) {
+/// The indices below `n` shared out over the kept threads and this one, and
+/// returns when all are done ([`wide`]: a submission's refreshes of host
+/// copies). `f` runs once on each thread that takes part, and is given the
+/// indices that thread does: the next one no thread has taken, each time it
+/// asks, so a long one holds no other up.
+///
+/// A job of [`wide`]'s for each refresh was three blocks of memory, three
+/// locks and six reads of the clock, for a refresh that mostly finds nothing
+/// written. Here a job is a thread's, and a refresh one count.
+pub(crate) fn wide_share(n: usize, f: impl Fn(&mut dyn Iterator<Item = usize>) + Send + Sync + 'static) {
+    let threads = n.min(kept_threads() + 1);
+    if threads < 2 {
+        return f(&mut (0..n));
+    }
+    let shared = Arc::new((f, std::sync::atomic::AtomicUsize::new(0)));
+    let jobs = (0..threads)
+        .map(|_| {
+            let shared = shared.clone();
+            Box::new(move || {
+                let (f, next) = &*shared;
+                // (Relaxed: what an index stands for was there before the
+                // jobs were handed over, under the queue's lock.)
+                f(&mut std::iter::from_fn(|| Some(next.fetch_add(1, Ordering::Relaxed)).filter(|&i| i < n)));
+            }) as Job
+        })
+        .collect();
     wide(jobs);
 }
 
@@ -5794,6 +5822,32 @@ pub(crate) fn near(va: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn indices_shared_out_are_done_once_each_by_the_time_it_returns() {
+        for n in [0, 1, 2, 3, 7, 1000] {
+            let done: Arc<Vec<AtomicU64>> = Arc::new((0..n).map(|_| AtomicU64::new(0)).collect());
+            let threads = Arc::new(AtomicU64::new(0));
+            std::thread::scope(|s| {
+                for _ in 0..3 {
+                    let (done, threads) = (done.clone(), threads.clone());
+                    s.spawn(move || {
+                        for _ in 0..20 {
+                            let (done, threads) = (done.clone(), threads.clone());
+                            wide_share(n, move |mine| {
+                                threads.fetch_add(1, Ordering::Relaxed);
+                                for i in mine {
+                                    done[i].fetch_add(1, Ordering::Relaxed);
+                                }
+                            });
+                        }
+                    });
+                }
+            });
+            assert!(done.iter().all(|d| d.load(Ordering::Relaxed) == 60), "{n}: {done:?}");
+            assert!(threads.load(Ordering::Relaxed) <= 60 * (kept_threads() as u64 + 1));
+        }
+    }
 
     /// Title buffers as the title registers them: pools with buffers inside
     /// them, buffers side by side, two at one start, one across another's

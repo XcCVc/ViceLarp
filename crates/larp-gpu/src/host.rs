@@ -10858,8 +10858,8 @@ fn late_line(frames: f64) {
         let lw: Vec<f64> = crate::watch::LOCK_WAITS.iter().map(|r| r.swap(0, Ordering::Relaxed) as f64).collect();
         tracing::debug!(
             "the refreshes spread over threads per frame: {:.1} flushes, {:.1} ms of wall time, \
-             {:.0} jobs (a copy each) of {:.1} ms in all (so {:.1} threads at once on average), the longest job of each \
-             flush {:.1} ms summed, the submitting thread in jobs itself {:.1} ms (it stood {:.1} ms waiting for the \
+             {:.0} copies in {:.1} ms of all threads (so {:.1} threads at once on average), the longest thread of each \
+             flush {:.1} ms summed, the submitting thread in them itself {:.1} ms (it stood {:.1} ms waiting for the \
              others); waits for the guards' lock {:.1} ms ({:.0} of 0.1 ms or more), for the write-watch journal's {:.1} \
              ms ({:.0}), all threads",
             w[0] / frames,
@@ -17943,10 +17943,10 @@ impl HostList {
 /// title's threads.
 const WIDE_FROM: usize = 4;
 
-/// Since the last frame-rate line: flushes spread
-/// over threads, their wall time (us), their jobs (a copy each), the jobs'
-/// summed time, the longest job of each flush summed, and the time the
-/// submitting thread spent in jobs itself.
+/// Since the last frame-rate line: flushes spread over threads, their wall
+/// time (us), their copies, the threads' summed time, the longest thread's
+/// of each flush summed, and the time the submitting thread spent in them
+/// itself.
 static WIDE_REFRESH: [std::sync::atomic::AtomicU64; 6] = [const { std::sync::atomic::AtomicU64::new(0) }; 6];
 
 /// A submission's refreshes not done yet, merged per buffer copy into the
@@ -18049,17 +18049,18 @@ impl Batch {
         if let Some(moved) = self.refreshes.get(at) {
             self.index.insert(std::sync::Arc::as_ptr(&moved.shadow) as usize, at);
         }
-        PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
+        let started = std::time::Instant::now();
+        Self::copied(Self::update(&gathered));
+        PREPARING[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
     }
 
-    /// Brings what was gathered for a copy up to date, timed. Returns the
-    /// nanoseconds it took, for the caller to count: the small flush adds
-    /// them, a wide flush discards them and counts its wall time instead
-    /// (see [`count_wide_wall`]), so this never writes `PREPARING[0]`
-    /// itself. The bytes copied still go in `PREPARING[1]`.
-    fn update(gathered: Gathered) -> u64 {
-        let Gathered { shadow, from, to, .. } = &gathered;
-        let mut took_ns = 0u64;
+    /// Brings what was gathered for a copy up to date and returns the bytes
+    /// copied. The callers count the time ([`PREPARING`]), once for all the
+    /// copies of a flush: most refreshes find nothing written and take less
+    /// than reading the clock around them does.
+    fn update(gathered: &Gathered) -> u64 {
+        let Gathered { shadow, from, to, .. } = gathered;
+        let mut bytes = 0;
         // (Plain refreshes there were: `from` is their lowest address.)
         if from <= to {
             // Why it asks (`crate::askwhy`).
@@ -18069,27 +18070,24 @@ impl Batch {
             if why {
                 crate::askwhy::begin();
             }
-            let started = std::time::Instant::now();
-            let copied = shadow.update(*from, to - from);
-            let took = started.elapsed();
             #[cfg(feature = "diagnostics")]
-            let us = took.as_micros() as u64;
+            let started = std::time::Instant::now();
+            bytes += shadow.update(*from, to - from) as u64;
+            #[cfg(feature = "diagnostics")]
+            let us = started.elapsed().as_micros() as u64;
             #[cfg(feature = "diagnostics")]
             if why {
                 crate::askwhy::end(shadow, *from, *to, &gathered.members, crate::askwhy::Unit::Update);
             }
             #[cfg(feature = "diagnostics")]
             crate::copystat::range(*from, to - from, us, 0);
-            took_ns += took.as_nanos() as u64;
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-            larp_core::hitches::add(larp_core::hitches::Counter::UploadBytes, copied as u64);
         }
         if !gathered.exact.is_empty() {
+            #[cfg(feature = "diagnostics")]
             let started = std::time::Instant::now();
             let (ranges, copied, busy) = shadow.take_exact(&gathered.exact);
-            let took = started.elapsed();
             #[cfg(feature = "diagnostics")]
-            crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, took.as_micros() as u64);
+            crate::rootsize::taken_exact(ranges, copied as u64, busy as u64, started.elapsed().as_micros() as u64);
             #[cfg(not(feature = "diagnostics"))]
             let _ = (ranges, busy);
             #[cfg(feature = "diagnostics")]
@@ -18098,11 +18096,17 @@ impl Batch {
                 let high = gathered.exact.iter().map(|r| r.1).max().unwrap_or(0);
                 crate::askwhy::end(shadow, low, high, &gathered.exact_members, crate::askwhy::Unit::Exact);
             }
-            took_ns += took.as_nanos() as u64;
-            PREPARING[1].fetch_add(copied as u64, Ordering::Relaxed);
-            larp_core::hitches::add(larp_core::hitches::Counter::UploadBytes, copied as u64);
+            bytes += copied as u64;
         }
-        took_ns
+        bytes
+    }
+
+    /// Counts the bytes refreshes copied.
+    fn copied(bytes: u64) {
+        if bytes > 0 {
+            PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
+            larp_core::hitches::add(larp_core::hitches::Counter::UploadBytes, bytes);
+        }
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -18138,45 +18142,45 @@ impl Batch {
             // writes that copy and reads title memory, nothing of another's.
             // The time counted is the time it took, not the threads' sum.
             let started = std::time::Instant::now();
-            // Diagnostics ([`WIDE_REFRESH`]): each job's time, the longest,
-            // and the submitting thread's own share. The jobs' own
-            // nanoseconds are discarded (`update` returns them; a wide
-            // flush counts only its wall time, added once below through
-            // [`count_wide_wall`]), so overlapping flushes cannot rewrite
-            // each other's increments in `PREPARING[0]`.
+            // Diagnostics ([`WIDE_REFRESH`]): the threads' time, the longest
+            // thread's, and the submitting thread's own share. None of it
+            // goes in `PREPARING[0]`: a wide flush counts only its wall
+            // time, added once below through [`count_wide_wall`].
             let me = std::thread::current().id();
             let times = std::sync::Arc::new([const { std::sync::atomic::AtomicU64::new(0) }; 3]);
-            let n = self.refreshes.len() as u64;
-            let jobs: Vec<Box<dyn FnOnce() + Send>> = self
-                .refreshes
-                .drain(..)
-                .map(|gathered| {
-                    let times = times.clone();
-                    Box::new(move || {
-                        let at = std::time::Instant::now();
-                        let _ = Self::update(gathered);
-                        let us = at.elapsed().as_micros() as u64;
-                        times[0].fetch_add(us, Ordering::Relaxed);
-                        times[1].fetch_max(us, Ordering::Relaxed);
-                        if std::thread::current().id() == me {
-                            times[2].fetch_add(us, Ordering::Relaxed);
-                        }
-                    }) as Box<dyn FnOnce() + Send>
-                })
-                .collect();
-            crate::shadow::wide_run(jobs);
+            let n = self.refreshes.len();
+            let refreshes = std::sync::Arc::new(std::mem::take(&mut self.refreshes));
+            crate::shadow::wide_share(n, {
+                let (times, refreshes) = (times.clone(), refreshes.clone());
+                move |mine| {
+                    let at = std::time::Instant::now();
+                    Self::copied(mine.map(|i| Self::update(&refreshes[i])).sum());
+                    let us = at.elapsed().as_micros() as u64;
+                    times[0].fetch_add(us, Ordering::Relaxed);
+                    times[1].fetch_max(us, Ordering::Relaxed);
+                    if std::thread::current().id() == me {
+                        times[2].fetch_add(us, Ordering::Relaxed);
+                    }
+                }
+            });
+            // The jobs are done and gone: their memory is the next flush's.
+            if let Ok(mut refreshes) = std::sync::Arc::try_unwrap(refreshes) {
+                refreshes.clear();
+                self.refreshes = refreshes;
+            }
             let wall = started.elapsed().as_micros() as u64;
-            for (i, v) in [1, wall, n, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
-                .into_iter()
-                .enumerate()
+            for (i, v) in
+                [1, wall, n as u64, times[0].load(Ordering::Relaxed), times[1].load(Ordering::Relaxed), times[2].load(Ordering::Relaxed)]
+                    .into_iter()
+                    .enumerate()
             {
                 WIDE_REFRESH[i].fetch_add(v, Ordering::Relaxed);
             }
             count_wide_wall(&PREPARING[0], started.elapsed().as_nanos() as u64);
-        } else {
-            for gathered in self.refreshes.drain(..) {
-                PREPARING[0].fetch_add(Self::update(gathered), Ordering::Relaxed);
-            }
+        } else if !self.refreshes.is_empty() {
+            let started = std::time::Instant::now();
+            Self::copied(self.refreshes.drain(..).map(|gathered| Self::update(&gathered)).sum());
+            PREPARING[0].fetch_add(started.elapsed().as_nanos() as u64, Ordering::Relaxed);
         }
         if ahead {
             crate::watch::ask_ahead_done();
