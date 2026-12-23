@@ -1,0 +1,493 @@
+diff -ru a/crates/larp-gpu/src/descriptor/stage.rs b/crates/larp-gpu/src/descriptor/stage.rs
+--- a/crates/larp-gpu/src/descriptor/stage.rs	2026-12-23 10:11:03.629829220 +0000
++++ b/crates/larp-gpu/src/descriptor/stage.rs	2026-12-23 10:11:03.629829220 +0000
+@@ -609,6 +609,50 @@
+ static SEQ: AtomicU64 = AtomicU64::new(0);
+ static CHANGES: Mutex<VecDeque<(u64, u64, u64)>> = Mutex::new(VecDeque::new());
+ 
++/// How many address regions the changes are counted in ([`stamp`]), and the
++/// size of one: a title buffer lies in one or two, and what streams in
++/// elsewhere in the title's memory is in others.
++const REGIONS: usize = 1 << 14;
++const REGION_BYTES: u64 = 64 << 10;
++/// A change of more regions than this is counted once, for every address.
++const REGIONS_TOLD: u64 = 64;
++
++/// Changes told by the region they meet, and those told for every address.
++static REGION_CHANGES: [AtomicU32; REGIONS] = [const { AtomicU32::new(0) }; REGIONS];
++static WIDE_CHANGES: AtomicU32 = AtomicU32::new(0);
++
++/// The count of the region at `region * REGION_BYTES` (regions far apart share one:
++/// a change of either ends the answers of both).
++fn region_changes(region: u64) -> &'static AtomicU32 {
++    &REGION_CHANGES[(region ^ region >> 14) as usize % REGIONS]
++}
++
++/// As [`seq`], of the changes that can matter to an ask that begins at
++/// `address`: an answer of `crate::shadow`'s `find` taken while it was this
++/// is what `find` gives while it still is. A buffer that holds the ask holds
++/// its address, so every change of what answers it meets the address's region.
++/// (Two counts that only grow: the pair is the same only if neither moved.)
++///
++/// Acquire: pairs with the Release adds in [`stamp_changed`]. A thread that
++/// sees a change's count, or that anything told the change is over, sees the
++/// change in the table.
++pub(crate) fn stamp(address: u64) -> u64 {
++    u64::from(WIDE_CHANGES.load(Acquire)) << 32 | u64::from(region_changes(address / REGION_BYTES).load(Acquire))
++}
++
++/// Counts a change of `[start, end)` for [`stamp`]. Release: pairs with the
++/// Acquire loads there.
++fn stamp_changed(start: u64, end: u64) {
++    let (first, last) = (start / REGION_BYTES, (end - 1) / REGION_BYTES);
++    if last - first >= REGIONS_TOLD {
++        WIDE_CHANGES.fetch_add(1, Release);
++        return;
++    }
++    for region in first..=last {
++        region_changes(region).fetch_add(1, Release);
++    }
++}
++
+ /// The host copy that answers for addresses in `[start, end)` may be
+ /// another from now on (`crate::shadow`): the staged buffer views there
+ /// answer no more and are made again at their next use, and the answers
+@@ -619,6 +663,8 @@
+     if end <= start {
+         return;
+     }
++    // (After the change itself, as the count below.)
++    stamp_changed(start, end);
+     {
+         let mut log = CHANGES.lock().unwrap_or_else(|e| e.into_inner());
+         // Under the lock: the log's counts are in order. (After the change
+diff -ru a/crates/larp-gpu/src/draw.rs b/crates/larp-gpu/src/draw.rs
+--- a/crates/larp-gpu/src/draw.rs	2026-12-23 10:11:03.617829219 +0000
++++ b/crates/larp-gpu/src/draw.rs	2026-12-23 10:11:03.621829219 +0000
+@@ -590,9 +590,11 @@
+ /// Slots of a [`Memo`].
+ const MEMO_SLOTS: usize = 64;
+ 
+-/// The host copies `crate::shadow::find` gave a list's draws, by (address,
+-/// length), one per slot by a hash of the two (a later answer takes the
+-/// slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]). An answer stands while no change was told
++/// The windows outside buffers `crate::shadow::find` gave a list's draws, by
++/// (address, length), one per slot by a hash of the two (a later answer takes
++/// the slot); bytes of the fed heap are answered ahead of it ([`Memo::find`]),
++/// and the copies of title buffers are kept by `find` itself, for the thread
++/// and past the list. An answer stands while no change was told
+ /// (`crate::descriptor::stage::seq`: every change of what `find` answers
+ /// for an address is told, `crate::shadow`), in the frame it was given in.
+ /// Emptied when the count moves or the frame changes (at the next ask), and
+@@ -657,12 +659,10 @@
+             self.seq = seq;
+             self.frame = frame;
+         }
+-        if self.slots.is_empty() {
+-            self.slots.resize_with(MEMO_SLOTS, || None);
+-        }
+         let h = (address ^ address >> 17 ^ len.rotate_left(29)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+         let i = (h >> 58) as usize % MEMO_SLOTS;
+-        if let Some((a, l, shadow)) = &self.slots[i]
++        if self.filled > 0
++            && let Some((a, l, shadow)) = &self.slots[i]
+             && *a == address
+             && *l == len
+         {
+@@ -693,7 +693,10 @@
+             1,
+         );
+         let found = crate::shadow::find(address, len);
+-        if let Some(shadow) = &found {
++        if let Some(shadow) = found.as_ref().filter(|s| s.window()) {
++            if self.slots.is_empty() {
++                self.slots.resize_with(MEMO_SLOTS, || None);
++            }
+             if self.slots[i].is_none() {
+                 self.filled += 1;
+             }
+diff -ru a/crates/larp-gpu/src/shadow.rs b/crates/larp-gpu/src/shadow.rs
+--- a/crates/larp-gpu/src/shadow.rs	2026-12-23 10:11:03.605829219 +0000
++++ b/crates/larp-gpu/src/shadow.rs	2026-12-23 10:11:03.703550439 +0000
+@@ -2304,7 +2304,6 @@
+     }
+ 
+     /// Whether the copy is a window of memory in no known buffer.
+-    #[cfg(feature = "diagnostics")]
+     pub(crate) fn window(&self) -> bool {
+         self.window
+     }
+@@ -4167,6 +4166,96 @@
+     });
+ }
+ 
++/// Answers of [`lookup`] a thread keeps for title buffers' own copies, by the
++/// ask (address and end), each for as long as no change was told in its
++/// address's region (`crate::descriptor::stage::stamp`).
++///
++/// The recording threads name some thousands of vertex and index buffers a
++/// frame, the same ones in list after list and frame after frame, and each
++/// ask was the table's lock, which all of them write, and a search of the
++/// table. The answers the draw states kept (`crate::draw`'s `Memo`) went with
++/// every list, and with every change told anywhere: with the title streaming,
++/// thousands a frame.
++///
++/// An answer does not hold its copy (`Weak`): what the table lets go, or is
++/// let go because nothing else holds it, is not kept alive here. Windows
++/// outside buffers are not kept at all: they are let go when idle, and each
++/// ask notes their use ([`loose`]).
++struct Answers<T> {
++    slots: Vec<Answer<T>>,
++}
++
++struct Answer<T> {
++    address: u64,
++    /// 0: no answer (no ask ends there).
++    end: u64,
++    stamp: u64,
++    copy: std::sync::Weak<T>,
++}
++
++/// Places of a thread's answers, 32 bytes each: about the title buffers a
++/// frame names.
++const ANSWERS: usize = 1 << 13;
++
++impl<T> Answers<T> {
++    const fn new() -> Self {
++        Answers { slots: Vec::new() }
++    }
++
++    fn place(address: u64, end: u64) -> usize {
++        ((address ^ end.rotate_left(32)).wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 51) as usize % ANSWERS
++    }
++
++    /// The copy kept for `[address, end)`, given with `stamp`, the address's
++    /// now.
++    fn get(&self, address: u64, end: u64, stamp: u64) -> Option<Arc<T>> {
++        let a = self.slots.get(Self::place(address, end))?;
++        if a.address == address && a.end == end && a.stamp == stamp { a.copy.upgrade() } else { None }
++    }
++
++    /// Keeps `copy` for `[address, end)`, found after `stamp` was read.
++    fn keep(&mut self, address: u64, end: u64, stamp: u64, copy: &Arc<T>) {
++        if self.slots.is_empty() {
++            self.slots.resize_with(ANSWERS, || Answer { address: 0, end: 0, stamp: 0, copy: std::sync::Weak::new() });
++        }
++        self.slots[Self::place(address, end)] = Answer { address, end, stamp, copy: Arc::downgrade(copy) };
++    }
++}
++
++thread_local! {
++    static THREAD_ANSWERS: std::cell::RefCell<Answers<Shadow>> = const { std::cell::RefCell::new(Answers::new()) };
++}
++
++/// One ask of a thread for the copy that holds `[address, end)`: begun, then
++/// answered by what the thread keeps ([`Asking::kept`]) or by the table and
++/// kept ([`Asking::keep`]), in that order.
++///
++/// A copy whose buffer was let go, moved or replaced before the ask began is
++/// never given, whichever thread did that: the change moved the stamp before
++/// it was over, and the ask begins with the stamp. The stamp is read before
++/// the table is, too: an answer that a change passes while it is being
++/// looked for is kept with the stamp from before the change, and never given.
++struct Asking {
++    address: u64,
++    end: u64,
++    stamp: u64,
++}
++
++impl Asking {
++    fn begin(address: u64, end: u64, stamp: impl FnOnce(u64) -> u64) -> Self {
++        Asking { address, end, stamp: stamp(address) }
++    }
++
++    fn kept<T>(&self, answers: &std::cell::RefCell<Answers<T>>) -> Option<Arc<T>> {
++        answers.borrow().get(self.address, self.end, self.stamp)
++    }
++
++    /// Keeps `copy`, which the table gave since the ask began.
++    fn keep<T>(&self, answers: &std::cell::RefCell<Answers<T>>, copy: &Arc<T>) {
++        answers.borrow_mut().keep(self.address, self.end, self.stamp, copy);
++    }
++}
++
+ /// How the layer registers a title buffer (`crate::wcheap::registering`).
+ pub(crate) enum Registered {
+     /// Mirrored, as any title memory.
+@@ -4793,6 +4882,15 @@
+         KEPT_ASKS[0].fetch_add(1, Ordering::Relaxed);
+         return Some(Found::Kept(copy));
+     }
++    // A title buffer's copy the thread found before, with nothing changed
++    // where it lies since.
++    let asking = Asking::begin(address, end, crate::descriptor::stage::stamp);
++    if let Some(copy) = THREAD_ANSWERS.with(|a| asking.kept(a)) {
++        #[cfg(feature = "diagnostics")]
++        answers_check(address, len, end, asking.stamp, &copy);
++        note_small(&copy);
++        return Some(Found::Shared(copy));
++    }
+     // Not answered: the answers the table's change has ended go, with
+     // their copies, whatever this ask finds.
+     let opened = OPENED.load(Ordering::Acquire);
+@@ -4801,7 +4899,26 @@
+             kept.retain(|k| k.opened == opened);
+         }
+     });
+-    lookup(address, len, end).map(Found::Shared)
++    let copy = lookup(address, len, end)?;
++    if !copy.window && !copy.fed {
++        THREAD_ANSWERS.with(|a| asking.keep(a, &copy));
++    }
++    Some(Found::Shared(copy))
++}
++
++/// Diagnostics: a kept answer used is compared with the table's now, unless
++/// a change was told meanwhile; the first few that differ are said.
++#[cfg(feature = "diagnostics")]
++#[track_caller]
++fn answers_check(address: u64, len: u64, end: u64, stamp: u64, copy: &Arc<Shadow>) {
++    static SAID: AtomicU64 = AtomicU64::new(0);
++    let now = lookup(address, len, end);
++    if !now.as_ref().is_some_and(|now| Arc::ptr_eq(now, copy))
++        && crate::descriptor::stage::stamp(address) == stamp
++        && SAID.fetch_add(1, Ordering::Relaxed) < 16
++    {
++        tracing::warn!("host copies: the copy a thread kept for {address:#x}+{len:#x} is not the one the table has");
++    }
+ }
+ 
+ /// The first 64 KiB of the address space: never mapped on Windows (nor
+@@ -5795,6 +5912,232 @@
+ mod tests {
+     use super::*;
+ 
++    #[test]
++    fn a_kept_answer_ends_with_a_change_where_it_lies_and_with_its_copy() {
++        use crate::descriptor::stage::{changed, stamp};
++        // (Regions of 64 KiB that no other test tells changes in.)
++        const AT: u64 = 0x7A_0000_0000;
++        let copy = Arc::new(());
++        let mut answers = Answers::new();
++        let (address, end) = (AT + 0x1_2340, AT + 0x1_3340);
++        let get = |answers: &Answers<()>| answers.get(address, end, stamp(address)).is_some();
++        assert!(!get(&answers), "none yet");
++        let mut keep = |answers: &mut Answers<()>| answers.keep(address, end, stamp(address), &copy);
++        keep(&mut answers);
++        assert!(get(&answers));
++        assert_eq!(Arc::strong_count(&copy), 1, "not held");
++        assert!(answers.get(address, end + 1, stamp(address)).is_none(), "another ask");
++        // A buffer elsewhere comes and goes.
++        changed(AT + 0x40_0000, AT + 0x40_8000);
++        assert!(get(&answers));
++        // One that shares the region; one from below that reaches into it; one over all of it, wide.
++        for (start, end) in [(AT + 0x1_F000, AT + 0x1_F010), (AT + 0x800, AT + 0x1_0001), (AT, AT + (1 << 30))] {
++            changed(start, end);
++            assert!(!get(&answers), "{start:#x}..{end:#x}");
++            keep(&mut answers);
++            assert!(get(&answers));
++        }
++        // Told while it was looked for: the stamp read before the lookup is not the address's.
++        let before = stamp(address);
++        changed(address, address + 1);
++        answers.keep(address, end, before, &copy);
++        assert!(!get(&answers));
++        keep(&mut answers);
++        drop(copy);
++        assert!(!get(&answers), "its copy is gone");
++    }
++
++    /// What a thread that keeps answers is given while another lets buffers go, moves and
++    /// replaces them: never one whose buffer was gone before the ask began, and what the table
++    /// gives once the other is done.
++    #[test]
++    fn no_kept_answer_outlives_its_buffer_whichever_thread_lets_it_go() {
++        use crate::descriptor::stage::{changed, stamp};
++        const AT: u64 = 0x7C_0000_0000;
++        const PLACES: u64 = 24;
++        /// A buffer's copy, and when its buffer was gone (0: it is not).
++        struct Copy {
++            gone: AtomicU64,
++        }
++        type Table = std::sync::RwLock<BTreeMap<(u64, usize), (u64, Arc<Copy>)>>;
++        let table = Table::default();
++        // Goes up by one as each buffer is gone.
++        let clock = AtomicU64::new(1);
++        let copies = Mutex::new(Vec::<Arc<Copy>>::new());
++        let over = std::sync::atomic::AtomicBool::new(false);
++        let look = |address: u64, end: u64| {
++            table.read().unwrap().range(..=(address, usize::MAX)).rev().find(|(_, b)| b.0 >= end).map(|(_, b)| b.1.clone())
++        };
++        let put = |start: u64, resource: usize, len: u64| {
++            let copy = Arc::new(Copy { gone: AtomicU64::new(0) });
++            copies.lock().unwrap().push(copy.clone());
++            let mut table = table.write().unwrap();
++            let old = table.insert((start, resource), (start + len, copy));
++            let end = old.as_ref().map_or(0, |o| o.0).max(start + len);
++            changed(start, end);
++            old.map(|o| o.1)
++        };
++        let take = |start: u64, resource: usize| {
++            let mut table = table.write().unwrap();
++            let old = table.remove(&(start, resource));
++            if let Some(old) = &old {
++                changed(start, old.0);
++            }
++            old.map(|o| o.1)
++        };
++        let gone = |old: Option<Arc<Copy>>| {
++            if let Some(old) = old {
++                old.gone.store(clock.fetch_add(1, Ordering::SeqCst) + 1, Ordering::SeqCst);
++            }
++        };
++        let asks: Vec<(u64, u64)> = std::thread::scope(|s| {
++            let askers: Vec<_> = (0..3u64)
++                .map(|n| {
++                    let (clock, over, look) = (&clock, &over, &look);
++                    s.spawn(move || {
++                        let answers = std::cell::RefCell::new(Answers::new());
++                        let (mut kept, mut asked, mut i) = (0u64, 0u64, n);
++                        let mut done = false;
++                        loop {
++                            // Once more over all the places when the other thread is done.
++                            let last = over.load(Ordering::SeqCst);
++                            for _ in 0..PLACES * 2 {
++                                i += 1;
++                                let address = AT + i % PLACES * 0x1_0000 + i / PLACES % 2 * 0x4000;
++                                let end = address + 0x1000;
++                                let before = clock.load(Ordering::SeqCst);
++                                let asking = Asking::begin(address, end, stamp);
++                                let was_kept = asking.kept(&answers);
++                                let answer = was_kept.clone().or_else(|| {
++                                    let copy = look(address, end)?;
++                                    asking.keep(&answers, &copy);
++                                    Some(copy)
++                                });
++                                asked += 1;
++                                kept += u64::from(was_kept.is_some());
++                                if let Some(answer) = &answer {
++                                    let gone = answer.gone.load(Ordering::SeqCst);
++                                    assert!(gone == 0 || gone > before, "{address:#x}: gone at {gone}, asked at {before}");
++                                }
++                                if last {
++                                    let now = look(address, end);
++                                    assert_eq!(answer.map(|a| Arc::as_ptr(&a)), now.map(|a| Arc::as_ptr(&a)), "{address:#x}");
++                                }
++                            }
++                            if done {
++                                return (asked, kept);
++                            }
++                            done = last;
++                        }
++                    })
++                })
++                .collect();
++            let mut random = 0x9E37_79B9_7F4A_7C15u64;
++            for _ in 0..30_000 {
++                random ^= random << 13;
++                random ^= random >> 7;
++                random ^= random << 17;
++                let start = AT + random % PLACES * 0x1_0000;
++                match random >> 32 & 3 {
++                    // Let go, the one below or the one over it.
++                    0 => gone(take(start, (random >> 40 & 1) as usize)),
++                    // Moved: the same object at another place.
++                    1 => {
++                        let resource = (random >> 40 & 1) as usize;
++                        gone(take(start, resource));
++                        gone(put(AT + (random >> 48) % PLACES * 0x1_0000, resource, 0x8000));
++                    }
++                    // Replaced, or made: by one that may hold the places after it, too.
++                    _ => gone(put(start, (random >> 40 & 1) as usize, 0x4000 << (random >> 44 & 3))),
++                }
++            }
++            over.store(true, Ordering::SeqCst);
++            askers.into_iter().map(|a| a.join().unwrap()).collect()
++        });
++        let (asked, kept) = asks.iter().fold((0, 0), |t, a| (t.0 + a.0, t.1 + a.1));
++        assert!(kept > 1000, "{kept} of {asked} answers were kept ones");
++    }
++
++    /// Every order of one ask after another and a buffer replaced by another thread meanwhile.
++    #[test]
++    fn a_replaced_buffer_is_not_answered_in_any_order_of_two_threads() {
++        loom::model(|| {
++            use loom::sync::atomic::AtomicU64;
++            use loom::sync::{Arc, Mutex};
++            // The table's one entry, the count of its changes, and whether the change is over.
++            let shared = Arc::new((Mutex::new(1u32), AtomicU64::new(0), AtomicU64::new(0)));
++            let other = shared.clone();
++            let replacing = loom::thread::spawn(move || {
++                let (table, count, over) = &*other;
++                {
++                    let mut table = table.lock().unwrap();
++                    *table = 2;
++                    // (As `crate::descriptor::stage::changed`: after the change, the table locked.)
++                    count.fetch_add(1, Ordering::Release);
++                }
++                over.store(1, Ordering::Release);
++            });
++            let copies = [std::sync::Arc::new(1u32), std::sync::Arc::new(2u32)];
++            let answers = std::cell::RefCell::new(Answers::new());
++            let (table, count, over) = &*shared;
++            for _ in 0..3 {
++                let was_over = over.load(Ordering::Acquire) == 1;
++                let asking = Asking::begin(0x1000, 0x2000, |_| count.load(Ordering::Acquire));
++                let answer = asking.kept(&answers).unwrap_or_else(|| {
++                    let copy = copies[*table.lock().unwrap() as usize - 1].clone();
++                    asking.keep(&answers, &copy);
++                    copy
++                });
++                assert!(!was_over || *answer == 2, "the old copy after its buffer was replaced");
++            }
++            replacing.join().unwrap();
++        });
++    }
++
++    /// What `find` gives by the thread's kept answers against the table asked each time, over
++    /// buffers that come and go, nested ones too.
++    #[test]
++    fn kept_answers_are_the_tables_over_buffers_that_come_and_go() {
++        use crate::descriptor::stage::{changed, stamp};
++        const AT: u64 = 0x7B_0000_0000;
++        let mut table: BTreeMap<(u64, usize), (u64, Arc<u32>)> = BTreeMap::new();
++        let mut answers = Answers::new();
++        let (mut random, mut number, mut kept) = (0x1234_5678_9ABC_DEFu64, 0, 0);
++        let mut next = move |n: u64| {
++            random ^= random << 13;
++            random ^= random >> 7;
++            random ^= random << 17;
++            random % n
++        };
++        for _ in 0..200_000 {
++            if next(8) == 0 {
++                let key = (AT + next(64) * 0x4000, next(2) as usize);
++                let told = match table.remove(&key) {
++                    Some((end, _)) => end,
++                    None => {
++                        number += 1;
++                        let end = key.0 + (0x1000 << next(9));
++                        table.insert(key, (end, Arc::new(number)));
++                        end
++                    }
++                };
++                changed(key.0, told);
++            }
++            let address = AT + next(64) * 0x4000 + next(2) * 0x800;
++            let end = address + (0x100 << next(3));
++            let now = table.range(..=(address, usize::MAX)).rev().find(|(_, b)| b.0 >= end).map(|(_, b)| b.1.clone());
++            let stamp = stamp(address);
++            let answer = answers.get(address, end, stamp);
++            if let Some(answer) = answer {
++                kept += 1;
++                assert_eq!(Some(answer), now, "{address:#x}..{end:#x}");
++            } else if let Some(now) = now {
++                answers.keep(address, end, stamp, &now);
++            }
++        }
++        assert!(kept > 1000, "{kept} answers were kept ones");
++    }
++
+     /// Title buffers as the title registers them: pools with buffers inside
+     /// them, buffers side by side, two at one start, one across another's
+     /// end.

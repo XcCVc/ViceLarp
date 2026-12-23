@@ -81,7 +81,19 @@ thread_local! {
     static MINE: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
-fn cycles() -> u64 {
+/// How many of [`cycles`] a thread that does not stop has in a microsecond.
+pub(super) fn cycles_a_microsecond() -> f64 {
+    static N: std::sync::OnceLock<f64> = std::sync::OnceLock::new();
+    *N.get_or_init(|| {
+        // SAFETY: the processor's own clock, which the threads' cycles are counted by.
+        let clock = || unsafe { std::arch::x86_64::_rdtsc() };
+        let (at, from) = (std::time::Instant::now(), clock());
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        (clock() - from) as f64 / at.elapsed().as_micros() as f64
+    })
+}
+
+pub(super) fn cycles() -> u64 {
     let mut n = 0;
     // SAFETY: a plain query.
     unsafe { QueryThreadCycleTime(GetCurrentThread(), &mut n) };

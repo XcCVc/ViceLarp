@@ -311,27 +311,42 @@ struct Textures(Vec<Option<IUnknown>>, std::collections::VecDeque<(usize, Option
 // SAFETY: the title's objects, which one thread at a time holds here.
 unsafe impl Send for Textures {}
 
-/// What a step took each time, in microseconds.
+/// Microseconds something took, each time: by the clock, and of the thread's own on a processor.
 #[derive(Default)]
-struct Times(Mutex<Vec<f64>>);
+struct Times(Mutex<Vec<(f64, f64)>>);
 
 impl Times {
     fn time<T>(&self, f: impl FnOnce() -> T) -> T {
-        let at = Instant::now();
+        let (at, before) = (Instant::now(), sampler::cycles());
         let t = f();
-        self.0.lock().unwrap().push(at.elapsed().as_nanos() as f64 / 1000.0);
+        let took = at.elapsed().as_nanos() as f64 / 1000.0;
+        let own = (sampler::cycles() - before) as f64 / sampler::cycles_a_microsecond();
+        self.0.lock().unwrap().push((took, own));
         t
     }
 
-    /// Median, 99th of a hundred, longest.
+    /// Median, 99th of a hundred, longest by the clock; the same of the thread's own time; and the
+    /// three longest by the clock, each with its own time.
     fn say(&self) -> String {
         let mut t = std::mem::take(&mut *self.0.lock().unwrap());
         if t.is_empty() {
             return "none".into();
         }
-        t.sort_by(f64::total_cmp);
-        let at = |p: f64| t[((t.len() - 1) as f64 * p) as usize];
-        format!("{:9.1} {:9.1} {:9.1}", at(0.5), at(0.99), at(1.0))
+        let mut own: Vec<f64> = t.iter().map(|t| t.1).collect();
+        own.sort_by(f64::total_cmp);
+        t.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let at = |p: f64| ((t.len() - 1) as f64 * p) as usize;
+        let longest: Vec<String> = t.iter().rev().take(3).map(|t| format!("{:.0}/{:.0}", t.0, t.1)).collect();
+        format!(
+            "{:9.1} {:9.1} {:9.1} | own {:9.1} {:9.1} {:9.1} | longest/own {}",
+            t[at(0.5)].0,
+            t[at(0.99)].0,
+            t[at(1.0)].0,
+            own[at(0.5)],
+            own[at(0.99)],
+            own[at(1.0)],
+            longest.join(" ")
+        )
     }
 }
 
@@ -378,6 +393,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: S
         Streams::Placed => "streaming",
         Streams::Objects => "objects  ",
     };
+    sampler::cycles_a_microsecond();
     let sampling = sampler::wanted().then(sampler::start);
     std::thread::scope(|s| {
         sampler::this_thread("submitter");

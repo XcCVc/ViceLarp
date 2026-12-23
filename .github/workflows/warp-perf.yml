@@ -75,7 +75,7 @@ jobs:
   compare:
     if: contains(github.event.head_commit.message, '[compare]')
     runs-on: windows-latest
-    timeout-minutes: 120
+    timeout-minutes: 200
     steps:
       - uses: actions/checkout@v4
         with:
@@ -88,7 +88,7 @@ jobs:
           cache-on-failure: true
       - name: Build and run
         shell: bash
-        run: bash .github/perf/heavy.sh 3
+        run: bash .github/perf/heavy.sh 6
       - uses: actions/upload-artifact@v4
         if: always()
         with:

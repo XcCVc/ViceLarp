@@ -8,11 +8,15 @@ cp -r .github/perf ../perf
 here=$(git rev-parse HEAD)
 mapfile -t wanted < <(tr -d '\r' < ../perf/compare.txt | grep -v '^#')
 for w in "${wanted[@]}"; do
+  # ("patch=<file>": over that commit's product files.)
   read -r name ref settings <<< "$w"
+  patch=
+  [[ $settings == patch=* ]] && { patch=${settings#patch=}; settings=; }
   [ "$ref" = HEAD ] && ref=$here
   # The tests are this commit's for all: only the product's files are that commit's.
   git checkout -q --force "$here"
   git checkout -q "$ref" -- $(tr -d '\r' < ../perf/product.txt) || exit 1
+  [ -z "$patch" ] || git apply --ignore-whitespace "../perf/$patch" || exit 1
   find crates/larp-gpu/src -name '*.rs' -exec touch {} +
   for p in $(tr -d '\r' < ../perf/names-now.txt | cut -d' ' -f1 | sort -u); do
     at=$(date +%s)
@@ -47,4 +51,8 @@ if [ -f ../perf/profile ]; then
     for s in spans-*.txt; do mv $s "runs/spans.$name.${s#spans-}"; done; rm -f stacks-*
   done
 fi
-grep -H "HEAVY\|COMMANDS\|panicked\|test result\|WARN" runs/larp-gpu.* | head -c 400000 || true
+python ../perf/table.py runs | tee runs/table.txt
+grep -h "COMMANDS\|panicked\|test result: F\|WARN" runs/larp-gpu.* | sort | uniq -c | head -100
+# Red if a run did not end, or a test failed; not for anything else.
+for f in runs/larp-gpu.*; do grep -q "test result: ok" "$f" || { echo "NOT DONE $f"; tail -20 "$f"; bad=1; }; done
+exit ${bad:-0}
