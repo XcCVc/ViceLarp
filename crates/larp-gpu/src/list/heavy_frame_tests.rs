@@ -124,6 +124,23 @@ fn title_memory(bytes: usize) -> usize {
     (block.as_mut_ptr() as usize).next_multiple_of(64 << 10)
 }
 
+/// Title memory that shows pages of a section, as the runtime maps the title's physical pages.
+fn title_view(bytes: usize) -> usize {
+    use windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE;
+    use windows_sys::Win32::System::Memory::{CreateFileMappingW, FILE_MAP_ALL_ACCESS, MapViewOfFile, PAGE_READWRITE};
+    // SAFETY: memory of our own that lives as long as the process.
+    let at = unsafe {
+        let section =
+            CreateFileMappingW(INVALID_HANDLE_VALUE, std::ptr::null(), PAGE_READWRITE, 0, bytes as u32, std::ptr::null());
+        assert!(!section.is_null());
+        MapViewOfFile(section, FILE_MAP_ALL_ACCESS, 0, 0, bytes).Value as usize
+    };
+    assert_ne!(at, 0);
+    crate::title_memory_remapped(at, bytes);
+    crate::title_memory_view(at, bytes, 1, 0);
+    at
+}
+
 fn texture() -> IUnknown {
     let desc = D3D12_RESOURCE_DESC {
         Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
@@ -383,7 +400,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: b
             };
             let from = Instant::now();
             if n < WARM { submit() } else { sent.time(submit) }
-            if n >= WARM && from.elapsed().as_millis() >= 15 {
+            if n >= WARM && from.elapsed().as_millis() >= 12 {
                 sampler::slow(from);
             }
             crate::frame::next();
@@ -442,7 +459,7 @@ fn time_heavy_frame() {
     let tables = RING * RECORDERS * LISTS * DRAWS.div_ceil(SAME_MATERIAL);
     let (heap, start) = view_heap((tables * TABLE) as u32, true);
     let (_views, views) = view_heap((TEXTURES + BUFFERS) as u32, false);
-    let geometry = title_memory((BUFFERS + BUFFERS_AWAY) * BUFFER);
+    let geometry = title_view((BUFFERS + BUFFERS_AWAY) * BUFFER);
     for i in 0..BUFFERS + BUFFERS_AWAY {
         let at = geometry + i * BUFFER;
         crate::shadow::register(at, at as u64, BUFFER as u64);

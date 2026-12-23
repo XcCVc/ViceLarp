@@ -21,6 +21,49 @@ unsafe extern "system" {
     fn GetModuleHandleExW(flags: u32, name: *const u16, out: *mut *mut c_void) -> i32;
     fn GetModuleFileNameW(m: *mut c_void, out: *mut u16, n: u32) -> u32;
 }
+#[link(name = "kernel32", kind = "raw-dylib")]
+unsafe extern "system" {
+    fn GetThreadDescription(h: *mut c_void, name: *mut *mut u16) -> i32;
+    fn CreateToolhelp32Snapshot(what: u32, process: u32) -> *mut c_void;
+    fn Thread32First(s: *mut c_void, e: *mut [u32; 7]) -> i32;
+    fn Thread32Next(s: *mut c_void, e: *mut [u32; 7]) -> i32;
+    fn OpenThread(access: u32, inherit: i32, id: u32) -> *mut c_void;
+    fn GetThreadId(h: *mut c_void) -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn GetCurrentProcessId() -> u32;
+    fn CloseHandle(h: *mut c_void) -> i32;
+}
+
+/// The process's other threads, by name, but this one.
+fn others(known: &mut std::collections::HashSet<u32>) {
+    let mut threads = THREADS.lock().unwrap();
+    // SAFETY: plain calls; the entry is a THREADENTRY32 of its size.
+    unsafe {
+        known.insert(GetCurrentThreadId());
+        known.extend(threads.iter().map(|t| GetThreadId(t.0 as _)));
+        let all = CreateToolhelp32Snapshot(4, 0);
+        let mut e = [28u32, 0, 0, 0, 0, 0, 0];
+        let mut more = Thread32First(all, &mut e);
+        while more != 0 {
+            if e[3] == GetCurrentProcessId() && known.insert(e[2]) {
+                let h = OpenThread(0x1F_FFFF, 0, e[2]);
+                let mut name = std::ptr::null_mut();
+                let mut said = String::from("~");
+                if GetThreadDescription(h, &mut name) >= 0 && !name.is_null() {
+                    let n = (0..64).take_while(|&i| *name.add(i) != 0).count();
+                    said += &String::from_utf16_lossy(std::slice::from_raw_parts(name, n)).replace(' ', "_");
+                }
+                said += &format!("(priority_{})", e[4] as i32);
+                if !h.is_null() {
+                    threads.push((h as usize, Box::leak(said.into_boxed_str())));
+                }
+            }
+            more = Thread32Next(all, &mut e);
+        }
+        CloseHandle(all);
+    }
+}
+
 #[link(name = "winmm")]
 unsafe extern "system" {
     fn timeBeginPeriod(ms: u32) -> u32;
@@ -57,9 +100,14 @@ pub(super) fn start() -> std::thread::JoinHandle<Vec<Sample>> {
         let mut all: Vec<Sample> = Vec::with_capacity(1 << 20);
         // SAFETY: a plain call.
         unsafe { timeBeginPeriod(1) };
+        let (mut known, mut rounds) = (Default::default(), 0u32);
         while !OVER.load(Relaxed) {
             std::thread::sleep(std::time::Duration::from_micros(500));
-            if !ON.load(Relaxed) || all.len() + 16 > all.capacity() {
+            rounds += 1;
+            if rounds % 128 == 0 {
+                others(&mut known);
+            }
+            if !ON.load(Relaxed) || all.len() + 256 > all.capacity() {
                 continue;
             }
             let threads = THREADS.lock().unwrap();
@@ -115,7 +163,7 @@ pub(super) fn stop(sampler: std::thread::JoinHandle<Vec<Sample>>, name: &str) {
     let slow = std::mem::take(&mut *SLOW.lock().unwrap());
     eprintln!("SLOW {name} {}", slow.len());
     let again = all.iter().filter(|s| slow.iter().any(|w| w.0 <= s.1 && s.1 <= w.1)).map(|s| ("slow-", s));
-    for (before, (what, _, frames)) in all.iter().map(|s| ("", s)).chain(again) {
+    for (before, (what, _, frames)) in all.iter().filter(|s| !s.0.starts_with('~')).map(|s| ("", s)).chain(again) {
         write!(out, "{before}{what}").unwrap();
         for (i, &pc) in frames.iter().take_while(|p| **p != 0).enumerate() {
             // A caller's frame is the instruction before its return address.

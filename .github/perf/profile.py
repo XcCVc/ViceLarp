@@ -35,7 +35,8 @@ for l in lines:
         t[3][f"{own[0]} {own[1]}  <- {chain[0][0]}"] += 1
 for who, (n, self_, whole, own) in per.items():
     print(f"\n===== {who}: {n} samples at work")
+    few = 25 if "~" in who else 1000
     for title, c, k in (("in itself", self_, 40), ("with what it calls", whole, 130), ("innermost function of the layer, and where in it the thread was", own, 80)):
         print(f"--- {title}")
-        for name, m in c.most_common(k):
+        for name, m in c.most_common(min(k, few)):
             print(f"{100 * m / max(n, 1):6.2f}%  {name[:200]}")
