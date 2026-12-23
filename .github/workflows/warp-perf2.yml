@@ -17,7 +17,7 @@ jobs:
       max-parallel: 3
       matrix:
         include:
-          - { part: stages, script: stages, seconds: 3000 }
+          - { part: ci, script: ci, seconds: 0 }
     timeout-minutes: 180
     steps:
       - uses: actions/checkout@v4
@@ -28,7 +28,21 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           shared-key: perf2-dec23
-          save-if: ${{ matrix.part == 'stages' }}
+          save-if: ${{ matrix.part == 'none' }}
+      - name: Fingerprint the Windows Kits shader compiler
+        id: kits-dxc
+        if: matrix.part == 'ci'
+        shell: bash
+        run: |
+          kits="/c/Program Files (x86)/Windows Kits/10/bin"
+          sum=$(find "$kits" -path '*/x64/*' \( -name dxc.exe -o -name dxcompiler.dll -o -name dxil.dll \) -print0 \
+            | sort -z | xargs -0 sha256sum | sha256sum | cut -c1-16)
+          echo "sum=$sum" >> "$GITHUB_OUTPUT"
+      - uses: actions/cache/restore@v4
+        if: matrix.part == 'ci'
+        with:
+          path: target/shader-replace
+          key: shader-replace-kits-${{ steps.kits-dxc.outputs.sum }}-${{ hashFiles('shaders/**', 'apps/larp/build.rs', 'apps/larp/build_support/**') }}
       - name: Build and run
         shell: bash
         run: cp -r .github/perf ../perf && part=${{ matrix.part }} bash ../perf/${{ matrix.script }}.sh ${{ matrix.seconds }}
