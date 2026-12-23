@@ -57,11 +57,11 @@ foreach ($how in 'mouse', 'mouse after a rest') {
 function Kept($tag) { "at $tag, launcher.ini: $((Select-String C:\Larp\launcher.ini -Pattern '^motion_blur=').Line)" }
 Kept 'first'
 Click 100 269; Start-Sleep 2; Click 470 375; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('blur'); Start-Sleep 3; Shot 'switch-before'
-Click 1206 481; Start-Sleep 4; Shot 'switch-after'; Kept 'switched on with the mouse'
+Click 1206 511; Start-Sleep 4; Shot 'switch-after'; Kept 'switched on with the mouse'
 $null = $p.CloseMainWindow(); Start-Sleep 5; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
 Kept 'closed'
 $p = Start-Process C:\Larp\ViceLarp.exe -WorkingDirectory C:\Larp -PassThru; Start-Sleep 25
 Click 100 269; Start-Sleep 2; Click 470 375; Start-Sleep 1; [System.Windows.Forms.SendKeys]::SendWait('blur'); Start-Sleep 3; Shot 'switch-next-start'; Kept 'opened again'
-Click 1206 481; Start-Sleep 4; Kept 'switched off with the mouse'
+Click 1206 511; Start-Sleep 4; Kept 'switched off with the mouse'
 $null = $p.CloseMainWindow(); Start-Sleep 5; "closes when asked: $($p.HasExited)"; if (!$p.HasExited) { $p.Kill() }
 exit 0
