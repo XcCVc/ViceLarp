@@ -27,6 +27,13 @@ unsafe extern "system" {
 }
 
 const DEPTH: usize = 28;
+type Sample = (&'static str, std::time::Instant, [u64; DEPTH]);
+/// When something took long: what all threads did then is written once more, as "slow-" theirs.
+static SLOW: Mutex<Vec<(std::time::Instant, std::time::Instant)>> = Mutex::new(Vec::new());
+
+pub(super) fn slow(from: std::time::Instant) {
+    SLOW.lock().unwrap().push((from, std::time::Instant::now()));
+}
 static THREADS: Mutex<Vec<(usize, &'static str)>> = Mutex::new(Vec::new());
 /// Only while a thread does what is measured.
 pub(super) static ON: AtomicBool = AtomicBool::new(false);
@@ -43,11 +50,11 @@ pub(super) fn this_thread(what: &'static str) {
     THREADS.lock().unwrap().push((h as usize, what));
 }
 
-pub(super) fn start() -> std::thread::JoinHandle<Vec<(&'static str, [u64; DEPTH])>> {
+pub(super) fn start() -> std::thread::JoinHandle<Vec<Sample>> {
     OVER.store(false, Relaxed);
     THREADS.lock().unwrap().clear();
     std::thread::spawn(|| {
-        let mut all: Vec<(&'static str, [u64; DEPTH])> = Vec::with_capacity(1 << 20);
+        let mut all: Vec<Sample> = Vec::with_capacity(1 << 20);
         // SAFETY: a plain call.
         unsafe { timeBeginPeriod(1) };
         while !OVER.load(Relaxed) {
@@ -57,8 +64,8 @@ pub(super) fn start() -> std::thread::JoinHandle<Vec<(&'static str, [u64; DEPTH]
             }
             let threads = THREADS.lock().unwrap();
             for &(h, what) in threads.iter() {
-                all.push((what, [0; DEPTH]));
-                let out = &mut all.last_mut().unwrap().1;
+                all.push((what, std::time::Instant::now(), [0; DEPTH]));
+                let out = &mut all.last_mut().unwrap().2;
                 let mut c = Context([0; 1232]);
                 // SAFETY: a stopped thread's registers and stack, read without allocating.
                 unsafe {
@@ -97,7 +104,7 @@ pub(super) fn start() -> std::thread::JoinHandle<Vec<(&'static str, [u64; DEPTH]
 }
 
 /// Writes the samples: a line each, the thread, then the frames as module and offset.
-pub(super) fn stop(sampler: std::thread::JoinHandle<Vec<(&'static str, [u64; DEPTH])>>, name: &str) {
+pub(super) fn stop(sampler: std::thread::JoinHandle<Vec<Sample>>, name: &str) {
     OVER.store(true, Relaxed);
     let all = sampler.join().unwrap();
     use std::io::Write;
@@ -105,8 +112,11 @@ pub(super) fn stop(sampler: std::thread::JoinHandle<Vec<(&'static str, [u64; DEP
     // SAFETY: a plain call.
     let own = unsafe { GetModuleHandleW(std::ptr::null()) } as u64;
     let mut known = std::collections::HashMap::<u64, String>::new();
-    for (what, frames) in &all {
-        write!(out, "{what}").unwrap();
+    let slow = std::mem::take(&mut *SLOW.lock().unwrap());
+    eprintln!("SLOW {name} {}", slow.len());
+    let again = all.iter().filter(|s| slow.iter().any(|w| w.0 <= s.1 && s.1 <= w.1)).map(|s| ("slow-", s));
+    for (before, (what, _, frames)) in all.iter().map(|s| ("", s)).chain(again) {
+        write!(out, "{before}{what}").unwrap();
         for (i, &pc) in frames.iter().take_while(|p| **p != 0).enumerate() {
             // A caller's frame is the instruction before its return address.
             let pc = if i == 0 { pc } else { pc - 1 };

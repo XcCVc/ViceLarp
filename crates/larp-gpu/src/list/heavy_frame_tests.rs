@@ -5,8 +5,8 @@
 //!
 //! `cargo test --release -p larp-gpu heavy_frame -- --ignored --nocapture`
 //!
-//! The "layer alone" rows leave the driver's recording out ([`quiet`]): a software driver takes
-//! most of the time otherwise, in calls a card's driver returns from at once.
+//! The driver's recording and its writing of views are left out ([`quiet`]): a software driver
+//! takes most of the time otherwise, in calls a card's driver returns from at once.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Barrier, Mutex};
@@ -145,17 +145,22 @@ struct Scene {
     /// The title's own views, which the fills copy: the textures', then one of constants a buffer.
     views: u64,
     geometry: usize,
+    /// What the title writes a draw's constants into, frame by frame in turn.
+    constants: usize,
     layout: u64,
     target_view: u64,
 }
 
-/// Has the driver's list behind `raw` record nothing from here on: its functions between `Reset`
-/// and `EndEvent`'s neighbours that only record are replaced by one that returns.
-fn quiet(raw: *mut std::ffi::c_void) {
-    /// `ID3D12GraphicsCommandList7`'s functions and to spare; from `DrawInstanced` to
-    /// `ExecuteIndirect`, all of which return nothing.
+/// The functions of a driver's list that only record: from `DrawInstanced` to `ExecuteIndirect`.
+const RECORDING: std::ops::RangeInclusive<usize> = 12..=59;
+/// The functions of a driver's device that write descriptors.
+const VIEWING: std::ops::RangeInclusive<usize> = 17..=24;
+
+/// Has `functions`, by place in its table, of the driver's object `raw` do nothing from here on.
+/// All of them return nothing.
+fn quiet(raw: *mut std::ffi::c_void, functions: std::ops::RangeInclusive<usize>) {
+    /// An interface's functions and to spare.
     const FUNCTIONS: usize = 96;
-    const RECORDING: std::ops::RangeInclusive<usize> = 12..=59;
     extern "system" fn nothing() {}
     static QUIET: Mutex<Vec<(usize, &'static [usize; FUNCTIONS])>> = Mutex::new(Vec::new());
     // SAFETY: a live COM object, whose first word names its table of functions; the table is read
@@ -171,7 +176,7 @@ fn quiet(raw: *mut std::ffi::c_void) {
             Some(k) => k.1,
             None => {
                 let mut copy = Box::new((*table as *const [usize; FUNCTIONS]).read());
-                copy[RECORDING].fill(nothing as extern "system" fn() as usize);
+                copy[functions].fill(nothing as extern "system" fn() as usize);
                 let copy: &'static _ = Box::leak(copy);
                 known.push((*table, copy));
                 copy
@@ -184,12 +189,10 @@ fn quiet(raw: *mut std::ffi::c_void) {
 struct Recorder {
     number: usize,
     lists: Vec<[Title; 2]>,
-    /// The driver records nothing.
-    alone: bool,
 }
 
 impl Recorder {
-    fn new(number: usize, alone: bool) -> Recorder {
+    fn new(number: usize) -> Recorder {
         let lists = (0..LISTS)
             .map(|_| {
                 let (mut allocator, mut list) = (std::ptr::null(), std::ptr::null());
@@ -200,15 +203,15 @@ impl Recorder {
                 [Title(allocator), Title(list)]
             })
             .collect();
-        Recorder { number, lists, alone }
+        Recorder { number, lists }
     }
 
     fn record(&self, scene: &Scene, frame: usize, at: usize) {
         let [Title(allocator), Title(this)] = self.lists[at];
         assert_eq!(reset(this, allocator, std::ptr::null()), S_OK);
-        if self.alone && let Some(host) = recording(this) {
-            quiet(host.list.as_raw());
-            quiet(host.list7.as_raw());
+        if let Some(host) = recording(this) {
+            quiet(host.list.as_raw(), RECORDING);
+            quiet(host.list7.as_raw(), RECORDING);
         }
         state::heaps(this, 1, &scene.heap.0);
         state::targets(this, 1, &scene.target_view, 0, std::ptr::null());
@@ -216,8 +219,8 @@ impl Recorder {
         state::viewports(this, 1, &D3D12_VIEWPORT { Width: size, Height: size, MaxDepth: 1.0, ..Default::default() });
         state::scissors(this, 1, &windows::Win32::Foundation::RECT { left: 0, top: 0, right: 64, bottom: 64 });
         state::topology(this, 4);
-        let block = allocate_upload(this, (DRAWS * 256) as u32, 256) as u64;
         let list = (frame % RING * RECORDERS + self.number) * LISTS + at;
+        let block = (scene.constants + list * DRAWS * 256) as u64;
         let tables = scene.tables + (list * DRAWS.div_ceil(SAME_MATERIAL) * TABLE * 32) as u64;
         for draw in 0..DRAWS {
             // Which of everything: fixed for a draw from frame to frame, as in a scene that moves on.
@@ -226,7 +229,10 @@ impl Recorder {
                 set_pipeline(this, scene.pipelines[pick / SAME_PIPELINE * 7 % PIPELINES].0);
             }
             constants(this, [draw as u32, frame as u32, 0, 0]);
-            state::graphics_view(this, CONSTANTS_ROOT, block + (draw * 256) as u64);
+            let mine = block + (draw * 256) as u64;
+            // SAFETY: this list's own part of the title's constants, which nothing else writes.
+            unsafe { (mine as *mut [u32; 64]).write([frame as u32 + draw as u32; 64]) };
+            state::graphics_view(this, CONSTANTS_ROOT, mine);
             if draw % SAME_MATERIAL == 0 {
                 let table = tables + (draw / SAME_MATERIAL * TABLE * 32) as u64;
                 for k in 0..TABLE {
@@ -311,21 +317,14 @@ fn stream(scene: &Scene, frame: usize, textures: &mut Textures, times: &[Times; 
     }
 }
 
-fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: bool, alone: bool) {
-    // With a software driver in it a frame takes long, and says little.
-    let measured = if alone { FRAMES } else { FRAMES / 6 };
+fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: bool) {
     let (begin, end) = (Barrier::new(RECORDERS + 2), Barrier::new(RECORDERS + 2));
     let over = AtomicBool::new(false);
     let frame = AtomicU64::new(0);
-    let recorders: Vec<Recorder> = (0..RECORDERS).map(|n| Recorder::new(n, alone)).collect();
+    let recorders: Vec<Recorder> = (0..RECORDERS).map(Recorder::new).collect();
     let [lists, frames, sent, registered, made]: [Times; 5] = Default::default();
     let streaming = [registered, made];
-    let kind = match (alone, streams) {
-        (true, false) => "layer alone, standing ",
-        (true, true) => "layer alone, streaming",
-        (false, false) => "with driver, standing ",
-        (false, true) => "with driver, streaming",
-    };
+    let kind = if streams { "streaming" } else { "standing " };
     let sampling = sampler::wanted().then(sampler::start);
     std::thread::scope(|s| {
         sampler::this_thread("submitter");
@@ -344,7 +343,11 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: b
                             if n < WARM {
                                 r.record(scene, n, at);
                             } else {
+                                let from = Instant::now();
                                 lists.time(|| r.record(scene, n, at));
+                                if from.elapsed().as_millis() >= 8 {
+                                    sampler::slow(from);
+                                }
                             }
                         }
                     };
@@ -368,7 +371,7 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: b
                 end2.wait();
             }
         });
-        for n in 0..measured + WARM {
+        for n in 0..FRAMES + WARM {
             frame.store(n as u64, Relaxed);
             sampler::ON.store(n >= WARM, Relaxed);
             begin.wait();
@@ -376,18 +379,20 @@ fn heavy(host: &'static Host, scene: &Scene, textures: &mut Textures, streams: b
             let all: Vec<This> = recorders.iter().flat_map(|r| r.lists.iter().map(|l| l[1].0)).collect();
             let submit = || {
                 let (taken, order) = detach(&all);
-                let run: Vec<&crate::host::HostList> = order.iter().map(|&i| &taken[i].host).collect();
-                host.execute(&run);
-                recycle(taken, &order);
+                host.execute_late(taken, order, crate::queues::GRAPHICS, [0; 2]);
             };
+            let from = Instant::now();
             if n < WARM { submit() } else { sent.time(submit) }
+            if n >= WARM && from.elapsed().as_millis() >= 15 {
+                sampler::slow(from);
+            }
             crate::frame::next();
         }
         over.store(true, Relaxed);
         begin.wait();
         sampler::ON.store(false, Relaxed);
         if let Some(sampling) = sampling {
-            sampler::stop(sampling, &kind.trim().replace([' ', ','], ""));
+            sampler::stop(sampling, kind.trim());
         }
     });
     // SAFETY: a plain query.
@@ -458,6 +463,11 @@ fn time_heavy_frame() {
             .collect(),
         Default::default(),
     );
+    // In the write-combined heap, as the arguments of its reservation say: what a title writes for
+    // each draw.
+    let bytes = RING * RECORDERS * LISTS * DRAWS * 256;
+    let constants = title_memory(bytes);
+    crate::regions::reserved(constants, bytes, 0x2000_3000, 0x283, 0x2404, false);
     let target = Target::new();
     let scene = Scene {
         pipelines: pipelines(),
@@ -465,14 +475,14 @@ fn time_heavy_frame() {
         tables: start,
         views,
         geometry,
+        constants,
         layout: std::ptr::from_ref(layout()) as u64,
         target_view: target.handle(),
     };
     eprintln!("HEAVY {} draws a frame on {RECORDERS} threads", RECORDERS * LISTS * DRAWS);
-    for alone in [true, false] {
-        for streams in [false, true] {
-            heavy(host, &scene, &mut textures, streams, alone);
-        }
+    quiet(host.device.as_raw(), VIEWING);
+    for streams in [false, true] {
+        heavy(host, &scene, &mut textures, streams);
     }
     drop(target);
 }
